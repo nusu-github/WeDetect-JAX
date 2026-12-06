@@ -23,6 +23,7 @@ from wedetect_jax.inference import (
     draw_detections,
     filter_scores_and_topk,
     letterbox_image,
+    letterbox_image_jax,
     nms_numpy,
     postprocess_detections,
     proposal_nms,
@@ -318,3 +319,58 @@ def test_predictor_bn_folding_and_ref_bucketing_parity() -> None:
         )
     np.testing.assert_allclose(out_bkt.scores, out_unb.scores, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(out_bkt.boxes, out_unb.boxes, atol=1e-4, rtol=1e-4)
+
+
+def test_batch_predictors_and_device_letterbox_parity() -> None:
+    """Portable on-device letterbox and static-padded batch predictors match single-image calls."""
+    img_arr = np.random.default_rng(40).integers(0, 255, (48, 80, 3), dtype=np.uint8)
+    lb_cpu = letterbox_image(img_arr, target_size=(32, 32), normalize=False)
+    lb_jax_u8, ratio, ox, oy, ori = letterbox_image_jax(
+        img_arr, target_size=(32, 32), normalize=False
+    )
+    assert lb_jax_u8.shape == (1, 32, 32, 3)
+    assert lb_jax_u8.dtype == jnp.uint8
+    assert ratio == pytest.approx(lb_cpu.ratio)
+    assert ox == pytest.approx(lb_cpu.offset_x)
+    assert oy == pytest.approx(lb_cpu.offset_y)
+    assert ori == lb_cpu.ori_size
+    # Padding bands match constant gray 114 exactly.
+    top_pad = int(oy)
+    assert np.all(np.asarray(lb_jax_u8[0, :top_pad, :, :]) == 114)
+
+    # Test 5 images with batch_size=4 (exercises both full chunk and padded tail chunk).
+    images = [
+        np.random.default_rng(50 + i).integers(0, 255, (32, 32, 3), dtype=np.uint8)
+        for i in range(5)
+    ]
+
+    det_cfg = wedetect_micro_config(include_text=False)
+    det_model = WeDetect(det_cfg, rngs=nnx.Rngs(41))
+    txt_emb = jax.random.normal(jax.random.key(42), (4, det_cfg.embed_dims), dtype=jnp.float32)
+    rep_pred = WeDetectPredictor(
+        det_model.reparameterize(txt_emb),
+        input_size=(32, 32),
+        score_thr=0.0,
+        device_preprocess=True,
+    )
+    single_dets = [rep_pred.predict(im) for im in images]
+    batch_dets = rep_pred.predict_batch(images, batch_size=4)
+    assert len(batch_dets) == len(images)
+    assert rep_pred.predict_batch([], batch_size=4) == []
+    for s_res, b_res in zip(single_dets, batch_dets, strict=True):
+        np.testing.assert_allclose(b_res.scores, s_res.scores, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(b_res.boxes, s_res.boxes, atol=1e-3, rtol=1e-3)
+        np.testing.assert_array_equal(b_res.labels, s_res.labels)
+
+    uni_model = WeDetectUni(wedetect_micro_uni_config(num_prompts=4), rngs=nnx.Rngs(43))
+    uni_pred = WeDetectUniPredictor(
+        uni_model, input_size=(32, 32), score_thr=0.0, keep_top_k=8, device_preprocess=True
+    )
+    single_props = [uni_pred.extract_proposals(im) for im in images]
+    batch_props = uni_pred.extract_proposals_batch(images, batch_size=4)
+    assert len(batch_props) == len(images)
+    assert uni_pred.extract_proposals_batch([], batch_size=4) == []
+    for s_p, b_p in zip(single_props, batch_props, strict=True):
+        np.testing.assert_allclose(b_p.scores, s_p.scores, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(b_p.boxes, s_p.boxes, atol=1e-3, rtol=1e-3)
+        np.testing.assert_allclose(b_p.embeddings, s_p.embeddings, atol=1e-4, rtol=1e-4)

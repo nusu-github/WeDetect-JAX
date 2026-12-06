@@ -14,7 +14,12 @@ from flax import nnx
 from wedetect_jax.backbones._tokenizer import XLMRobertaTokenizer
 from wedetect_jax.backbones._xlm_roberta import l2_normalize
 from wedetect_jax.inference._nms import postprocess_detections, proposal_nms
-from wedetect_jax.inference._preprocess import letterbox_image, load_image_rgb, rescale_bboxes
+from wedetect_jax.inference._preprocess import (
+    letterbox_image,
+    letterbox_image_jax,
+    load_image_rgb,
+    rescale_bboxes,
+)
 from wedetect_jax.kernels._backend import KernelBackend, use_kernel_backend
 from wedetect_jax.models._anything import build_level_constants, match_proposals_to_vocab
 from wedetect_jax.models._config import (
@@ -187,13 +192,13 @@ def _make_compiled_wedetect_fns(
     return _forward_reparam_u8, _forward_ov_u8, encode_text_fn
 
 
-def _make_compiled_uni_fn(
+def _make_compiled_uni_fns(
     model: WeDetectUni,
     *,
     fold_bn: bool,
     kernel_backend: KernelBackend = KernelBackend.PORTABLE,
-) -> Any:
-    """Build closed-over pure ``@jax.jit`` WeDetect-Uni forward returning GPU-reduced scores."""
+) -> tuple[Any, Any]:
+    """Build closed-over pure ``@jax.jit`` single & batched WeDetect-Uni forwards."""
     # Apply all portable fusions (ConvBNAct, BNContrastiveHead -> cls_preds.conv2,
     # ConvNeXt LayerScale & LayerNorm affines); exact 768-d region embeddings are preserved.
     infer_model = optimize_for_inference(model, fuse_rep_head=False) if fold_bn else model
@@ -211,7 +216,17 @@ def _make_compiled_uni_fn(
         obj_scores = jnp.max(out.scores[0], axis=-1)
         return obj_scores, out.bboxes[0], out.cls_embeds[0]
 
-    return _forward_uni_u8
+    @jax.jit
+    def _forward_uni_u8_batch(images_u8: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        images = images_u8.astype(dtype) * inv_255
+        with use_kernel_backend(kernel_backend):
+            merged = nnx.merge(graphdef, state)
+            out = merged(images, train=False)
+        # Reduce (B, N, P) -> (B, N) on device before host transfer.
+        obj_scores = jnp.max(out.scores, axis=-1)
+        return obj_scores, out.bboxes, out.cls_embeds
+
+    return _forward_uni_u8, _forward_uni_u8_batch
 
 
 def _make_compiled_ref_fn(model: WeDetectRef) -> Any:
@@ -314,6 +329,7 @@ class WeDetectPredictor:
         post_nms_topk: int = 300,
         enable_cache: bool = False,
         fold_bn: bool = True,
+        device_preprocess: bool = False,
         kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> None:
         self._model = model
@@ -325,6 +341,7 @@ class WeDetectPredictor:
         self.pre_nms_topk = pre_nms_topk
         self.post_nms_topk = post_nms_topk
         self._fold_bn = fold_bn
+        self._device_preprocess = device_preprocess
         self._kernel_backend = KernelBackend(kernel_backend)
         _enable_cache_if_requested(enable_cache)
         (
@@ -375,6 +392,7 @@ class WeDetectPredictor:
         score_thr: float = 0.05,
         iou_thr: float = 0.7,
         enable_cache: bool = True,
+        device_preprocess: bool = False,
         kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> WeDetectPredictor:
         """Load a pretrained :class:`WeDetectPredictor` from HuggingFace Hub or local weights."""
@@ -413,6 +431,7 @@ class WeDetectPredictor:
             score_thr=score_thr,
             iou_thr=iou_thr,
             enable_cache=enable_cache,
+            device_preprocess=device_preprocess,
             kernel_backend=kernel_backend,
         )
 
@@ -482,8 +501,47 @@ class WeDetectPredictor:
             post_nms_topk=self.post_nms_topk,
             enable_cache=False,
             fold_bn=self._fold_bn,
+            device_preprocess=self._device_preprocess,
             kernel_backend=self._kernel_backend,
         )
+
+    def _preprocess_single(
+        self, image: Image.Image | np.ndarray | str | Path
+    ) -> tuple[jax.Array, float, float, float, tuple[int, int]]:
+        if self._device_preprocess:
+            return letterbox_image_jax(image, target_size=self._input_size, normalize=False)
+        lb = letterbox_image(image, target_size=self._input_size, normalize=False)
+        return (
+            jnp.asarray(lb.image, dtype=jnp.uint8),
+            lb.ratio,
+            lb.offset_x,
+            lb.offset_y,
+            lb.ori_size,
+        )
+
+    def _resolve_text_inputs(
+        self,
+        texts: Sequence[str] | None,
+        text_embeddings: jax.Array | np.ndarray | None,
+        class_names: Sequence[str] | None,
+    ) -> tuple[jax.Array | None, tuple[str, ...] | None]:
+        resolved_names: tuple[str, ...] | None = (
+            tuple(class_names) if class_names is not None else self._class_names
+        )
+        if self.is_reparameterized:
+            return None, resolved_names
+        if text_embeddings is not None:
+            return jnp.asarray(text_embeddings, dtype=self._model.config.dtype), resolved_names
+        if texts is not None:
+            txt_jax = self.encode_texts(texts).astype(self._model.config.dtype)
+            if resolved_names is None:
+                resolved_names = tuple(texts)
+            return txt_jax, resolved_names
+        msg = (
+            "Open-vocabulary WeDetectPredictor.predict() requires either texts= "
+            "or text_embeddings= (or call reparameterize() first)."
+        )
+        raise ValueError(msg)
 
     def predict(
         self,
@@ -498,28 +556,13 @@ class WeDetectPredictor:
         post_nms_topk: int | None = None,
     ) -> DetectionResult:
         """Run end-to-end letterbox -> JIT vision forward -> NMS -> box rescaling."""
-        lb = letterbox_image(image, target_size=self._input_size, normalize=False)
-        img_u8 = jnp.asarray(lb.image, dtype=jnp.uint8)
-
-        resolved_names: tuple[str, ...] | None = (
-            tuple(class_names) if class_names is not None else self._class_names
-        )
+        img_u8, ratio, offset_x, offset_y, ori_size = self._preprocess_single(image)
+        txt_jax, resolved_names = self._resolve_text_inputs(texts, text_embeddings, class_names)
 
         if self.is_reparameterized:
             raw_scores, raw_bboxes = self._compiled_reparam(img_u8)
         else:
-            if text_embeddings is not None:
-                txt_jax = jnp.asarray(text_embeddings, dtype=self._model.config.dtype)
-            elif texts is not None:
-                txt_jax = self.encode_texts(texts).astype(self._model.config.dtype)
-                if resolved_names is None:
-                    resolved_names = tuple(texts)
-            else:
-                msg = (
-                    "Open-vocabulary WeDetectPredictor.predict() requires either texts= "
-                    "or text_embeddings= (or call reparameterize() first)."
-                )
-                raise ValueError(msg)
+            assert txt_jax is not None
             raw_scores, raw_bboxes = self._compiled_ov(img_u8, txt_jax)
 
         scores_np = np.asarray(raw_scores, dtype=np.float32)
@@ -533,13 +576,84 @@ class WeDetectPredictor:
             pre_nms_topk=self.pre_nms_topk if pre_nms_topk is None else pre_nms_topk,
             post_nms_topk=self.post_nms_topk if post_nms_topk is None else post_nms_topk,
         )
-        rescaled = rescale_bboxes(boxes, lb.ratio, lb.offset_x, lb.offset_y, lb.ori_size, clip=True)
+        rescaled = rescale_bboxes(boxes, ratio, offset_x, offset_y, ori_size, clip=True)
         return DetectionResult(
             boxes=rescaled,
             scores=scores,
             labels=labels,
             class_names=resolved_names,
         )
+
+    def predict_batch(
+        self,
+        images: Sequence[Image.Image | np.ndarray | str | Path],
+        texts: Sequence[str] | None = None,
+        *,
+        text_embeddings: jax.Array | np.ndarray | None = None,
+        class_names: Sequence[str] | None = None,
+        batch_size: int = 8,
+        score_thr: float | None = None,
+        iou_thr: float | None = None,
+        pre_nms_topk: int | None = None,
+        post_nms_topk: int | None = None,
+    ) -> list[DetectionResult]:
+        """Run static-batch detection across multiple images with zero tail recompiles."""
+        if batch_size <= 0:
+            msg = f"batch_size must be positive, got {batch_size}."
+            raise ValueError(msg)
+        if not images:
+            return []
+
+        txt_jax, resolved_names = self._resolve_text_inputs(texts, text_embeddings, class_names)
+        s_thr = self.score_thr if score_thr is None else score_thr
+        i_thr = self.iou_thr if iou_thr is None else iou_thr
+        pre_k = self.pre_nms_topk if pre_nms_topk is None else pre_nms_topk
+        post_k = self.post_nms_topk if post_nms_topk is None else post_nms_topk
+
+        results: list[DetectionResult] = []
+        for start in range(0, len(images), batch_size):
+            chunk = images[start : start + batch_size]
+            valid_n = len(chunk)
+            tensors: list[jax.Array] = []
+            metas: list[tuple[float, float, float, tuple[int, int]]] = []
+            for img in chunk:
+                t_u8, ratio, ox, oy, ori = self._preprocess_single(img)
+                tensors.append(t_u8)
+                metas.append((ratio, ox, oy, ori))
+            if valid_n < batch_size:
+                pad_n = batch_size - valid_n
+                tensors.append(jnp.repeat(tensors[-1], pad_n, axis=0))
+            batch_u8 = jnp.concatenate(tensors, axis=0)
+
+            if self.is_reparameterized:
+                raw_scores, raw_bboxes = self._compiled_reparam(batch_u8)
+            else:
+                assert txt_jax is not None
+                raw_scores, raw_bboxes = self._compiled_ov(batch_u8, txt_jax)
+
+            scores_np = np.asarray(raw_scores[:valid_n], dtype=np.float32)
+            bboxes_np = np.asarray(raw_bboxes[:valid_n], dtype=np.float32)
+
+            for i in range(valid_n):
+                ratio, ox, oy, ori = metas[i]
+                boxes, scores, labels = postprocess_detections(
+                    scores_np[i : i + 1],
+                    bboxes_np[i : i + 1],
+                    score_thr=s_thr,
+                    iou_thr=i_thr,
+                    pre_nms_topk=pre_k,
+                    post_nms_topk=post_k,
+                )
+                rescaled = rescale_bboxes(boxes, ratio, ox, oy, ori, clip=True)
+                results.append(
+                    DetectionResult(
+                        boxes=rescaled,
+                        scores=scores,
+                        labels=labels,
+                        class_names=resolved_names,
+                    )
+                )
+        return results
 
 
 class WeDetectUniPredictor:
@@ -564,6 +678,7 @@ class WeDetectUniPredictor:
         keep_top_k: int = 100,
         enable_cache: bool = False,
         fold_bn: bool = True,
+        device_preprocess: bool = False,
         kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> None:
         self._model = model
@@ -572,9 +687,10 @@ class WeDetectUniPredictor:
         self.iou_thr = iou_thr
         self.keep_top_k = keep_top_k
         self._fold_bn = fold_bn
+        self._device_preprocess = device_preprocess
         self._kernel_backend = KernelBackend(kernel_backend)
         _enable_cache_if_requested(enable_cache)
-        self._compiled_uni = _make_compiled_uni_fn(
+        self._compiled_uni, self._compiled_uni_batch = _make_compiled_uni_fns(
             model,
             fold_bn=fold_bn,
             kernel_backend=self._kernel_backend,
@@ -610,6 +726,7 @@ class WeDetectUniPredictor:
         iou_thr: float = 0.7,
         keep_top_k: int = 100,
         enable_cache: bool = True,
+        device_preprocess: bool = False,
         kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> WeDetectUniPredictor:
         """Load a pretrained :class:`WeDetectUniPredictor` from Hub or local weights."""
@@ -643,36 +760,46 @@ class WeDetectUniPredictor:
             iou_thr=iou_thr,
             keep_top_k=keep_top_k,
             enable_cache=enable_cache,
+            device_preprocess=device_preprocess,
             kernel_backend=kernel_backend,
         )
 
-    def extract_proposals(
-        self,
-        image: Image.Image | np.ndarray | str | Path,
-        *,
-        score_thr: float | None = None,
-        iou_thr: float | None = None,
-        keep_top_k: int | None = None,
-    ) -> ProposalResult:
-        """Extract class-agnostic proposals, BN region embeddings, and retrieval constants."""
+    def _preprocess_single(
+        self, image: Image.Image | np.ndarray | str | Path
+    ) -> tuple[jax.Array, float, float, float, tuple[int, int]]:
+        if self._device_preprocess:
+            return letterbox_image_jax(image, target_size=self._input_size, normalize=False)
         lb = letterbox_image(image, target_size=self._input_size, normalize=False)
-        img_u8 = jnp.asarray(lb.image, dtype=jnp.uint8)
+        return (
+            jnp.asarray(lb.image, dtype=jnp.uint8),
+            lb.ratio,
+            lb.offset_x,
+            lb.offset_y,
+            lb.ori_size,
+        )
 
-        obj_scores_j, bboxes_j, embeds_j = self._compiled_uni(img_u8)
-        obj_scores_np = np.asarray(obj_scores_j, dtype=np.float32)
-        bboxes_np = np.asarray(bboxes_j, dtype=np.float32)
-
-        resolved_top_k = self.keep_top_k if keep_top_k is None else keep_top_k
+    def _build_proposal_result(
+        self,
+        obj_scores_np: np.ndarray,
+        bboxes_np: np.ndarray,
+        embeds_j: jax.Array,
+        ratio: float,
+        offset_x: float,
+        offset_y: float,
+        ori_size: tuple[int, int],
+        *,
+        score_thr: float,
+        iou_thr: float,
+        keep_top_k: int,
+    ) -> ProposalResult:
         kept_boxes, kept_scores, anchor_idx = proposal_nms(
             obj_scores_np,
             bboxes_np,
-            score_thr=self.score_thr if score_thr is None else score_thr,
-            iou_thr=self.iou_thr if iou_thr is None else iou_thr,
-            keep_top_k=resolved_top_k,
+            score_thr=score_thr,
+            iou_thr=iou_thr,
+            keep_top_k=keep_top_k,
         )
-        rescaled = rescale_bboxes(
-            kept_boxes, lb.ratio, lb.offset_x, lb.offset_y, lb.ori_size, clip=True
-        )
+        rescaled = rescale_bboxes(kept_boxes, ratio, offset_x, offset_y, ori_size, clip=True)
         num_kept = anchor_idx.size
         if num_kept == 0:
             kept_embeds = np.empty((0, self._model.config.embed_dims), dtype=np.float32)
@@ -693,6 +820,89 @@ class WeDetectUniPredictor:
             biases=self._anchor_biases[anchor_idx],
             anchor_indices=anchor_idx,
         )
+
+    def extract_proposals(
+        self,
+        image: Image.Image | np.ndarray | str | Path,
+        *,
+        score_thr: float | None = None,
+        iou_thr: float | None = None,
+        keep_top_k: int | None = None,
+    ) -> ProposalResult:
+        """Extract class-agnostic proposals, BN region embeddings, and retrieval constants."""
+        img_u8, ratio, offset_x, offset_y, ori_size = self._preprocess_single(image)
+        obj_scores_j, bboxes_j, embeds_j = self._compiled_uni(img_u8)
+        obj_scores_np = np.asarray(obj_scores_j, dtype=np.float32)
+        bboxes_np = np.asarray(bboxes_j, dtype=np.float32)
+        return self._build_proposal_result(
+            obj_scores_np,
+            bboxes_np,
+            embeds_j,
+            ratio,
+            offset_x,
+            offset_y,
+            ori_size,
+            score_thr=self.score_thr if score_thr is None else score_thr,
+            iou_thr=self.iou_thr if iou_thr is None else iou_thr,
+            keep_top_k=self.keep_top_k if keep_top_k is None else keep_top_k,
+        )
+
+    def extract_proposals_batch(
+        self,
+        images: Sequence[Image.Image | np.ndarray | str | Path],
+        *,
+        batch_size: int = 8,
+        score_thr: float | None = None,
+        iou_thr: float | None = None,
+        keep_top_k: int | None = None,
+    ) -> list[ProposalResult]:
+        """Extract proposals across multiple images with static batch padding."""
+        if batch_size <= 0:
+            msg = f"batch_size must be positive, got {batch_size}."
+            raise ValueError(msg)
+        if not images:
+            return []
+
+        s_thr = self.score_thr if score_thr is None else score_thr
+        i_thr = self.iou_thr if iou_thr is None else iou_thr
+        top_k = self.keep_top_k if keep_top_k is None else keep_top_k
+
+        results: list[ProposalResult] = []
+        for start in range(0, len(images), batch_size):
+            chunk = images[start : start + batch_size]
+            valid_n = len(chunk)
+            tensors: list[jax.Array] = []
+            metas: list[tuple[float, float, float, tuple[int, int]]] = []
+            for img in chunk:
+                t_u8, ratio, ox, oy, ori = self._preprocess_single(img)
+                tensors.append(t_u8)
+                metas.append((ratio, ox, oy, ori))
+            if valid_n < batch_size:
+                pad_n = batch_size - valid_n
+                tensors.append(jnp.repeat(tensors[-1], pad_n, axis=0))
+            batch_u8 = jnp.concatenate(tensors, axis=0)
+
+            obj_scores_j, bboxes_j, embeds_j = self._compiled_uni_batch(batch_u8)
+            obj_scores_np = np.asarray(obj_scores_j[:valid_n], dtype=np.float32)
+            bboxes_np = np.asarray(bboxes_j[:valid_n], dtype=np.float32)
+
+            for i in range(valid_n):
+                ratio, ox, oy, ori = metas[i]
+                results.append(
+                    self._build_proposal_result(
+                        obj_scores_np[i],
+                        bboxes_np[i],
+                        embeds_j[i],
+                        ratio,
+                        ox,
+                        oy,
+                        ori,
+                        score_thr=s_thr,
+                        iou_thr=i_thr,
+                        keep_top_k=top_k,
+                    )
+                )
+        return results
 
     @staticmethod
     def score_historical_proposals(
