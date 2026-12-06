@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "wedetect-jax"
 version = "0.1.0"
 description = "WeDetect open-vocabulary object detection, proposal generation, and referring expression comprehension implemented natively on the JAX AI Stack."
+readme = "README.md"
 license = "GPL-3.0-only"
 requires-python = ">=3.12"
 dependencies = [
