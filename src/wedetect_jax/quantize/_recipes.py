@@ -27,6 +27,18 @@ _CONV_TRANSPOSE_EXCLUDE_MODULES: tuple[str, ...] = (
     r"(?:^|.*/)(?:first_scale_conv[12]|second_scale_conv)(?:/.*|$)",
 )
 
+# Depthwise convolutions (ConvNeXt 7x7 ``dwconv``, ``feature_group_count == C``) lack native
+# cuDNN FP8 forward kernels on Hopper/Blackwell GPUs (XLA autotuner fails with NOT_FOUND).
+# Keeping depthwise convs in BF16/FP32 while quantizing dense pwconv/3x3/1x1 layers fixes GPU
+# lowering and preserves spatial feature accuracy.
+_GPU_FP8_DEPTHWISE_EXCLUDE_MODULES: tuple[str, ...] = (r"(?:^|.*/)dwconv(?:/.*|$)",)
+
+# Minimum input spatial resolution (H and W) for native cuDNN FP8 convolution lowering on
+# WeDetect models: at stride-32 C5, inputs smaller than 96x96 yield 1x1 or 2x2 feature maps
+# where XLA canonicalizes 3x3 convolutions into ``rhs_reversal=1x1`` ops that cuDNN FP8
+# ``convForwardGraph`` rejects. Inputs >= 96x96 (e.g. 128/640/1280) lower natively to FP8.
+_GPU_FP8_MIN_SPATIAL_SIZE: int = 96
+
 # First-match exclusion patterns keeping quantization-sensitive WeDetect layers in full precision:
 # - RGB 3-channel ConvNeXt input stem (downsample_layers/0) avoids cuDNN/XLA channel-padding traps
 #   and preserves low-level image fidelity.
@@ -223,11 +235,16 @@ def _with_quant_exclusions(
     exclude_modules: tuple[str, ...],
     *,
     include_conv_transpose_guard: bool = False,
+    include_gpu_fp8_depthwise_guard: bool = False,
 ) -> list[qwix.QuantizationRule]:
     """Prepend no-op ``QuantizationRule`` entries ahead of ``main_rule`` (first-match lookup)."""
     patterns = list(exclude_modules)
     if include_conv_transpose_guard:
         for guard in _CONV_TRANSPOSE_EXCLUDE_MODULES:
+            if guard not in patterns:
+                patterns.append(guard)
+    if include_gpu_fp8_depthwise_guard:
+        for guard in _GPU_FP8_DEPTHWISE_EXCLUDE_MODULES:
             if guard not in patterns:
                 patterns.append(guard)
     return [*(qwix.QuantizationRule(module_path=p) for p in patterns), main_rule]
@@ -236,30 +253,62 @@ def _with_quant_exclusions(
 def _with_qt_exclusions(
     main_rule: qwix.QtRule,
     exclude_modules: tuple[str, ...],
+    *,
+    include_gpu_fp8_depthwise_guard: bool = False,
 ) -> list[qwix.QtRule]:
     """Prepend no-op ``QtRule`` entries ahead of ``main_rule`` (first-match lookup)."""
-    return [*(qwix.QtRule(module_path=p) for p in exclude_modules), main_rule]
+    patterns = list(exclude_modules)
+    if include_gpu_fp8_depthwise_guard:
+        for guard in _GPU_FP8_DEPTHWISE_EXCLUDE_MODULES:
+            if guard not in patterns:
+                patterns.append(guard)
+    return [*(qwix.QtRule(module_path=p) for p in patterns), main_rule]
 
 
-def _build_ptq_provider(recipe: QuantRecipe, platform: str) -> qwix.QuantizationProvider:
+def _build_ptq_provider(
+    recipe: QuantRecipe,
+    platform: str,
+    *,
+    sample_input_hw: tuple[int, int] | None = None,
+) -> qwix.QuantizationProvider:
     if recipe.scheme is QuantScheme.FP8:
+        is_gpu = platform in {"gpu", "cuda"}
+        small_spatial_gpu = (
+            is_gpu
+            and sample_input_hw is not None
+            and min(sample_input_hw) < _GPU_FP8_MIN_SPATIAL_SIZE
+        )
+        if small_spatial_gpu and recipe.execution is QuantExecution.INTEGER:
+            msg = (
+                f"FP8 with execution='integer' on GPU requires input spatial size >= "
+                f"{_GPU_FP8_MIN_SPATIAL_SIZE} (got {sample_input_hw}) so stride-32 C5 "
+                "convolutions avoid XLA's rhs_reversal=1x1 canonicalization unsupported by "
+                "cuDNN FP8 convForwardGraph. Use execution='auto' or larger inputs."
+            )
+            raise UnsupportedQuantizationError(msg)
+        # When GPU input spatial size < 96, restrict FP8 to ``dot_general`` (ConvNeXt pwconv
+        # GEMMs & linear layers) to avoid unsupported cuDNN FP8 ``rhs_reversal=1x1`` convs.
+        fp8_op_names: tuple[str, ...] = ("dot_general",) if small_spatial_gpu else ()
         if recipe.execution is QuantExecution.SIMULATED:
             return qwix.QtProvider(
                 _with_qt_exclusions(
                     qwix.QtRule(
                         module_path=recipe.module_path,
+                        op_names=fp8_op_names,
                         weight_qtype=jnp.float8_e4m3fn,
                         act_qtype=jnp.float8_e4m3fn,
                         weight_calibration_method=recipe.weight_calibration_method,
                         act_calibration_method=recipe.act_calibration_method,
                     ),
                     recipe.exclude_modules,
+                    include_gpu_fp8_depthwise_guard=is_gpu,
                 )
             )
         return qwix.PtqProvider(
             _with_quant_exclusions(
                 qwix.QuantizationRule(
                     module_path=recipe.module_path,
+                    op_names=fp8_op_names,
                     weight_qtype=jnp.float8_e4m3fn,
                     act_qtype=jnp.float8_e4m3fn,
                     weight_calibration_method=recipe.weight_calibration_method,
@@ -267,6 +316,7 @@ def _build_ptq_provider(recipe: QuantRecipe, platform: str) -> qwix.Quantization
                 ),
                 recipe.exclude_modules,
                 include_conv_transpose_guard=True,
+                include_gpu_fp8_depthwise_guard=is_gpu,
             )
         )
 
@@ -343,7 +393,12 @@ def _build_ptq_provider(recipe: QuantRecipe, platform: str) -> qwix.Quantization
     return qwix.PtqProvider(int8_rules)
 
 
-def _build_qat_provider(recipe: QuantRecipe) -> qwix.QuantizationProvider:
+def _build_qat_provider(
+    recipe: QuantRecipe,
+    platform: str = "cpu",
+    *,
+    sample_input_hw: tuple[int, int] | None = None,
+) -> qwix.QuantizationProvider:
     if recipe.scheme is QuantScheme.W8A8:
         return qwix.OdmlQatProvider(
             _with_quant_exclusions(
@@ -385,16 +440,22 @@ def _build_qat_provider(recipe: QuantRecipe) -> qwix.QuantizationProvider:
             ),
             strict=False,
         )
+    is_gpu = platform in {"gpu", "cuda"}
+    small_spatial_gpu = (
+        is_gpu and sample_input_hw is not None and min(sample_input_hw) < _GPU_FP8_MIN_SPATIAL_SIZE
+    )
     return qwix.QtProvider(
         _with_qt_exclusions(
             qwix.QtRule(
                 module_path=recipe.module_path,
+                op_names=("dot_general",) if small_spatial_gpu else (),
                 weight_qtype=jnp.float8_e4m3fn,
                 act_qtype=jnp.float8_e4m3fn,
                 weight_calibration_method=recipe.weight_calibration_method,
                 act_calibration_method=recipe.act_calibration_method,
             ),
             recipe.exclude_modules,
+            include_gpu_fp8_depthwise_guard=is_gpu,
         )
     )
 
@@ -411,6 +472,33 @@ def _forward_model(
     if text_embeddings is not None:
         return cast("Any", model)(images, text_embeddings)
     return cast("Any", model)(images)
+
+
+def _init_qwix_nnx_model[M: nnx.Module](
+    cloned: M,
+    provider: qwix.QuantizationProvider,
+    trace_args: tuple[Any, ...],
+) -> M:
+    """Wrap and initialize a Qwix NNX model using a single JIT pass instead of eager ops.
+
+    Qwix's default ``quantize_nnx_model`` runs the initialization pass eagerly, which
+    triggers 100+ separate single-op XLA GPU compilations on WeDetect models. Skipping
+    eager init and executing one ``@nnx.jit`` pass matches Qwix's exact state contract
+    (``disable_quant_stats_update=True`` during init, then ``False``) while compiling once.
+    """
+    q_model = cast(
+        "M",
+        qwix.quantize_model(cloned, provider, *trace_args, skip_nnx_init=True),
+    )
+    q_model.set_attributes(disable_quant_stats_update=True)
+
+    @nnx.jit
+    def _jit_init(m: nnx.Module, *args: Any) -> Any:
+        return cast("Any", m)(*args)
+
+    jax.block_until_ready(_jit_init(q_model, *trace_args))
+    q_model.set_attributes(disable_quant_stats_update=False)
+    return q_model
 
 
 def quantize_model[M: nnx.Module](
@@ -444,14 +532,15 @@ def quantize_model[M: nnx.Module](
             unavailable on the active accelerator.
     """
     platform = _detect_platform(sample_input)
-    provider = _build_ptq_provider(recipe, platform)
+    sample_hw = (sample_input.shape[1], sample_input.shape[2]) if sample_input.ndim == 4 else None
+    provider = _build_ptq_provider(recipe, platform, sample_input_hw=sample_hw)
     cloned = nnx.clone(model)
     trace_args: tuple[Any, ...] = (
         (sample_input, sample_text_embeddings)
         if sample_text_embeddings is not None
         else (sample_input,)
     )
-    q_model = cast("M", qwix.quantize_model(cloned, provider, *trace_args))
+    q_model = _init_qwix_nnx_model(cloned, provider, trace_args)
 
     if calibration_inputs:
         if sample_text_embeddings is not None:
@@ -495,14 +584,16 @@ def qat_model[M: nnx.Module](
     Returns:
         New QAT-enabled NNX module suitable for gradient-based fine-tuning.
     """
-    provider = _build_qat_provider(recipe)
+    platform = _detect_platform(sample_input)
+    sample_hw = (sample_input.shape[1], sample_input.shape[2]) if sample_input.ndim == 4 else None
+    provider = _build_qat_provider(recipe, platform, sample_input_hw=sample_hw)
     cloned = nnx.clone(model)
     trace_args: tuple[Any, ...] = (
         (sample_input, sample_text_embeddings)
         if sample_text_embeddings is not None
         else (sample_input,)
     )
-    return cast("M", qwix.quantize_model(cloned, provider, *trace_args))
+    return _init_qwix_nnx_model(cloned, provider, trace_args)
 
 
 def evaluate_quantization_quality(
@@ -533,21 +624,33 @@ def evaluate_quantization_quality(
         msg = "eval_inputs must contain at least one input array."
         raise ValueError(msg)
 
-    @nnx.jit
-    def _eval_step(
-        m: nnx.Module,
-        x: jax.Array,
-        txt: jax.Array | None,
-    ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-        out = _forward_model(m, x, txt)
-        if isinstance(out, (WeDetectOutput, WeDetectUniOutput)):
-            return (
-                out.scores.astype(jnp.float32),
-                out.bboxes.astype(jnp.float32),
-                out.cls_embeds.astype(jnp.float32) if out.cls_embeds is not None else None,
-            )
-        arr = jnp.asarray(out, dtype=jnp.float32)
-        return arr, jnp.zeros((arr.shape[0], 1, 4), dtype=jnp.float32), None
+    def _make_eval_fn(m: nnx.Module) -> Any:
+        # Clone module wrapper (shares underlying array buffers) and freeze Qwix QuantStat
+        # updates so uncalibrated OdmlQatProvider models remain pure inside ``@jax.jit``.
+        eval_mod = nnx.clone(m)
+        eval_mod.set_attributes(disable_quant_stats_update=True, raise_if_not_found=False)
+        graphdef, state = nnx.split(eval_mod)
+
+        @jax.jit
+        def _eval_step(
+            x: jax.Array,
+            txt: jax.Array | None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+            merged = nnx.merge(graphdef, state)
+            out = _forward_model(merged, x, txt)
+            if isinstance(out, (WeDetectOutput, WeDetectUniOutput)):
+                return (
+                    out.scores.astype(jnp.float32),
+                    out.bboxes.astype(jnp.float32),
+                    out.cls_embeds.astype(jnp.float32) if out.cls_embeds is not None else None,
+                )
+            arr = jnp.asarray(out, dtype=jnp.float32)
+            return arr, jnp.zeros((arr.shape[0], 1, 4), dtype=jnp.float32), None
+
+        return _eval_step
+
+    fp_eval_step = _make_eval_fn(fp_model)
+    q_eval_step = _make_eval_fn(q_model)
 
     total_samples = 0
     score_abs_sum = 0.0
@@ -560,8 +663,8 @@ def evaluate_quantization_quality(
     cos_count = 0
 
     for x in eval_inputs:
-        fp_scores_j, fp_boxes_j, fp_emb_j = _eval_step(fp_model, x, text_embeddings)
-        q_scores_j, q_boxes_j, q_emb_j = _eval_step(q_model, x, text_embeddings)
+        fp_scores_j, fp_boxes_j, fp_emb_j = fp_eval_step(x, text_embeddings)
+        q_scores_j, q_boxes_j, q_emb_j = q_eval_step(x, text_embeddings)
 
         fp_scores = np.asarray(fp_scores_j, dtype=np.float32)
         q_scores = np.asarray(q_scores_j, dtype=np.float32)

@@ -152,7 +152,7 @@ class ConvBNAct(nnx.Module):
             rngs=rngs,
         )
         # use_fast_variance=False is required for exact numerical parity with PyTorch BatchNorm2d.
-        self.bn = nnx.BatchNorm(
+        self.bn: nnx.BatchNorm | None = nnx.BatchNorm(
             num_features=out_channels,
             momentum=bn_momentum,
             epsilon=bn_epsilon,
@@ -162,9 +162,55 @@ class ConvBNAct(nnx.Module):
             rngs=rngs,
         )
 
+    def fold_bn(self) -> None:
+        """Algebraically fold BatchNorm running statistics into ``self.conv`` for inference.
+
+        Eliminates the BatchNorm op and its intermediate memory traffic with exact FP32
+        equivalence at ``train=False``. Calling ``__call__(..., train=True)`` after folding
+        raises :class:`RuntimeError`.
+        """
+        if self.bn is None:
+            return
+        bn = self.bn
+        kernel_f32 = self.conv.kernel[...].astype(jnp.float32)
+        param_dtype = self.conv.kernel[...].dtype
+        out_c = kernel_f32.shape[-1]
+        conv_bias_f32 = (
+            self.conv.bias[...].astype(jnp.float32)
+            if self.conv.bias is not None
+            else jnp.zeros((out_c,), dtype=jnp.float32)
+        )
+
+        mean_f32 = bn.mean[...].astype(jnp.float32)
+        var_f32 = bn.var[...].astype(jnp.float32)
+        inv_std = jax.lax.rsqrt(var_f32 + jnp.asarray(bn.epsilon, dtype=jnp.float32))
+        gamma = (
+            bn.scale[...].astype(jnp.float32)
+            if bn.scale is not None
+            else jnp.ones((out_c,), dtype=jnp.float32)
+        )
+        beta = (
+            bn.bias[...].astype(jnp.float32)
+            if bn.bias is not None
+            else jnp.zeros((out_c,), dtype=jnp.float32)
+        )
+
+        scale_eff = gamma * inv_std
+        fused_kernel = kernel_f32 * scale_eff[None, None, None, :]
+        fused_bias = (conv_bias_f32 - mean_f32) * scale_eff + beta
+
+        self.conv.kernel = nnx.Param(fused_kernel.astype(param_dtype))
+        self.conv.use_bias = True
+        self.conv.bias = nnx.Param(fused_bias.astype(param_dtype))
+        self.bn = None
+
     def __call__(self, x: jax.Array, *, train: bool = False) -> jax.Array:
         x = self.conv(x)
-        x = self.bn(x, use_running_average=not train)
+        if self.bn is not None:
+            x = self.bn(x, use_running_average=not train)
+        elif train:
+            msg = "Cannot run ConvBNAct with train=True after BatchNorm has been folded."
+            raise RuntimeError(msg)
         if self.activation == "relu":
             return nnx.relu(x)
         if self.activation == "silu":

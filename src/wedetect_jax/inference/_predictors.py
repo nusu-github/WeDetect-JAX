@@ -26,6 +26,7 @@ from wedetect_jax.models._config import (
     wedetect_tiny_config,
 )
 from wedetect_jax.models._detector import WeDetect
+from wedetect_jax.models._fold import fold_batch_norm
 from wedetect_jax.models._head import RepBNContrastiveHead
 from wedetect_jax.models._uni import WeDetectUni
 from wedetect_jax.ref._config import wedetect_ref_2b_config, wedetect_ref_4b_config
@@ -104,60 +105,126 @@ class ReferringResult:
     proposal_scores: np.ndarray | None = None
 
 
-@nnx.jit
-def _jit_encode_text(
+# Static proposal-count buckets used by WeDetectRefPredictor to avoid per-image LLM
+# recompilation storms when WeDetect-Uni emits variable proposal counts.
+_REF_PROPOSAL_BUCKETS: tuple[int, ...] = (16, 32, 64, 100, 128, 256)
+_REF_SEQ_LEN_BUCKET_MULTIPLE: int = 64
+
+
+def _bucket_proposal_count(count: int) -> int:
+    """Round ``count`` up to the smallest static proposal bucket."""
+    for bucket in _REF_PROPOSAL_BUCKETS:
+        if count <= bucket:
+            return bucket
+    size = _REF_PROPOSAL_BUCKETS[-1]
+    while size < count:
+        size *= 2
+    return size
+
+
+def _bucket_seq_len(seq_len: int) -> int:
+    """Round ``seq_len`` up to a multiple of ``_REF_SEQ_LEN_BUCKET_MULTIPLE``."""
+    m = _REF_SEQ_LEN_BUCKET_MULTIPLE
+    return ((seq_len + m - 1) // m) * m
+
+
+@jax.jit
+def _jit_gather_embeds(embeds: jax.Array, indices: jax.Array) -> jax.Array:
+    """Gather selected proposal embeddings on device before host transfer."""
+    return embeds[indices]
+
+
+def _make_compiled_wedetect_fns(
     model: WeDetect,
-    input_ids: jax.Array,
-    attention_mask: jax.Array,
-) -> jax.Array:
-    return model.encode_text(input_ids, attention_mask, train=False)
+    *,
+    fold_bn: bool,
+) -> tuple[Any, Any, Any | None]:
+    """Build closed-over pure ``@jax.jit`` inference callables with optional BN folding."""
+    infer_model = fold_batch_norm(model, fold_rep_head=True) if fold_bn else model
+    vision_tuple = (infer_model.image_model, infer_model.neck, infer_model.bbox_head)
+    v_graphdef, v_state = nnx.split(vision_tuple)
+    dtype = infer_model.config.dtype
+    inv_255 = jnp.asarray(1.0 / 255.0, dtype=dtype)
+
+    @jax.jit
+    def _forward_reparam_u8(images_u8: jax.Array) -> tuple[jax.Array, jax.Array]:
+        images = images_u8.astype(dtype) * inv_255
+        image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
+        feats = neck(image_model(images, train=False), train=False)
+        scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False)
+        return scores, bboxes
+
+    @jax.jit
+    def _forward_ov_u8(
+        images_u8: jax.Array,
+        text_embeddings: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        images = images_u8.astype(dtype) * inv_255
+        image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
+        feats = neck(image_model(images, train=False), train=False)
+        scores, bboxes, _ = bbox_head.forward_infer(feats, text_embeddings, train=False)
+        return scores, bboxes
+
+    encode_text_fn: Any | None = None
+    if model.text_model is not None:
+        t_graphdef, t_state = nnx.split(model.text_model)
+
+        @jax.jit
+        def _encode_text(input_ids: jax.Array, attention_mask: jax.Array) -> jax.Array:
+            text_mod = nnx.merge(t_graphdef, t_state)
+            return text_mod(input_ids, attention_mask, train=False)
+
+        encode_text_fn = _encode_text
+
+    return _forward_reparam_u8, _forward_ov_u8, encode_text_fn
 
 
-@nnx.jit
-def _jit_forward_wedetect_ov(
-    model: WeDetect,
-    images: jax.Array,
-    text_embeddings: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    out = model.forward_vision(images, text_embeddings, train=False)
-    return out.scores, out.bboxes
+def _make_compiled_uni_fn(model: WeDetectUni, *, fold_bn: bool) -> Any:
+    """Build closed-over pure ``@jax.jit`` WeDetect-Uni forward returning GPU-reduced scores."""
+    # Fold ConvBNAct layers (84 in Base-Uni) while preserving BNContrastiveHead.norm so
+    # region embeddings remain bit-exact for historical retrieval and WeDetect-Anything.
+    infer_model = fold_batch_norm(model, fold_rep_head=False) if fold_bn else model
+    graphdef, state = nnx.split(infer_model)
+    dtype = infer_model.config.dtype
+    inv_255 = jnp.asarray(1.0 / 255.0, dtype=dtype)
+
+    @jax.jit
+    def _forward_uni_u8(images_u8: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        images = images_u8.astype(dtype) * inv_255
+        merged = nnx.merge(graphdef, state)
+        out = merged(images, train=False)
+        # Reduce (1, N, P) -> (N,) on GPU to avoid transferring 8.6-34 MB of prompt scores D2H.
+        obj_scores = jnp.max(out.scores[0], axis=-1)
+        return obj_scores, out.bboxes[0], out.cls_embeds[0]
+
+    return _forward_uni_u8
 
 
-@nnx.jit
-def _jit_forward_wedetect_reparam(
-    model: WeDetect,
-    images: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    out = model.forward_vision(images, None, train=False)
-    return out.scores, out.bboxes
+def _make_compiled_ref_fn(model: WeDetectRef) -> Any:
+    """Build closed-over pure ``@jax.jit`` WeDetect-Ref forward avoiding ``@nnx.jit`` overhead."""
+    graphdef, state = nnx.split(model)
 
+    @jax.jit(static_argnames=("image_grid_thw",))
+    def _forward_ref(
+        input_ids: jax.Array,
+        pixel_values: jax.Array,
+        image_grid_thw: tuple[int, int, int],
+        bboxes: jax.Array,
+        ori_shapes: jax.Array,
+        attention_mask: jax.Array | None,
+    ) -> jax.Array:
+        merged = nnx.merge(graphdef, state)
+        out = merged(
+            input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            bboxes=bboxes,
+            ori_shapes=ori_shapes,
+            attention_mask=attention_mask,
+        )
+        return out.probs
 
-@nnx.jit
-def _jit_forward_uni(
-    model: WeDetectUni,
-    images: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    out = model(images, train=False)
-    return out.scores, out.bboxes, out.cls_embeds, out.logit_scale_exp, out.bias
-
-
-@nnx.jit(static_argnames=("image_grid_thw",))
-def _jit_forward_ref(
-    model: WeDetectRef,
-    input_ids: jax.Array,
-    pixel_values: jax.Array,
-    image_grid_thw: tuple[int, int, int],
-    bboxes: jax.Array,
-    ori_shapes: jax.Array,
-) -> jax.Array:
-    out = model(
-        input_ids,
-        pixel_values=pixel_values,
-        image_grid_thw=image_grid_thw,
-        bboxes=bboxes,
-        ori_shapes=ori_shapes,
-    )
-    return out.probs
+    return _forward_ref
 
 
 def _wedetect_config_for_name(model_name: str, *, precision: Precision) -> WeDetectConfig:
@@ -232,6 +299,7 @@ class WeDetectPredictor:
         pre_nms_topk: int = 30000,
         post_nms_topk: int = 300,
         enable_cache: bool = False,
+        fold_bn: bool = True,
     ) -> None:
         self._model = model
         self._tokenizer = tokenizer
@@ -241,7 +309,13 @@ class WeDetectPredictor:
         self.iou_thr = iou_thr
         self.pre_nms_topk = pre_nms_topk
         self.post_nms_topk = post_nms_topk
+        self._fold_bn = fold_bn
         _enable_cache_if_requested(enable_cache)
+        (
+            self._compiled_reparam,
+            self._compiled_ov,
+            self._compiled_encode_text,
+        ) = _make_compiled_wedetect_fns(model, fold_bn=fold_bn)
 
     @property
     def model(self) -> WeDetect:
@@ -336,7 +410,13 @@ class WeDetectPredictor:
         batch = self._tokenizer.encode_batch(texts, pad_to_multiple_of=pad_to_multiple_of)
         input_ids = jnp.asarray(batch.input_ids, dtype=jnp.int32)
         attention_mask = jnp.asarray(batch.attention_mask, dtype=jnp.int32)
-        return _jit_encode_text(self._model, input_ids, attention_mask)
+        if self._compiled_encode_text is None:
+            msg = (
+                "Cannot call encode_texts() because this WeDetect instance has no text_model "
+                "(constructed with include_text=False or reparameterized for closed-set inference)."
+            )
+            raise RuntimeError(msg)
+        return self._compiled_encode_text(input_ids, attention_mask)
 
     def reparameterize(
         self,
@@ -394,15 +474,15 @@ class WeDetectPredictor:
         post_nms_topk: int | None = None,
     ) -> DetectionResult:
         """Run end-to-end letterbox -> JIT vision forward -> NMS -> box rescaling."""
-        lb = letterbox_image(image, target_size=self._input_size)
-        img_jax = jnp.asarray(lb.image, dtype=self._model.config.dtype)
+        lb = letterbox_image(image, target_size=self._input_size, normalize=False)
+        img_u8 = jnp.asarray(lb.image, dtype=jnp.uint8)
 
         resolved_names: tuple[str, ...] | None = (
             tuple(class_names) if class_names is not None else self._class_names
         )
 
         if self.is_reparameterized:
-            raw_scores, raw_bboxes = _jit_forward_wedetect_reparam(self._model, img_jax)
+            raw_scores, raw_bboxes = self._compiled_reparam(img_u8)
         else:
             if text_embeddings is not None:
                 txt_jax = jnp.asarray(text_embeddings, dtype=self._model.config.dtype)
@@ -416,7 +496,7 @@ class WeDetectPredictor:
                     "or text_embeddings= (or call reparameterize() first)."
                 )
                 raise ValueError(msg)
-            raw_scores, raw_bboxes = _jit_forward_wedetect_ov(self._model, img_jax, txt_jax)
+            raw_scores, raw_bboxes = self._compiled_ov(img_u8, txt_jax)
 
         scores_np = np.asarray(raw_scores, dtype=np.float32)
         bboxes_np = np.asarray(raw_bboxes, dtype=np.float32)
@@ -459,13 +539,23 @@ class WeDetectUniPredictor:
         iou_thr: float = 0.7,
         keep_top_k: int = 100,
         enable_cache: bool = False,
+        fold_bn: bool = True,
     ) -> None:
         self._model = model
         self._input_size = model.config.img_size if input_size is None else input_size
         self.score_thr = score_thr
         self.iou_thr = iou_thr
         self.keep_top_k = keep_top_k
+        self._fold_bn = fold_bn
         _enable_cache_if_requested(enable_cache)
+        self._compiled_uni = _make_compiled_uni_fn(model, fold_bn=fold_bn)
+        # Precompute per-anchor retrieval scale/bias constants on CPU once (avoids per-frame
+        # un-jitted GPU broadcast & D2H transfer).
+        grid_sizes = model.get_level_grid_sizes(self._input_size)
+        scale_exp_j, bias_j = model.bbox_head.get_scale_bias()
+        anchor_scales_j, anchor_biases_j = build_level_constants(grid_sizes, scale_exp_j, bias_j)
+        self._anchor_scales = np.asarray(anchor_scales_j, dtype=np.float32)
+        self._anchor_biases = np.asarray(anchor_biases_j, dtype=np.float32)
 
     @property
     def model(self) -> WeDetectUni:
@@ -533,35 +623,42 @@ class WeDetectUniPredictor:
         keep_top_k: int | None = None,
     ) -> ProposalResult:
         """Extract class-agnostic proposals, BN region embeddings, and retrieval constants."""
-        lb = letterbox_image(image, target_size=self._input_size)
-        img_jax = jnp.asarray(lb.image, dtype=self._model.config.dtype)
+        lb = letterbox_image(image, target_size=self._input_size, normalize=False)
+        img_u8 = jnp.asarray(lb.image, dtype=jnp.uint8)
 
-        scores_j, bboxes_j, embeds_j, scale_exp_j, bias_j = _jit_forward_uni(self._model, img_jax)
-        scores_np = np.asarray(scores_j, dtype=np.float32)
+        obj_scores_j, bboxes_j, embeds_j = self._compiled_uni(img_u8)
+        obj_scores_np = np.asarray(obj_scores_j, dtype=np.float32)
         bboxes_np = np.asarray(bboxes_j, dtype=np.float32)
-        embeds_np = np.asarray(embeds_j[0], dtype=np.float32)
 
-        grid_sizes = self._model.get_level_grid_sizes(self._input_size)
-        anchor_scales_j, anchor_biases_j = build_level_constants(grid_sizes, scale_exp_j, bias_j)
-        anchor_scales = np.asarray(anchor_scales_j, dtype=np.float32)
-        anchor_biases = np.asarray(anchor_biases_j, dtype=np.float32)
-
+        resolved_top_k = self.keep_top_k if keep_top_k is None else keep_top_k
         kept_boxes, kept_scores, anchor_idx = proposal_nms(
-            scores_np,
+            obj_scores_np,
             bboxes_np,
             score_thr=self.score_thr if score_thr is None else score_thr,
             iou_thr=self.iou_thr if iou_thr is None else iou_thr,
-            keep_top_k=self.keep_top_k if keep_top_k is None else keep_top_k,
+            keep_top_k=resolved_top_k,
         )
         rescaled = rescale_bboxes(
             kept_boxes, lb.ratio, lb.offset_x, lb.offset_y, lb.ori_size, clip=True
         )
+        num_kept = anchor_idx.size
+        if num_kept == 0:
+            kept_embeds = np.empty((0, self._model.config.embed_dims), dtype=np.float32)
+        else:
+            # Pad indices to a static bucket and gather on GPU so only <= M kept region
+            # embeddings (~0.3 MB) cross PCIe instead of the full (8400|33600, 768) grid.
+            bucket = _bucket_proposal_count(num_kept)
+            padded_idx = np.zeros((bucket,), dtype=np.int32)
+            padded_idx[:num_kept] = anchor_idx.astype(np.int32, copy=False)
+            gathered = _jit_gather_embeds(embeds_j, jnp.asarray(padded_idx, dtype=jnp.int32))
+            kept_embeds = np.asarray(gathered[:num_kept], dtype=np.float32)
+
         return ProposalResult(
             boxes=rescaled,
             scores=kept_scores,
-            embeddings=embeds_np[anchor_idx],
-            scales=anchor_scales[anchor_idx],
-            biases=anchor_biases[anchor_idx],
+            embeddings=kept_embeds,
+            scales=self._anchor_scales[anchor_idx],
+            biases=self._anchor_biases[anchor_idx],
             anchor_indices=anchor_idx,
         )
 
@@ -853,6 +950,7 @@ class WeDetectRefPredictor:
         min_pixels: int | None = None,
         max_pixels: int | None = None,
         enable_cache: bool = False,
+        bucket_shapes: bool = True,
     ) -> None:
         self._ref_model = ref_model
         if isinstance(proposal_predictor, WeDetectUni):
@@ -864,7 +962,9 @@ class WeDetectRefPredictor:
         self._tokenizer = tokenizer
         self.min_pixels = min_pixels
         self.max_pixels = max_pixels
+        self._bucket_shapes = bucket_shapes
         _enable_cache_if_requested(enable_cache)
+        self._compiled_ref = _make_compiled_ref_fn(ref_model)
 
     @property
     def ref_model(self) -> WeDetectRef:
@@ -1025,16 +1125,53 @@ class WeDetectRefPredictor:
             vocab_size=rcfg.text_config.vocab_size,
         )
 
-        probs_seq = _jit_forward_ref(
-            self._ref_model,
-            jnp.asarray(input_ids_np, dtype=jnp.int32),
+        orig_seq_len = int(input_ids_np.shape[1])
+        if self._bucket_shapes:
+            # Pad variable proposal counts and sequence lengths into static buckets to prevent
+            # per-image 2B/4B LLM recompilations while keeping causal outputs bit-exact via
+            # right-padding + attention_mask.
+            padded_props = _bucket_proposal_count(num_proposals)
+            if padded_props > num_proposals:
+                pad_boxes = np.tile(
+                    np.array([[0.0, 0.0, 1.0, 1.0]], dtype=np.float32),
+                    (padded_props - num_proposals, 1),
+                )
+                model_boxes_np = np.concatenate((boxes_np, pad_boxes), axis=0)
+            else:
+                model_boxes_np = boxes_np
+
+            padded_seq_len = _bucket_seq_len(orig_seq_len)
+            if padded_seq_len > orig_seq_len:
+                reserved = {
+                    rcfg.image_token_id,
+                    rcfg.vision_start_token_id,
+                    rcfg.vision_end_token_id,
+                    rcfg.object_token_id,
+                }
+                pad_tok = next(i for i in range(rcfg.text_config.vocab_size) if i not in reserved)
+                model_ids_np = np.full((1, padded_seq_len), pad_tok, dtype=np.int32)
+                model_ids_np[:, :orig_seq_len] = input_ids_np
+                attn_mask_np = np.zeros((1, padded_seq_len), dtype=np.int32)
+                attn_mask_np[:, :orig_seq_len] = 1
+                attn_mask_j: jax.Array | None = jnp.asarray(attn_mask_np, dtype=jnp.int32)
+            else:
+                model_ids_np = input_ids_np
+                attn_mask_j = None
+        else:
+            model_boxes_np = boxes_np
+            model_ids_np = input_ids_np
+            attn_mask_j = None
+
+        probs_seq = self._compiled_ref(
+            jnp.asarray(model_ids_np, dtype=jnp.int32),
             jnp.asarray(prep.pixel_values, dtype=rcfg.dtype),
             grid_thw,
-            jnp.asarray(boxes_np[None, ...], dtype=jnp.float32),
+            jnp.asarray(model_boxes_np[None, ...], dtype=jnp.float32),
             jnp.asarray([[prep.ori_size[0], prep.ori_size[1]]], dtype=jnp.float32),
+            attn_mask_j,
         )
         obj_mask = input_ids_np[0] == rcfg.object_token_id
-        ref_scores = np.asarray(probs_seq[0, :, 0], dtype=np.float32)[obj_mask]
+        ref_scores = np.asarray(probs_seq[0, :orig_seq_len, 0], dtype=np.float32)[obj_mask]
 
         keep = np.nonzero(ref_scores >= score_thr)[0]
         if keep.size == 0:

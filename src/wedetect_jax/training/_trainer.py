@@ -20,11 +20,11 @@ from wedetect_jax.training._steps import (
     RefTrainStepMetrics,
     TrainStepMetrics,
     build_optimizer,
-    wedetect_eval_step,
-    wedetect_ref_grounding_train_step,
-    wedetect_ref_train_step,
-    wedetect_train_step,
-    wedetect_uni_train_step,
+    make_wedetect_eval_step,
+    make_wedetect_ref_grounding_train_step,
+    make_wedetect_ref_train_step,
+    make_wedetect_train_step,
+    make_wedetect_uni_train_step,
 )
 
 if TYPE_CHECKING:
@@ -85,6 +85,17 @@ def _as_batch_iterator(
     if _is_grain_iterator(it):
         return it, cast("grain.DatasetIterator[Any]", it)
     return it, None
+
+
+def _flush_pending_losses(
+    pending: list[tuple[int, jax.Array]],
+    history: list[tuple[int, float]],
+) -> None:
+    """Materialize buffered device loss scalars to host floats without per-step sync."""
+    if not pending:
+        return
+    history.extend((step, float(loss_arr)) for step, loss_arr in pending)
+    pending.clear()
 
 
 def _init_trainer_state[M: nnx.Module](
@@ -185,35 +196,41 @@ class WeDetectTrainer:
             else None
         )
 
-        totals = {"total_loss": 0.0, "loss_cls": 0.0, "loss_bbox": 0.0, "loss_dfl": 0.0}
-        count = 0
+        eval_step = make_wedetect_eval_step(
+            eval_mod,
+            loss_config=self.config.loss,
+            normalize_text=normalize_text,
+            class_agnostic=False,
+        )
+        pending_breakdowns: list[Any] = []
         for idx, raw_batch in enumerate(val_batches):
             if max_batches is not None and idx >= max_batches:
                 break
             sharded = self.sharding.shard_batch(
                 {k: raw_batch[k] for k in _DETECTION_BATCH_KEYS if k in raw_batch}
             )
-            breakdown = wedetect_eval_step(
-                eval_mod,
-                sharded["image"],
-                sharded["gt_bboxes"],
-                sharded["gt_labels"],
-                sharded["gt_mask"],
-                text_embeddings=rep_txt_emb,
-                text_input_ids=rep_txt_ids,
-                text_attention_mask=rep_txt_mask,
-                loss_config=self.config.loss,
-                normalize_text=normalize_text,
+            pending_breakdowns.append(
+                eval_step(
+                    sharded["image"],
+                    sharded["gt_bboxes"],
+                    sharded["gt_labels"],
+                    sharded["gt_mask"],
+                    rep_txt_emb,
+                    rep_txt_ids,
+                    rep_txt_mask,
+                )
             )
+
+        count = len(pending_breakdowns)
+        if count == 0:
+            msg = "Validation iterable yielded zero batches."
+            raise ValueError(msg)
+        totals = {"total_loss": 0.0, "loss_cls": 0.0, "loss_bbox": 0.0, "loss_dfl": 0.0}
+        for breakdown in pending_breakdowns:
             totals["total_loss"] += float(breakdown.total_loss)
             totals["loss_cls"] += float(breakdown.loss_cls)
             totals["loss_bbox"] += float(breakdown.loss_bbox)
             totals["loss_dfl"] += float(breakdown.loss_dfl)
-            count += 1
-
-        if count == 0:
-            msg = "Validation iterable yielded zero batches."
-            raise ValueError(msg)
         return {k: v / float(count) for k, v in totals.items()}
 
     def train(
@@ -265,72 +282,95 @@ class WeDetectTrainer:
                 stack.enter_context(jax.profiler.trace(str(trace_path)))
 
             start_step = self.train_state.step
-            for step in range(start_step + 1, target_steps + 1):
-                with jax.profiler.StepTraceAnnotation("train", step_num=step):
-                    try:
-                        raw_batch = next(train_iter)
-                    except StopIteration:
-                        if dataset_factory is None:
-                            raise
-                        train_iter, grain_iter = _as_batch_iterator(dataset_factory())
-                        raw_batch = next(train_iter)
+            pure_step = make_wedetect_train_step(
+                self.train_state.model,
+                self.train_state.optimizer,
+                loss_config=self.config.loss,
+                normalize_text=normalize_text,
+            )
+            model_state = nnx.state(self.train_state.model)
+            opt_state = nnx.state(self.train_state.optimizer)
+            pending_losses: list[tuple[int, jax.Array]] = []
+            log_interval = max(1, self.config.log_interval_steps)
 
-                    sharded = self.sharding.shard_batch(
-                        {k: raw_batch[k] for k in _DETECTION_BATCH_KEYS if k in raw_batch}
-                    )
-                    ema_decay = self.sharding.replicate_state(
-                        effective_ema_decay(
-                            self.config.ema_decay,
-                            step,
-                            warmup_steps=self.config.ema_warmup_steps,
+            try:
+                for step in range(start_step + 1, target_steps + 1):
+                    with jax.profiler.StepTraceAnnotation("train", step_num=step):
+                        try:
+                            raw_batch = next(train_iter)
+                        except StopIteration:
+                            if dataset_factory is None:
+                                raise
+                            train_iter, grain_iter = _as_batch_iterator(dataset_factory())
+                            raw_batch = next(train_iter)
+
+                        sharded = self.sharding.shard_batch(
+                            {k: raw_batch[k] for k in _DETECTION_BATCH_KEYS if k in raw_batch}
                         )
-                        if self.config.ema_enabled
-                        else jnp.asarray(0.0, dtype=jnp.float32)
-                    )
-                    metrics, next_ema = wedetect_train_step(
-                        self.train_state.model,
-                        self.train_state.optimizer,
-                        self.train_state.ema_state,
-                        sharded["image"],
-                        sharded["gt_bboxes"],
-                        sharded["gt_labels"],
-                        sharded["gt_mask"],
-                        text_embeddings=rep_txt_emb,
-                        text_input_ids=rep_txt_ids,
-                        text_attention_mask=rep_txt_mask,
-                        loss_config=self.config.loss,
-                        ema_decay=ema_decay,
-                        normalize_text=normalize_text,
-                    )
-                    self.train_state.ema_state = next_ema
-                    self.train_state.step = step
-                    loss_history.append((step, float(metrics.total_loss)))
+                        ema_decay = self.sharding.replicate_state(
+                            effective_ema_decay(
+                                self.config.ema_decay,
+                                step,
+                                warmup_steps=self.config.ema_warmup_steps,
+                            )
+                            if self.config.ema_enabled
+                            else jnp.asarray(0.0, dtype=jnp.float32)
+                        )
+                        model_state, opt_state, next_ema, metrics = pure_step(
+                            model_state,
+                            opt_state,
+                            self.train_state.ema_state,
+                            sharded["image"],
+                            sharded["gt_bboxes"],
+                            sharded["gt_labels"],
+                            sharded["gt_mask"],
+                            rep_txt_emb,
+                            rep_txt_ids,
+                            rep_txt_mask,
+                            ema_decay,
+                        )
+                        self.train_state.ema_state = next_ema
+                        self.train_state.step = step
+                        pending_losses.append((step, metrics.total_loss))
 
-                if step_callback is not None:
-                    step_callback(step, metrics)
+                    if step_callback is not None:
+                        _flush_pending_losses(pending_losses, loss_history)
+                        step_callback(step, metrics)
+                    elif step % log_interval == 0 or step == target_steps:
+                        _flush_pending_losses(pending_losses, loss_history)
 
-                if (
-                    val_data is not None
-                    and self.config.eval_interval_steps > 0
-                    and (step % self.config.eval_interval_steps == 0 or step == target_steps)
-                ):
-                    val_metrics = self.evaluate(
-                        val_data,
-                        text_embeddings=text_embeddings,
-                        text_input_ids=text_input_ids,
-                        text_attention_mask=text_attention_mask,
-                        max_batches=self.config.eval_max_batches,
-                        normalize_text=normalize_text,
+                    need_eval = (
+                        val_data is not None
+                        and self.config.eval_interval_steps > 0
+                        and (step % self.config.eval_interval_steps == 0 or step == target_steps)
                     )
-                    eval_history.append((step, val_metrics))
+                    need_ckpt = checkpointer.should_save(step) or step == target_steps
+                    if need_eval or need_ckpt:
+                        nnx.update(self.train_state.model, model_state)
+                        nnx.update(self.train_state.optimizer, opt_state)
 
-                if (checkpointer.should_save(step) or step == target_steps) and checkpointer.save(
-                    step,
-                    self.train_state,
-                    data_iter=grain_iter,
-                    force=(step == target_steps),
-                ):
-                    last_ckpt_step = step
+                    if need_eval and val_data is not None:
+                        val_metrics = self.evaluate(
+                            val_data,
+                            text_embeddings=text_embeddings,
+                            text_input_ids=text_input_ids,
+                            text_attention_mask=text_attention_mask,
+                            max_batches=self.config.eval_max_batches,
+                            normalize_text=normalize_text,
+                        )
+                        eval_history.append((step, val_metrics))
+
+                    if need_ckpt and checkpointer.save(
+                        step,
+                        self.train_state,
+                        data_iter=grain_iter,
+                        force=(step == target_steps),
+                    ):
+                        last_ckpt_step = step
+            finally:
+                _flush_pending_losses(pending_losses, loss_history)
+                nnx.update(self.train_state.model, model_state)
+                nnx.update(self.train_state.optimizer, opt_state)
 
             checkpointer.wait_until_finished()
 
@@ -407,101 +447,133 @@ class WeDetectUniTrainer:
                 stack.enter_context(jax.profiler.trace(str(trace_path)))
 
             start_step = self.train_state.step
-            for step in range(start_step + 1, target_steps + 1):
-                with jax.profiler.StepTraceAnnotation("train", step_num=step):
-                    try:
-                        raw_batch = next(train_iter)
-                    except StopIteration:
-                        if dataset_factory is None:
-                            raise
-                        train_iter, grain_iter = _as_batch_iterator(dataset_factory())
-                        raw_batch = next(train_iter)
+            pure_step = make_wedetect_uni_train_step(
+                self.train_state.model,
+                self.train_state.optimizer,
+                loss_config=self.config.loss,
+                normalize_prompts=normalize_prompts,
+                class_agnostic=class_agnostic,
+                train_bn=resolved_train_bn,
+            )
+            model_state = nnx.state(self.train_state.model)
+            opt_state = nnx.state(self.train_state.optimizer)
+            pending_losses: list[tuple[int, jax.Array]] = []
+            log_interval = max(1, self.config.log_interval_steps)
 
-                    sharded = self.sharding.shard_batch(
-                        {k: raw_batch[k] for k in _DETECTION_BATCH_KEYS if k in raw_batch}
-                    )
-                    ema_decay = (
-                        effective_ema_decay(
-                            self.config.ema_decay,
-                            step,
-                            warmup_steps=self.config.ema_warmup_steps,
-                        )
-                        if self.config.ema_enabled
-                        else jnp.asarray(0.0, dtype=jnp.float32)
-                    )
-                    metrics, next_ema = wedetect_uni_train_step(
-                        self.train_state.model,
-                        self.train_state.optimizer,
-                        self.train_state.ema_state,
-                        sharded["image"],
-                        sharded["gt_bboxes"],
-                        sharded["gt_mask"],
-                        gt_labels=sharded.get("gt_labels"),
-                        loss_config=self.config.loss,
-                        ema_decay=ema_decay,
-                        normalize_prompts=normalize_prompts,
-                        class_agnostic=class_agnostic,
-                        train_bn=resolved_train_bn,
-                    )
-                    self.train_state.ema_state = next_ema
-                    self.train_state.step = step
-                    loss_history.append((step, float(metrics.total_loss)))
+            try:
+                for step in range(start_step + 1, target_steps + 1):
+                    with jax.profiler.StepTraceAnnotation("train", step_num=step):
+                        try:
+                            raw_batch = next(train_iter)
+                        except StopIteration:
+                            if dataset_factory is None:
+                                raise
+                            train_iter, grain_iter = _as_batch_iterator(dataset_factory())
+                            raw_batch = next(train_iter)
 
-                if step_callback is not None:
-                    step_callback(step, metrics)
+                        sharded = self.sharding.shard_batch(
+                            {k: raw_batch[k] for k in _DETECTION_BATCH_KEYS if k in raw_batch}
+                        )
+                        ema_decay = self.sharding.replicate_state(
+                            effective_ema_decay(
+                                self.config.ema_decay,
+                                step,
+                                warmup_steps=self.config.ema_warmup_steps,
+                            )
+                            if self.config.ema_enabled
+                            else jnp.asarray(0.0, dtype=jnp.float32)
+                        )
+                        model_state, opt_state, next_ema, metrics = pure_step(
+                            model_state,
+                            opt_state,
+                            self.train_state.ema_state,
+                            sharded["image"],
+                            sharded["gt_bboxes"],
+                            sharded["gt_mask"],
+                            sharded.get("gt_labels"),
+                            ema_decay,
+                        )
+                        self.train_state.ema_state = next_ema
+                        self.train_state.step = step
+                        pending_losses.append((step, metrics.total_loss))
 
-                if (
-                    val_data is not None
-                    and self.config.eval_interval_steps > 0
-                    and (step % self.config.eval_interval_steps == 0 or step == target_steps)
-                ):
-                    eval_mod = (
-                        ema_model(self.train_state.model, self.train_state.ema_state)
-                        if self.train_state.ema_state is not None
-                        else self.train_state.model
+                    if step_callback is not None:
+                        _flush_pending_losses(pending_losses, loss_history)
+                        step_callback(step, metrics)
+                    elif step % log_interval == 0 or step == target_steps:
+                        _flush_pending_losses(pending_losses, loss_history)
+
+                    need_eval = (
+                        val_data is not None
+                        and self.config.eval_interval_steps > 0
+                        and (step % self.config.eval_interval_steps == 0 or step == target_steps)
                     )
-                    totals = {"total_loss": 0.0, "loss_cls": 0.0, "loss_bbox": 0.0, "loss_dfl": 0.0}
-                    count = 0
-                    for idx, raw_val in enumerate(val_data):
-                        if (
-                            self.config.eval_max_batches is not None
-                            and idx >= self.config.eval_max_batches
-                        ):
-                            break
-                        val_sharded = self.sharding.shard_batch(
-                            {k: raw_val[k] for k in _DETECTION_BATCH_KEYS if k in raw_val}
+                    need_ckpt = checkpointer.should_save(step) or step == target_steps
+                    if need_eval or need_ckpt:
+                        nnx.update(self.train_state.model, model_state)
+                        nnx.update(self.train_state.optimizer, opt_state)
+
+                    if need_eval and val_data is not None:
+                        eval_mod = (
+                            ema_model(self.train_state.model, self.train_state.ema_state)
+                            if self.train_state.ema_state is not None
+                            else self.train_state.model
                         )
-                        gt_lbls = val_sharded.get(
-                            "gt_labels",
-                            jnp.zeros(val_sharded["gt_bboxes"].shape[:2], dtype=jnp.int32),
-                        )
-                        breakdown = wedetect_eval_step(
+                        eval_step = make_wedetect_eval_step(
                             eval_mod,
-                            val_sharded["image"],
-                            val_sharded["gt_bboxes"],
-                            gt_lbls,
-                            val_sharded["gt_mask"],
                             loss_config=self.config.loss,
                             normalize_text=normalize_prompts,
                             class_agnostic=class_agnostic,
                         )
-                        totals["total_loss"] += float(breakdown.total_loss)
-                        totals["loss_cls"] += float(breakdown.loss_cls)
-                        totals["loss_bbox"] += float(breakdown.loss_bbox)
-                        totals["loss_dfl"] += float(breakdown.loss_dfl)
-                        count += 1
-                    if count > 0:
-                        eval_history.append(
-                            (step, {k: v / float(count) for k, v in totals.items()})
-                        )
+                        pending_val: list[Any] = []
+                        for idx, raw_val in enumerate(val_data):
+                            if (
+                                self.config.eval_max_batches is not None
+                                and idx >= self.config.eval_max_batches
+                            ):
+                                break
+                            val_sharded = self.sharding.shard_batch(
+                                {k: raw_val[k] for k in _DETECTION_BATCH_KEYS if k in raw_val}
+                            )
+                            gt_lbls = val_sharded.get(
+                                "gt_labels",
+                                jnp.zeros(val_sharded["gt_bboxes"].shape[:2], dtype=jnp.int32),
+                            )
+                            pending_val.append(
+                                eval_step(
+                                    val_sharded["image"],
+                                    val_sharded["gt_bboxes"],
+                                    gt_lbls,
+                                    val_sharded["gt_mask"],
+                                )
+                            )
+                        if pending_val:
+                            totals = {
+                                "total_loss": 0.0,
+                                "loss_cls": 0.0,
+                                "loss_bbox": 0.0,
+                                "loss_dfl": 0.0,
+                            }
+                            for breakdown in pending_val:
+                                totals["total_loss"] += float(breakdown.total_loss)
+                                totals["loss_cls"] += float(breakdown.loss_cls)
+                                totals["loss_bbox"] += float(breakdown.loss_bbox)
+                                totals["loss_dfl"] += float(breakdown.loss_dfl)
+                            eval_history.append(
+                                (step, {k: v / float(len(pending_val)) for k, v in totals.items()})
+                            )
 
-                if (checkpointer.should_save(step) or step == target_steps) and checkpointer.save(
-                    step,
-                    self.train_state,
-                    data_iter=grain_iter,
-                    force=(step == target_steps),
-                ):
-                    last_ckpt_step = step
+                    if need_ckpt and checkpointer.save(
+                        step,
+                        self.train_state,
+                        data_iter=grain_iter,
+                        force=(step == target_steps),
+                    ):
+                        last_ckpt_step = step
+            finally:
+                _flush_pending_losses(pending_losses, loss_history)
+                nnx.update(self.train_state.model, model_state)
+                nnx.update(self.train_state.optimizer, opt_state)
 
             checkpointer.wait_until_finished()
 
@@ -576,104 +648,130 @@ class WeDetectRefTrainer[R: WeDetectRef | WeDetectRefGrounding]:
                 stack.enter_context(jax.profiler.trace(str(trace_path)))
 
             start_step = self.train_state.step
-            for step in range(start_step + 1, target_steps + 1):
-                with jax.profiler.StepTraceAnnotation("train", step_num=step):
-                    try:
-                        raw_batch = next(train_iter)
-                    except StopIteration:
-                        if dataset_factory is None:
-                            raise
-                        train_iter, grain_iter = _as_batch_iterator(dataset_factory())
-                        raw_batch = next(train_iter)
+            model = self.train_state.model
+            is_grounding = isinstance(model, WeDetectRefGrounding)
+            pure_step: Any = (
+                make_wedetect_ref_grounding_train_step(
+                    model,
+                    cast("Any", self.train_state.optimizer),
+                    ignore_index=self.config.ignore_index,
+                    shift_labels=self.config.shift_lm_labels,
+                )
+                if is_grounding
+                else make_wedetect_ref_train_step(
+                    cast("WeDetectRef", model),
+                    cast("Any", self.train_state.optimizer),
+                    focal_alpha=self.config.focal_alpha,
+                    focal_gamma=self.config.focal_gamma,
+                )
+            )
+            model_state = nnx.state(self.train_state.model)
+            opt_state = nnx.state(self.train_state.optimizer)
+            pending_losses: list[tuple[int, jax.Array]] = []
+            log_interval = max(1, self.config.log_interval_steps)
 
-                    step_grid = (
-                        tuple(int(v) for v in raw_batch["image_grid_thw"])
-                        if "image_grid_thw" in raw_batch
-                        else image_grid_thw
-                    )
-                    grid_thw: tuple[int, int, int] | None = (
-                        (step_grid[0], step_grid[1], step_grid[2])
-                        if step_grid is not None
-                        else None
-                    )
-                    array_batch = {
-                        k: raw_batch[k]
-                        for k in _REF_ARRAY_KEYS
-                        if k in raw_batch and raw_batch[k] is not None
-                    }
-                    sharded = self.sharding.shard_batch(array_batch)
-                    ema_decay = (
-                        effective_ema_decay(
-                            self.config.ema_decay,
-                            step,
-                            warmup_steps=self.config.ema_warmup_steps,
-                        )
-                        if self.config.ema_enabled
-                        else jnp.asarray(0.0, dtype=jnp.float32)
-                    )
+            try:
+                for step in range(start_step + 1, target_steps + 1):
+                    with jax.profiler.StepTraceAnnotation("train", step_num=step):
+                        try:
+                            raw_batch = next(train_iter)
+                        except StopIteration:
+                            if dataset_factory is None:
+                                raise
+                            train_iter, grain_iter = _as_batch_iterator(dataset_factory())
+                            raw_batch = next(train_iter)
 
-                    model = self.train_state.model
-                    if isinstance(model, WeDetectRefGrounding):
-                        opt_grounding: Any = self.train_state.optimizer
-                        metrics, next_ema = wedetect_ref_grounding_train_step(
-                            model,
-                            opt_grounding,
-                            self.train_state.ema_state,
-                            sharded["input_ids"],
-                            sharded["labels"],
-                            pixel_values=sharded.get("pixel_values"),
-                            image_grid_thw=grid_thw,
-                            bboxes=sharded.get("bboxes", sharded.get("proposals")),
-                            ori_shapes=sharded.get("ori_shapes"),
-                            attention_mask=sharded.get("attention_mask"),
-                            position_ids=sharded.get("position_ids"),
-                            ignore_index=self.config.ignore_index,
-                            shift_labels=self.config.shift_lm_labels,
-                            ema_decay=ema_decay,
+                        step_grid = (
+                            tuple(int(v) for v in raw_batch["image_grid_thw"])
+                            if "image_grid_thw" in raw_batch
+                            else image_grid_thw
                         )
-                    else:
-                        if grid_thw is None:
-                            msg = (
-                                "image_grid_thw must be supplied as an argument or batch key "
-                                "for Stage 3 WeDetectRef training."
+                        grid_thw: tuple[int, int, int] | None = (
+                            (step_grid[0], step_grid[1], step_grid[2])
+                            if step_grid is not None
+                            else None
+                        )
+                        array_batch = {
+                            k: raw_batch[k]
+                            for k in _REF_ARRAY_KEYS
+                            if k in raw_batch and raw_batch[k] is not None
+                        }
+                        sharded = self.sharding.shard_batch(array_batch)
+                        ema_decay = self.sharding.replicate_state(
+                            effective_ema_decay(
+                                self.config.ema_decay,
+                                step,
+                                warmup_steps=self.config.ema_warmup_steps,
                             )
-                            raise ValueError(msg)
-                        opt_ref: Any = self.train_state.optimizer
-                        ref_boxes = (
-                            sharded["bboxes"] if "bboxes" in sharded else sharded["proposals"]
-                        )
-                        metrics, next_ema = wedetect_ref_train_step(
-                            model,
-                            opt_ref,
-                            self.train_state.ema_state,
-                            sharded["input_ids"],
-                            sharded["pixel_values"],
-                            ref_boxes,
-                            sharded["proposal_targets"],
-                            image_grid_thw=grid_thw,
-                            proposal_mask=sharded.get("proposal_mask"),
-                            ori_shapes=sharded.get("ori_shapes"),
-                            attention_mask=sharded.get("attention_mask"),
-                            position_ids=sharded.get("position_ids"),
-                            focal_alpha=self.config.focal_alpha,
-                            focal_gamma=self.config.focal_gamma,
-                            ema_decay=ema_decay,
+                            if self.config.ema_enabled
+                            else jnp.asarray(0.0, dtype=jnp.float32)
                         )
 
-                    self.train_state.ema_state = next_ema
-                    self.train_state.step = step
-                    loss_history.append((step, float(metrics.total_loss)))
+                        if is_grounding:
+                            model_state, opt_state, next_ema, metrics = pure_step(
+                                model_state,
+                                opt_state,
+                                self.train_state.ema_state,
+                                sharded["input_ids"],
+                                sharded["labels"],
+                                pixel_values=sharded.get("pixel_values"),
+                                image_grid_thw=grid_thw,
+                                bboxes=sharded.get("bboxes", sharded.get("proposals")),
+                                ori_shapes=sharded.get("ori_shapes"),
+                                attention_mask=sharded.get("attention_mask"),
+                                position_ids=sharded.get("position_ids"),
+                                ema_decay=ema_decay,
+                            )
+                        else:
+                            if grid_thw is None:
+                                msg = (
+                                    "image_grid_thw must be supplied as an argument or batch key "
+                                    "for Stage 3 WeDetectRef training."
+                                )
+                                raise ValueError(msg)
+                            ref_boxes = (
+                                sharded["bboxes"] if "bboxes" in sharded else sharded["proposals"]
+                            )
+                            model_state, opt_state, next_ema, metrics = pure_step(
+                                model_state,
+                                opt_state,
+                                self.train_state.ema_state,
+                                sharded["input_ids"],
+                                sharded["pixel_values"],
+                                ref_boxes,
+                                sharded["proposal_targets"],
+                                image_grid_thw=grid_thw,
+                                proposal_mask=sharded.get("proposal_mask"),
+                                ori_shapes=sharded.get("ori_shapes"),
+                                attention_mask=sharded.get("attention_mask"),
+                                position_ids=sharded.get("position_ids"),
+                                ema_decay=ema_decay,
+                            )
 
-                if step_callback is not None:
-                    step_callback(step, metrics)
+                        self.train_state.ema_state = next_ema
+                        self.train_state.step = step
+                        pending_losses.append((step, metrics.total_loss))
 
-                if (checkpointer.should_save(step) or step == target_steps) and checkpointer.save(
-                    step,
-                    self.train_state,
-                    data_iter=grain_iter,
-                    force=(step == target_steps),
-                ):
-                    last_ckpt_step = step
+                    if step_callback is not None:
+                        _flush_pending_losses(pending_losses, loss_history)
+                        step_callback(step, metrics)
+                    elif step % log_interval == 0 or step == target_steps:
+                        _flush_pending_losses(pending_losses, loss_history)
+
+                    if checkpointer.should_save(step) or step == target_steps:
+                        nnx.update(self.train_state.model, model_state)
+                        nnx.update(self.train_state.optimizer, opt_state)
+                        if checkpointer.save(
+                            step,
+                            self.train_state,
+                            data_iter=grain_iter,
+                            force=(step == target_steps),
+                        ):
+                            last_ckpt_step = step
+            finally:
+                _flush_pending_losses(pending_losses, loss_history)
+                nnx.update(self.train_state.model, model_state)
+                nnx.update(self.train_state.optimizer, opt_state)
 
             checkpointer.wait_until_finished()
 

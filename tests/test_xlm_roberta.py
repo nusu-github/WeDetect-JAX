@@ -129,16 +129,17 @@ def test_xlm_roberta_padding_invariance() -> None:
 
     out_short = backbone.model(short_ids, short_mask, train=False)
     out_padded = backbone.model(padded_ids, padded_mask, train=False)
+    # Tolerance 5e-5 accommodates GPU cuBLAS GEMM tiling order differences across sequence lengths.
     np.testing.assert_allclose(
         np.asarray(out_padded.last_hidden_state[:, :4, :]),
         np.asarray(out_short.last_hidden_state),
-        atol=1e-5,
-        rtol=1e-5,
+        atol=5e-5,
+        rtol=5e-5,
     )
 
     emb_short = backbone(short_ids, short_mask, train=False)
     emb_padded = backbone(padded_ids, padded_mask, train=False)
-    np.testing.assert_allclose(np.asarray(emb_padded), np.asarray(emb_short), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(emb_padded), np.asarray(emb_short), atol=5e-5, rtol=5e-5)
 
 
 def test_xlm_roberta_l2_norm_and_backward() -> None:

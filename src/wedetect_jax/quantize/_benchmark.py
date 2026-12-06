@@ -5,7 +5,7 @@ from __future__ import annotations
 import statistics
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import jax
 import numpy as np
@@ -123,6 +123,10 @@ def benchmark_model(
 ) -> BenchmarkResult:
     """Benchmark JIT-compiled eval-mode forward latency of a WeDetect or generic NNX model.
 
+    Splits the NNX module graph once and closes over frozen parameters inside pure
+    ``@jax.jit`` so measurements capture compiled accelerator execution rather than
+    per-call ``@nnx.jit`` Python graph traversal overhead.
+
     Args:
         model: Flax NNX module (:class:`WeDetect`, :class:`WeDetectUni`, etc.).
         sample_input: Batched input array of shape ``(B, ...)``.
@@ -134,18 +138,19 @@ def benchmark_model(
         :class:`BenchmarkResult` summarizing latency and FPS.
     """
     batch_size = sample_input.shape[0] if sample_input.ndim > 0 else 1
+    graphdef, state = nnx.split(model)
 
     if isinstance(model, WeDetect):
         if text_embeddings is not None:
 
-            @nnx.jit
-            def _step_ov(m: WeDetect, x: jax.Array, txt: jax.Array) -> tuple[jax.Array, jax.Array]:
+            @jax.jit
+            def _step_ov(x: jax.Array, txt: jax.Array) -> tuple[jax.Array, jax.Array]:
+                m = cast("WeDetect", nnx.merge(graphdef, state))
                 out = m.forward_vision(x, txt, train=False)
                 return out.scores, out.bboxes
 
             return benchmark_fn(
                 _step_ov,
-                model,
                 sample_input,
                 text_embeddings,
                 warmup=warmup,
@@ -153,14 +158,14 @@ def benchmark_model(
                 batch_size=batch_size,
             )
 
-        @nnx.jit
-        def _step_reparam(m: WeDetect, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        @jax.jit
+        def _step_reparam(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            m = cast("WeDetect", nnx.merge(graphdef, state))
             out = m.forward_vision(x, None, train=False)
             return out.scores, out.bboxes
 
         return benchmark_fn(
             _step_reparam,
-            model,
             sample_input,
             warmup=warmup,
             runs=runs,
@@ -169,27 +174,27 @@ def benchmark_model(
 
     if isinstance(model, WeDetectUni):
 
-        @nnx.jit
-        def _step_uni(m: WeDetectUni, x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        @jax.jit
+        def _step_uni(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            m = nnx.merge(graphdef, state)
             out = m(x, train=False)
             return out.scores, out.bboxes, out.cls_embeds
 
         return benchmark_fn(
             _step_uni,
-            model,
             sample_input,
             warmup=warmup,
             runs=runs,
             batch_size=batch_size,
         )
 
-    @nnx.jit
-    def _step_generic(m: Any, x: jax.Array) -> Any:
+    @jax.jit
+    def _step_generic(x: jax.Array) -> Any:
+        m = nnx.merge(graphdef, state)
         return m(x)
 
     return benchmark_fn(
         _step_generic,
-        model,
         sample_input,
         warmup=warmup,
         runs=runs,

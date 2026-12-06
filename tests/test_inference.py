@@ -282,3 +282,39 @@ def test_wedetect_ref_predictor_direct_and_end_to_end() -> None:
     assert 0 < e2e.boxes.shape[0] <= 2
     assert e2e.proposal_scores is not None
     assert e2e.proposal_scores.shape == e2e.scores.shape
+
+
+def test_predictor_bn_folding_and_ref_bucketing_parity() -> None:
+    """Folded Uni predictor and bucketed Ref predictor match unfolded/unbucketed outputs."""
+    img = _synthetic_image(width=64, height=64)
+    uni_model = WeDetectUni(wedetect_micro_uni_config(num_prompts=4), rngs=nnx.Rngs(31))
+    pred_unfolded = WeDetectUniPredictor(uni_model, score_thr=0.0, keep_top_k=8, fold_bn=False)
+    pred_folded = WeDetectUniPredictor(uni_model, score_thr=0.0, keep_top_k=8, fold_bn=True)
+    with jax.default_matmul_precision("highest"):
+        res_u = pred_unfolded.extract_proposals(img)
+        res_f = pred_folded.extract_proposals(img)
+    np.testing.assert_allclose(res_f.scores, res_u.scores, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(res_f.boxes, res_u.boxes, atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(res_f.embeddings, res_u.embeddings, atol=1e-4, rtol=1e-4)
+
+    ref_img = _synthetic_image(width=32, height=32)
+    ref_model = WeDetectRef(wedetect_ref_micro_config(), rngs=nnx.Rngs(32))
+    ref_unbucketed = WeDetectRefPredictor(
+        ref_model, min_pixels=16 * 16, max_pixels=32 * 32, bucket_shapes=False
+    )
+    ref_bucketed = WeDetectRefPredictor(
+        ref_model, min_pixels=16 * 16, max_pixels=32 * 32, bucket_shapes=True
+    )
+    boxes = np.array(
+        [[2.0, 2.0, 14.0, 14.0], [10.0, 8.0, 30.0, 28.0], [4.0, 12.0, 20.0, 30.0]],
+        dtype=np.float32,
+    )
+    with jax.default_matmul_precision("highest"):
+        out_unb = ref_unbucketed.score_proposals(
+            ref_img, "red box on the left", boxes, score_thr=0.0, do_resize=False
+        )
+        out_bkt = ref_bucketed.score_proposals(
+            ref_img, "red box on the left", boxes, score_thr=0.0, do_resize=False
+        )
+    np.testing.assert_allclose(out_bkt.scores, out_unb.scores, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(out_bkt.boxes, out_unb.boxes, atol=1e-4, rtol=1e-4)

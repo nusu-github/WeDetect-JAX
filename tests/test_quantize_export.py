@@ -156,7 +156,8 @@ def test_export_stablehlo_all_four_modes(tmp_path: Path) -> None:
     rep_scores, rep_bboxes = loaded_rep.call(sample_img)
     ref_rep_s, ref_rep_b = _jit_rep(rep_model, sample_img)
     np.testing.assert_allclose(np.asarray(rep_scores), np.asarray(ref_rep_s), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(rep_bboxes), np.asarray(ref_rep_b), atol=1e-4)
+    # Pixel-space bboxes allow slight TF32 rounding between StableHLO and JIT on GPU.
+    np.testing.assert_allclose(np.asarray(rep_bboxes), np.asarray(ref_rep_b), atol=2e-4, rtol=1e-4)
 
     # 2. wedetect_ov
     ov_path = tmp_path / "ov.stablehlo"
@@ -172,7 +173,7 @@ def test_export_stablehlo_all_four_modes(tmp_path: Path) -> None:
     ov_scores, ov_bboxes = loaded_ov.call(sample_img, txt_emb)
     ref_ov_s, ref_ov_b = _jit_ov(ov_model, sample_img, txt_emb)
     np.testing.assert_allclose(np.asarray(ov_scores), np.asarray(ref_ov_s), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(ov_bboxes), np.asarray(ref_ov_b), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(ov_bboxes), np.asarray(ref_ov_b), atol=2e-4, rtol=1e-4)
 
     # 3. wedetect_uni
     uni_path = tmp_path / "uni.stablehlo"
@@ -187,7 +188,7 @@ def test_export_stablehlo_all_four_modes(tmp_path: Path) -> None:
     uni_scores, uni_bboxes, uni_embeds = loaded_uni.call(sample_img)
     ref_uni_s, ref_uni_b, ref_uni_e = _jit_uni(uni_model, sample_img)
     np.testing.assert_allclose(np.asarray(uni_scores), np.asarray(ref_uni_s), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(uni_bboxes), np.asarray(ref_uni_b), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(uni_bboxes), np.asarray(ref_uni_b), atol=2e-4, rtol=1e-4)
     np.testing.assert_allclose(np.asarray(uni_embeds), np.asarray(ref_uni_e), atol=1e-5)
 
     # 4. wedetect_text
@@ -238,7 +239,7 @@ def test_export_orbax_serving_bundle_and_weight_swap(tmp_path: Path) -> None:
     scores_a, bboxes_a, embeds_a = exported.call(weights_a, sample_img)
     ref_a_s, ref_a_b, ref_a_e = _jit_uni(model_a, sample_img)
     np.testing.assert_allclose(np.asarray(scores_a), np.asarray(ref_a_s), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(bboxes_a), np.asarray(ref_a_b), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(bboxes_a), np.asarray(ref_a_b), atol=2e-4, rtol=1e-4)
     np.testing.assert_allclose(np.asarray(embeds_a), np.asarray(ref_a_e), atol=1e-5)
 
     # Zero-re-export weight swap: pass model_b weights into the exact same StableHLO graph.
@@ -246,7 +247,7 @@ def test_export_orbax_serving_bundle_and_weight_swap(tmp_path: Path) -> None:
     scores_b, bboxes_b, embeds_b = exported.call(weights_b, sample_img)
     ref_b_s, ref_b_b, ref_b_e = _jit_uni(model_b, sample_img)
     np.testing.assert_allclose(np.asarray(scores_b), np.asarray(ref_b_s), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(bboxes_b), np.asarray(ref_b_b), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(bboxes_b), np.asarray(ref_b_b), atol=2e-4, rtol=1e-4)
     np.testing.assert_allclose(np.asarray(embeds_b), np.asarray(ref_b_e), atol=1e-5)
     assert not np.allclose(np.asarray(scores_a), np.asarray(scores_b))
 

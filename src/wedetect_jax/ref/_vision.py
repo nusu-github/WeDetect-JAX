@@ -8,7 +8,7 @@ computed in traceable static-shape JAX so the full vision tower is JIT-able.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +22,19 @@ def rotate_half(x: jax.Array) -> jax.Array:
     """Rotate the second half of the last dimension into the negated first half."""
     half = x.shape[-1] // 2
     return jnp.concatenate((-x[..., half:], x[..., :half]), axis=-1)
+
+
+def _select_attention_impl(dtype: jnp.dtype, head_dim: int) -> Literal["cudnn", "xla"]:
+    """Select cuDNN FlashAttention on GPU for supported low-precision head dims, else XLA."""
+    # cuDNN FlashAttention requires fp16/bf16 and head_dim in [32, 256] divisible by 8 on GPU.
+    if (
+        dtype in (jnp.bfloat16, jnp.float16)
+        and 32 <= head_dim <= 256
+        and head_dim % 8 == 0
+        and jax.default_backend() == "gpu"
+    ):
+        return "cudnn"
+    return "xla"
 
 
 def apply_rotary_pos_emb_vision(
@@ -267,21 +280,19 @@ class Qwen3VLVisionAttention(nnx.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
 
-        # (num_heads, seq_len, head_dim)
-        q_t = jnp.transpose(q, (1, 0, 2))
-        k_t = jnp.transpose(k, (1, 0, 2))
-        v_t = jnp.transpose(v, (1, 0, 2))
-
-        attn_weights = jnp.einsum("hqd,hkd->hqk", q_t, k_t).astype(jnp.float32) * self.scaling
-        if segment_mask is not None:
-            neg_inf = jnp.finfo(jnp.float32).min
-            attn_weights = jnp.where(segment_mask[None, :, :], attn_weights, neg_inf)
-
-        # Float32 softmax matches PyTorch eager_attention_forward numerical stability.
-        attn_probs = jax.nn.softmax(attn_weights, axis=-1).astype(q.dtype)
-        attn_out = jnp.einsum("hqk,hkd->hqd", attn_probs, v_t)
-        attn_out = jnp.transpose(attn_out, (1, 0, 2)).reshape(seq_len, self.dim)
-        return self.proj(attn_out)
+        # Native (1, S, H, D) SDPA avoids transposes and dispatches to cuDNN FlashAttention on GPU.
+        attn_mask = segment_mask[None, None, :, :] if segment_mask is not None else None
+        impl = _select_attention_impl(q.dtype, self.head_dim)
+        attn_out = jax.nn.dot_product_attention(
+            q[None, ...],
+            k[None, ...],
+            v[None, ...],
+            mask=attn_mask,
+            scale=self.scaling,
+            is_causal=False,
+            implementation=impl,
+        )[0]
+        return self.proj(attn_out.reshape(seq_len, self.dim))
 
 
 class Qwen3VLVisionBlock(nnx.Module):

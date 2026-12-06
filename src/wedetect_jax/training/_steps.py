@@ -1077,3 +1077,672 @@ def wedetect_eval_step(
         return DetectionLossBreakdown(*raw)
 
     return DetectionLossBreakdown(*_run_eval(packed))
+
+
+def make_wedetect_train_step(
+    model: WeDetect,
+    optimizer: nnx.Optimizer[WeDetect],
+    *,
+    loss_config: DetectionLossConfig = _DEFAULT_LOSS_CONFIG,
+    normalize_text: bool = True,
+) -> Callable[..., tuple[nnx.State, nnx.State, EMAState | None, TrainStepMetrics]]:
+    """Build a pure ``@jax.jit`` donated ``WeDetect`` step avoiding per-step ``@nnx.jit`` overhead.
+
+    Captures ``(model_graphdef, opt_graphdef)`` once so training loops operate directly on
+    split ``(model_state, opt_state, ema_state)`` PyTrees without traversing ~2,400 NNX
+    nodes in Python every step.
+    """
+    model_graphdef, _ = nnx.split(model)
+    opt_graphdef, _ = nnx.split(optimizer)
+
+    @jax.jit(donate_argnums=(0, 1, 2))
+    def _pure_step(
+        model_state: nnx.State,
+        opt_state: nnx.State,
+        ema_state: EMAState | None,
+        images: jax.Array,
+        gt_bboxes: jax.Array,
+        gt_labels: jax.Array,
+        gt_mask: jax.Array,
+        text_embeddings: jax.Array | None = None,
+        text_input_ids: jax.Array | None = None,
+        text_attention_mask: jax.Array | None = None,
+        ema_decay: float | jax.Array = 0.999,
+    ) -> tuple[nnx.State, nnx.State, EMAState | None, TrainStepMetrics]:
+        explicit_mesh = _explicit_mesh_for(images)
+
+        def _run_step(
+            args: tuple[
+                nnx.State,
+                nnx.State,
+                EMAState | None,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                float | jax.Array,
+            ],
+        ) -> tuple[
+            nnx.State,
+            nnx.State,
+            EMAState | None,
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            (
+                cur_model_state,
+                cur_opt_state,
+                cur_ema_state,
+                batch_images,
+                batch_gt_bboxes,
+                batch_gt_labels,
+                batch_gt_mask,
+                txt_embeds,
+                txt_ids,
+                txt_mask,
+                decay,
+            ) = args
+            mod = nnx.merge(model_graphdef, cur_model_state)
+            opt = nnx.merge(opt_graphdef, cur_opt_state)
+
+            def _loss_fn(m: WeDetect) -> tuple[jax.Array, DetectionLossBreakdown]:
+                resolved_text = (
+                    m.encode_text(txt_ids, txt_mask, train=True, normalize=normalize_text)
+                    if txt_ids is not None
+                    else txt_embeds
+                )
+                out = m.forward_train(
+                    batch_images,
+                    resolved_text,
+                    train=True,
+                    normalize_text=normalize_text,
+                )
+                cls_flat, box_flat, dist_flat = _flatten_train_outputs(out)
+                breakdown = wedetect_detection_loss(
+                    cls_scores=cls_flat,
+                    bbox_preds=box_flat,
+                    bbox_dist_preds=dist_flat,
+                    gt_bboxes=batch_gt_bboxes,
+                    gt_labels=batch_gt_labels,
+                    gt_mask=batch_gt_mask,
+                    priors=out.priors,
+                    strides=out.strides,
+                    config=loss_config,
+                    bbox_preds_are_distances=True,
+                )
+                return breakdown.total_loss, breakdown
+
+            (_, breakdown), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
+            grad_norm = optax.tree.norm(grads)
+            opt.update(mod, grads)
+
+            decay_arr = jnp.asarray(decay, dtype=jnp.float32)
+            next_ema = (
+                update_ema(cur_ema_state, mod, decay_arr) if cur_ema_state is not None else None
+            )
+            raw_metrics = (
+                breakdown.total_loss,
+                breakdown.loss_cls,
+                breakdown.loss_bbox,
+                breakdown.loss_dfl,
+                breakdown.num_positives,
+                grad_norm,
+                decay_arr,
+            )
+            return nnx.state(mod), nnx.state(opt), next_ema, raw_metrics
+
+        packed_args = (
+            model_state,
+            opt_state,
+            ema_state,
+            images,
+            gt_bboxes,
+            gt_labels,
+            gt_mask,
+            text_embeddings,
+            text_input_ids,
+            text_attention_mask,
+            ema_decay,
+        )
+        if explicit_mesh is not None:
+            replicated = NamedSharding(explicit_mesh, PartitionSpec())
+            out_sharding = (
+                jax.tree.map(lambda _: replicated, model_state),
+                jax.tree.map(lambda _: replicated, opt_state),
+                jax.tree.map(lambda _: replicated, ema_state) if ema_state is not None else None,
+                (replicated,) * 7,
+            )
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                new_model_state, new_opt_state, next_ema, raw_metrics = _run_auto_axes(
+                    _run_step,
+                    packed_args,
+                    out_sharding=out_sharding,
+                )
+        else:
+            new_model_state, new_opt_state, next_ema, raw_metrics = _run_step(packed_args)
+
+        return new_model_state, new_opt_state, next_ema, TrainStepMetrics(*raw_metrics)
+
+    return _pure_step
+
+
+def make_wedetect_uni_train_step(
+    model: WeDetectUni,
+    optimizer: nnx.Optimizer[WeDetectUni],
+    *,
+    loss_config: DetectionLossConfig = _DEFAULT_LOSS_CONFIG,
+    normalize_prompts: bool = True,
+    class_agnostic: bool = True,
+    train_bn: bool = True,
+) -> Callable[..., tuple[nnx.State, nnx.State, EMAState | None, TrainStepMetrics]]:
+    """Build a pure ``@jax.jit`` donated ``WeDetectUni`` training step."""
+    model_graphdef, _ = nnx.split(model)
+    opt_graphdef, _ = nnx.split(optimizer)
+
+    @jax.jit(donate_argnums=(0, 1, 2))
+    def _pure_step(
+        model_state: nnx.State,
+        opt_state: nnx.State,
+        ema_state: EMAState | None,
+        images: jax.Array,
+        gt_bboxes: jax.Array,
+        gt_mask: jax.Array,
+        gt_labels: jax.Array | None = None,
+        ema_decay: float | jax.Array = 0.999,
+    ) -> tuple[nnx.State, nnx.State, EMAState | None, TrainStepMetrics]:
+        explicit_mesh = _explicit_mesh_for(images)
+
+        def _run_step(
+            args: tuple[
+                nnx.State,
+                nnx.State,
+                EMAState | None,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array | None,
+                float | jax.Array,
+            ],
+        ) -> tuple[
+            nnx.State,
+            nnx.State,
+            EMAState | None,
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            (
+                cur_model_state,
+                cur_opt_state,
+                cur_ema_state,
+                batch_images,
+                batch_gt_bboxes,
+                batch_gt_mask,
+                batch_gt_labels,
+                decay,
+            ) = args
+            mod = nnx.merge(model_graphdef, cur_model_state)
+            opt = nnx.merge(opt_graphdef, cur_opt_state)
+            effective_labels = (
+                jnp.zeros(batch_gt_bboxes.shape[:2], dtype=jnp.int32)
+                if (class_agnostic or batch_gt_labels is None)
+                else batch_gt_labels
+            )
+
+            def _loss_fn(m: WeDetectUni) -> tuple[jax.Array, DetectionLossBreakdown]:
+                out = m.forward_train(
+                    batch_images,
+                    train=train_bn,
+                    normalize_prompts=normalize_prompts,
+                )
+                cls_flat, box_flat, dist_flat = _flatten_train_outputs(out)
+                breakdown = wedetect_detection_loss(
+                    cls_scores=cls_flat,
+                    bbox_preds=box_flat,
+                    bbox_dist_preds=dist_flat,
+                    gt_bboxes=batch_gt_bboxes,
+                    gt_labels=effective_labels,
+                    gt_mask=batch_gt_mask,
+                    priors=out.priors,
+                    strides=out.strides,
+                    config=loss_config,
+                    bbox_preds_are_distances=True,
+                )
+                return breakdown.total_loss, breakdown
+
+            (_, breakdown), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
+            grad_norm = optax.tree.norm(grads)
+            opt.update(mod, grads)
+
+            decay_arr = jnp.asarray(decay, dtype=jnp.float32)
+            next_ema = (
+                update_ema(cur_ema_state, mod, decay_arr) if cur_ema_state is not None else None
+            )
+            raw_metrics = (
+                breakdown.total_loss,
+                breakdown.loss_cls,
+                breakdown.loss_bbox,
+                breakdown.loss_dfl,
+                breakdown.num_positives,
+                grad_norm,
+                decay_arr,
+            )
+            return nnx.state(mod), nnx.state(opt), next_ema, raw_metrics
+
+        packed_args = (
+            model_state,
+            opt_state,
+            ema_state,
+            images,
+            gt_bboxes,
+            gt_mask,
+            gt_labels,
+            ema_decay,
+        )
+        if explicit_mesh is not None:
+            replicated = NamedSharding(explicit_mesh, PartitionSpec())
+            out_sharding = (
+                jax.tree.map(lambda _: replicated, model_state),
+                jax.tree.map(lambda _: replicated, opt_state),
+                jax.tree.map(lambda _: replicated, ema_state) if ema_state is not None else None,
+                (replicated,) * 7,
+            )
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                new_model_state, new_opt_state, next_ema, raw_metrics = _run_auto_axes(
+                    _run_step,
+                    packed_args,
+                    out_sharding=out_sharding,
+                )
+        else:
+            new_model_state, new_opt_state, next_ema, raw_metrics = _run_step(packed_args)
+
+        return new_model_state, new_opt_state, next_ema, TrainStepMetrics(*raw_metrics)
+
+    return _pure_step
+
+
+def make_wedetect_ref_train_step(
+    model: WeDetectRef,
+    optimizer: nnx.Optimizer[WeDetectRef],
+    *,
+    focal_alpha: float = 0.25,
+    focal_gamma: float = 2.0,
+) -> Callable[..., tuple[nnx.State, nnx.State, EMAState | None, RefTrainStepMetrics]]:
+    """Build a pure ``@jax.jit`` donated Stage 3 ``WeDetectRef`` training step."""
+    model_graphdef, _ = nnx.split(model)
+    opt_graphdef, _ = nnx.split(optimizer)
+    object_token_id = model.config.object_token_id
+
+    @jax.jit(donate_argnums=(0, 1, 2), static_argnames=("image_grid_thw",))
+    def _pure_step(
+        model_state: nnx.State,
+        opt_state: nnx.State,
+        ema_state: EMAState | None,
+        input_ids: jax.Array,
+        pixel_values: jax.Array,
+        bboxes: jax.Array,
+        proposal_targets: jax.Array,
+        *,
+        image_grid_thw: tuple[int, int, int],
+        proposal_mask: jax.Array | None = None,
+        ori_shapes: jax.Array | None = None,
+        attention_mask: jax.Array | None = None,
+        position_ids: jax.Array | None = None,
+        ema_decay: float | jax.Array = 0.999,
+    ) -> tuple[nnx.State, nnx.State, EMAState | None, RefTrainStepMetrics]:
+        explicit_mesh = _explicit_mesh_for(input_ids)
+        num_proposals = bboxes.shape[1]
+
+        def _run_step(
+            args: tuple[
+                nnx.State,
+                nnx.State,
+                EMAState | None,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                float | jax.Array,
+            ],
+        ) -> tuple[
+            nnx.State,
+            nnx.State,
+            EMAState | None,
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            (
+                cur_model_state,
+                cur_opt_state,
+                cur_ema_state,
+                batch_ids,
+                batch_pix,
+                batch_boxes,
+                batch_targets,
+                batch_prop_mask,
+                batch_ori,
+                batch_attn_mask,
+                batch_pos_ids,
+                decay,
+            ) = args
+            mod = nnx.merge(model_graphdef, cur_model_state)
+            opt = nnx.merge(opt_graphdef, cur_opt_state)
+            packed_pix = (
+                batch_pix.reshape(-1, batch_pix.shape[-1]) if batch_pix.ndim == 3 else batch_pix
+            )
+
+            def _loss_fn(m: WeDetectRef) -> tuple[jax.Array, jax.Array]:
+                out = m(
+                    batch_ids,
+                    pixel_values=packed_pix,
+                    image_grid_thw=image_grid_thw,
+                    bboxes=batch_boxes,
+                    ori_shapes=batch_ori,
+                    attention_mask=batch_attn_mask,
+                    position_ids=batch_pos_ids,
+                )
+                prop_logits, valid_slots = _gather_object_proposal_logits(
+                    out.logits,
+                    batch_ids,
+                    object_token_id=object_token_id,
+                    num_proposals=num_proposals,
+                )
+                eff_mask = (
+                    valid_slots
+                    if batch_prop_mask is None
+                    else (valid_slots & (batch_prop_mask > 0))
+                )
+                loss = sigmoid_focal_loss(
+                    prop_logits,
+                    batch_targets,
+                    alpha=focal_alpha,
+                    gamma=focal_gamma,
+                    mask=eff_mask,
+                )
+                num_valid = jnp.sum(eff_mask.astype(jnp.float32))
+                return loss, num_valid
+
+            (loss, num_valid), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
+            grad_norm = optax.tree.norm(grads)
+            opt.update(mod, grads)
+
+            decay_arr = jnp.asarray(decay, dtype=jnp.float32)
+            next_ema = (
+                update_ema(cur_ema_state, mod, decay_arr) if cur_ema_state is not None else None
+            )
+            return nnx.state(mod), nnx.state(opt), next_ema, (loss, grad_norm, decay_arr, num_valid)
+
+        packed_args = (
+            model_state,
+            opt_state,
+            ema_state,
+            input_ids,
+            pixel_values,
+            bboxes,
+            proposal_targets,
+            proposal_mask,
+            ori_shapes,
+            attention_mask,
+            position_ids,
+            ema_decay,
+        )
+        if explicit_mesh is not None:
+            replicated = NamedSharding(explicit_mesh, PartitionSpec())
+            out_sharding = (
+                jax.tree.map(lambda _: replicated, model_state),
+                jax.tree.map(lambda _: replicated, opt_state),
+                jax.tree.map(lambda _: replicated, ema_state) if ema_state is not None else None,
+                (replicated,) * 4,
+            )
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                new_model_state, new_opt_state, next_ema, raw_metrics = _run_auto_axes(
+                    _run_step,
+                    packed_args,
+                    out_sharding=out_sharding,
+                )
+        else:
+            new_model_state, new_opt_state, next_ema, raw_metrics = _run_step(packed_args)
+
+        return new_model_state, new_opt_state, next_ema, RefTrainStepMetrics(*raw_metrics)
+
+    return _pure_step
+
+
+def make_wedetect_ref_grounding_train_step(
+    model: WeDetectRefGrounding,
+    optimizer: nnx.Optimizer[WeDetectRefGrounding],
+    *,
+    ignore_index: int = -100,
+    shift_labels: bool = True,
+) -> Callable[..., tuple[nnx.State, nnx.State, EMAState | None, RefTrainStepMetrics]]:
+    """Build a pure ``@jax.jit`` donated Stage 1/2 ``WeDetectRefGrounding`` training step."""
+    model_graphdef, _ = nnx.split(model)
+    opt_graphdef, _ = nnx.split(optimizer)
+
+    @jax.jit(donate_argnums=(0, 1, 2), static_argnames=("image_grid_thw",))
+    def _pure_step(
+        model_state: nnx.State,
+        opt_state: nnx.State,
+        ema_state: EMAState | None,
+        input_ids: jax.Array,
+        labels: jax.Array,
+        *,
+        pixel_values: jax.Array | None = None,
+        image_grid_thw: tuple[int, int, int] | None = None,
+        bboxes: jax.Array | None = None,
+        ori_shapes: jax.Array | None = None,
+        attention_mask: jax.Array | None = None,
+        position_ids: jax.Array | None = None,
+        ema_decay: float | jax.Array = 0.999,
+    ) -> tuple[nnx.State, nnx.State, EMAState | None, RefTrainStepMetrics]:
+        explicit_mesh = _explicit_mesh_for(input_ids)
+
+        def _run_step(
+            args: tuple[
+                nnx.State,
+                nnx.State,
+                EMAState | None,
+                jax.Array,
+                jax.Array,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+                float | jax.Array,
+            ],
+        ) -> tuple[
+            nnx.State,
+            nnx.State,
+            EMAState | None,
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            (
+                cur_model_state,
+                cur_opt_state,
+                cur_ema_state,
+                batch_ids,
+                batch_labels,
+                batch_pix,
+                batch_boxes,
+                batch_ori,
+                batch_attn_mask,
+                batch_pos_ids,
+                decay,
+            ) = args
+            mod = nnx.merge(model_graphdef, cur_model_state)
+            opt = nnx.merge(opt_graphdef, cur_opt_state)
+            packed_pix = (
+                batch_pix.reshape(-1, batch_pix.shape[-1])
+                if (batch_pix is not None and batch_pix.ndim == 3)
+                else batch_pix
+            )
+
+            def _loss_fn(m: WeDetectRefGrounding) -> tuple[jax.Array, jax.Array]:
+                out = m(
+                    batch_ids,
+                    pixel_values=packed_pix,
+                    image_grid_thw=image_grid_thw,
+                    bboxes=batch_boxes,
+                    ori_shapes=batch_ori,
+                    attention_mask=batch_attn_mask,
+                    position_ids=batch_pos_ids,
+                )
+                loss = lm_cross_entropy_loss(
+                    out.logits,
+                    batch_labels,
+                    ignore_index=ignore_index,
+                    shift_labels=shift_labels,
+                )
+                effective_labels = batch_labels[..., 1:] if shift_labels else batch_labels
+                num_valid = jnp.sum((effective_labels != ignore_index).astype(jnp.float32))
+                return loss, num_valid
+
+            (loss, num_valid), grads = nnx.value_and_grad(_loss_fn, has_aux=True)(mod)
+            grad_norm = optax.tree.norm(grads)
+            opt.update(mod, grads)
+
+            decay_arr = jnp.asarray(decay, dtype=jnp.float32)
+            next_ema = (
+                update_ema(cur_ema_state, mod, decay_arr) if cur_ema_state is not None else None
+            )
+            return nnx.state(mod), nnx.state(opt), next_ema, (loss, grad_norm, decay_arr, num_valid)
+
+        packed_args = (
+            model_state,
+            opt_state,
+            ema_state,
+            input_ids,
+            labels,
+            pixel_values,
+            bboxes,
+            ori_shapes,
+            attention_mask,
+            position_ids,
+            ema_decay,
+        )
+        if explicit_mesh is not None:
+            replicated = NamedSharding(explicit_mesh, PartitionSpec())
+            out_sharding = (
+                jax.tree.map(lambda _: replicated, model_state),
+                jax.tree.map(lambda _: replicated, opt_state),
+                jax.tree.map(lambda _: replicated, ema_state) if ema_state is not None else None,
+                (replicated,) * 4,
+            )
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                new_model_state, new_opt_state, next_ema, raw_metrics = _run_auto_axes(
+                    _run_step,
+                    packed_args,
+                    out_sharding=out_sharding,
+                )
+        else:
+            new_model_state, new_opt_state, next_ema, raw_metrics = _run_step(packed_args)
+
+        return new_model_state, new_opt_state, next_ema, RefTrainStepMetrics(*raw_metrics)
+
+    return _pure_step
+
+
+def make_wedetect_eval_step(
+    model: WeDetect | WeDetectUni,
+    *,
+    loss_config: DetectionLossConfig = _DEFAULT_LOSS_CONFIG,
+    normalize_text: bool = True,
+    class_agnostic: bool = False,
+) -> Callable[..., DetectionLossBreakdown]:
+    """Build a closed-over pure ``@jax.jit`` deterministic evaluation loss step."""
+    model_graphdef, model_state = nnx.split(model)
+
+    @jax.jit
+    def _pure_eval(
+        images: jax.Array,
+        gt_bboxes: jax.Array,
+        gt_labels: jax.Array,
+        gt_mask: jax.Array,
+        text_embeddings: jax.Array | None = None,
+        text_input_ids: jax.Array | None = None,
+        text_attention_mask: jax.Array | None = None,
+    ) -> DetectionLossBreakdown:
+        explicit_mesh = _explicit_mesh_for(images)
+
+        def _run_eval(
+            args: tuple[
+                nnx.State,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array | None,
+                jax.Array | None,
+                jax.Array | None,
+            ],
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+            (
+                cur_state,
+                batch_images,
+                batch_boxes,
+                batch_labels,
+                batch_mask,
+                txt_embeds,
+                txt_ids,
+                txt_mask,
+            ) = args
+            mod = nnx.merge(model_graphdef, cur_state)
+            if isinstance(mod, WeDetectUni):
+                out = mod.forward_train(
+                    batch_images,
+                    train=False,
+                    normalize_prompts=normalize_text,
+                )
+                eff_labels = jnp.zeros_like(batch_labels) if class_agnostic else batch_labels
+            else:
+                resolved_text = (
+                    mod.encode_text(txt_ids, txt_mask, train=False, normalize=normalize_text)
+                    if txt_ids is not None
+                    else txt_embeds
+                )
+                out = mod.forward_train(
+                    batch_images,
+                    resolved_text,
+                    train=False,
+                    normalize_text=normalize_text,
+                )
+                eff_labels = batch_labels
+
+            cls_flat, box_flat, dist_flat = _flatten_train_outputs(out)
+            bd = wedetect_detection_loss(
+                cls_scores=cls_flat,
+                bbox_preds=box_flat,
+                bbox_dist_preds=dist_flat,
+                gt_bboxes=batch_boxes,
+                gt_labels=eff_labels,
+                gt_mask=batch_mask,
+                priors=out.priors,
+                strides=out.strides,
+                config=loss_config,
+                bbox_preds_are_distances=True,
+            )
+            return (bd.total_loss, bd.loss_cls, bd.loss_bbox, bd.loss_dfl, bd.num_positives)
+
+        packed = (
+            model_state,
+            images,
+            gt_bboxes,
+            gt_labels,
+            gt_mask,
+            text_embeddings,
+            text_input_ids,
+            text_attention_mask,
+        )
+        if explicit_mesh is not None:
+            replicated = NamedSharding(explicit_mesh, PartitionSpec())
+            with jax.sharding.use_abstract_mesh(explicit_mesh):
+                raw = _run_auto_axes(_run_eval, packed, out_sharding=(replicated,) * 5)
+            return DetectionLossBreakdown(*raw)
+
+        return DetectionLossBreakdown(*_run_eval(packed))
+
+    return _pure_eval

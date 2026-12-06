@@ -396,7 +396,7 @@ class RepBNContrastiveHead(nnx.Module):
     ) -> None:
         self.embed_dims = embed_dims
         self.num_classes = num_classes
-        self.norm = nnx.BatchNorm(
+        self.norm: nnx.BatchNorm | None = nnx.BatchNorm(
             num_features=embed_dims,
             momentum=bn_momentum,
             epsilon=bn_epsilon,
@@ -463,6 +463,7 @@ class RepBNContrastiveHead(nnx.Module):
         )
 
         # Copy BatchNorm learned affine parameters and running statistics.
+        assert rep.norm is not None
         if bn_head.norm.scale is not None and rep.norm.scale is not None:
             rep.norm.scale[...] = bn_head.norm.scale[...].copy()
         if bn_head.norm.bias is not None and rep.norm.bias is not None:
@@ -485,6 +486,51 @@ class RepBNContrastiveHead(nnx.Module):
             )
         return rep
 
+    def fold_bn(self) -> None:
+        """Algebraically fold preceding BatchNorm into the ``1x1`` Conv for inference.
+
+        Maps ``Conv(BN(x)) = (x * s + t) @ W + b`` to ``x @ (s * W) + (t @ W + b)``
+        in float32 and removes ``self.norm``.
+        """
+        if self.norm is None:
+            return
+        bn = self.norm
+        kernel_f32 = self.conv.kernel[...].astype(jnp.float32)  # (1, 1, C, K)
+        param_dtype = self.conv.kernel[...].dtype
+        in_c, out_k = kernel_f32.shape[2], kernel_f32.shape[3]
+        conv_bias_f32 = (
+            self.conv.bias[...].astype(jnp.float32)
+            if self.conv.bias is not None
+            else jnp.zeros((out_k,), dtype=jnp.float32)
+        )
+
+        mean_f32 = bn.mean[...].astype(jnp.float32)
+        var_f32 = bn.var[...].astype(jnp.float32)
+        inv_std = jax.lax.rsqrt(var_f32 + jnp.asarray(bn.epsilon, dtype=jnp.float32))
+        gamma = (
+            bn.scale[...].astype(jnp.float32)
+            if bn.scale is not None
+            else jnp.ones((in_c,), dtype=jnp.float32)
+        )
+        beta = (
+            bn.bias[...].astype(jnp.float32)
+            if bn.bias is not None
+            else jnp.zeros((in_c,), dtype=jnp.float32)
+        )
+
+        scale_eff = gamma * inv_std  # (C,)
+        shift_eff = beta - mean_f32 * scale_eff  # (C,)
+        w_ck = kernel_f32[0, 0]  # (C, K)
+        fused_kernel = (w_ck * scale_eff[:, None])[None, None, :, :]
+        fused_bias = conv_bias_f32 + jnp.einsum(
+            "c,ck->k", shift_eff, w_ck, precision=jax.lax.Precision.HIGHEST
+        )
+
+        self.conv.kernel = nnx.Param(fused_kernel.astype(param_dtype))
+        self.conv.use_bias = True
+        self.conv.bias = nnx.Param(fused_bias.astype(param_dtype))
+        self.norm = None
+
     def forward_with_embed(
         self,
         x: jax.Array,
@@ -495,6 +541,14 @@ class RepBNContrastiveHead(nnx.Module):
     ) -> tuple[jax.Array, jax.Array]:
         """Compute ``(cls_logits, bn_normalized_embeds)`` without requiring text inputs."""
         del text_embeddings, normalize_text
+        if self.norm is None:
+            if train:
+                msg = (
+                    "Cannot run RepBNContrastiveHead with train=True after BatchNorm has "
+                    "been folded."
+                )
+                raise RuntimeError(msg)
+            return self.conv(x), x
         norm_x = self.norm(x, use_running_average=not train)
         return self.conv(norm_x), norm_x
 

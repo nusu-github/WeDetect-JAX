@@ -177,17 +177,21 @@ def roi_align(
         roi_start_w, roi_width, width, pooled_w, sampling_ratio, max_sampling_ratio
     )  # (M, pooled_w, W)
 
+    # Use Precision.HIGHEST for bilinear interpolation contractions so NVIDIA GPUs do not
+    # truncate spatial weights to 10-bit TF32 (~2^-12 error), preserving exact torchvision
+    # RoIAlign parity and accurate box-coordinate gradients.
+    highest = jax.lax.Precision.HIGHEST
     if batch_size == 1 or batch_indices is None:
         # Single-feature-map GEMM path: avoids duplicating (H, W, C) per proposal.
-        tmp = jnp.einsum("mph,hwc->mpwc", wy, feat_f32[0])
-        out = jnp.einsum("mqw,mpwc->mpqc", wx, tmp)
+        tmp = jnp.einsum("mph,hwc->mpwc", wy, feat_f32[0], precision=highest)
+        out = jnp.einsum("mqw,mpwc->mpqc", wx, tmp, precision=highest)
     else:
 
         def _pool_single(args: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
             b_idx, wy_m, wx_m = args
             feat_b = feat_f32[b_idx]
-            tmp_m = jnp.einsum("ph,hwc->pwc", wy_m, feat_b)
-            return jnp.einsum("qw,pwc->pqc", wx_m, tmp_m)
+            tmp_m = jnp.einsum("ph,hwc->pwc", wy_m, feat_b, precision=highest)
+            return jnp.einsum("qw,pwc->pqc", wx_m, tmp_m, precision=highest)
 
         out = jax.lax.map(_pool_single, (batch_indices, wy, wx))
 

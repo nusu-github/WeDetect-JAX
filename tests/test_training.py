@@ -864,11 +864,14 @@ def test_orbax_v1_and_grain_checkpoint_save_and_exact_resume_parity(
             rtol=1e-5,
             atol=1e-5,
         )
+        # Default GPU cuDNN conv-backward kernels use non-deterministic atomicAdd (~5e-5
+        # AdamW parameter jitter across steps unless --xla_gpu_deterministic_ops=true).
+        param_tol = 1e-4 if jax.default_backend() == "gpu" else 1e-5
         for expected, actual in zip(
             jax.tree.leaves(nnx.state(unint_res.train_state.model, nnx.Param)),
             jax.tree.leaves(nnx.state(resumed_res.train_state.model, nnx.Param)),
             strict=True,
         ):
             np.testing.assert_allclose(
-                np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5
+                np.asarray(actual), np.asarray(expected), rtol=param_tol, atol=param_tol
             )

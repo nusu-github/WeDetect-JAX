@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from wedetect_jax.ref._vision import rotate_half
+from wedetect_jax.ref._vision import _select_attention_impl, rotate_half
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -323,6 +323,20 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
+def _apply_rotary_pos_emb_bshd(
+    q: jax.Array,
+    k: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Apply rotary position embeddings directly in ``(B, S, H, head_dim)`` SDPA layout."""
+    cos_b = cos[:, :, None, :]
+    sin_b = sin[:, :, None, :]
+    q_embed = (q * cos_b) + (rotate_half(q) * sin_b)
+    k_embed = (k * cos_b) + (rotate_half(k) * sin_b)
+    return q_embed, k_embed
+
+
 class Qwen3VLRMSNorm(nnx.Module):
     """RMSNorm matching ``Qwen3VLTextRMSNorm`` (float32 variance + rsqrt, then cast)."""
 
@@ -400,7 +414,7 @@ class Qwen3VLAttention(nnx.Module):
         self,
         hidden_states: jax.Array,
         position_embeddings: tuple[jax.Array, jax.Array],
-        causal_mask: jax.Array,
+        causal_mask: jax.Array | None = None,
     ) -> jax.Array:
         batch_size, seq_len, _ = hidden_states.shape
         q = self.q_norm(
@@ -415,28 +429,32 @@ class Qwen3VLAttention(nnx.Module):
             batch_size, seq_len, self.num_kv_heads, self.head_dim
         )
 
-        # Transpose to (B, H, S, head_dim)
-        q = jnp.transpose(q, (0, 2, 1, 3))
-        k = jnp.transpose(k, (0, 2, 1, 3))
-        v = jnp.transpose(v, (0, 2, 1, 3))
-
+        # Apply RoPE directly in (B, S, H, D) layout and run native GQA SDPA (cuDNN FlashAttention
+        # on GPU for bf16/fp16) without head-transpose or KV-repeat memory traffic.
         cos, sin = position_embeddings
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        q, k = _apply_rotary_pos_emb_bshd(q, k, cos, sin)
 
-        if self.num_kv_groups > 1:
-            k = jnp.repeat(k, self.num_kv_groups, axis=1)
-            v = jnp.repeat(v, self.num_kv_groups, axis=1)
-
-        attn_weights = jnp.einsum("bhqd,bhkd->bhqk", q, k).astype(jnp.float32) * self.scaling
-        neg_inf = jnp.finfo(jnp.float32).min
-        attn_weights = jnp.where(causal_mask, attn_weights, neg_inf)
-
-        # Float32 softmax matches PyTorch eager_attention_forward.
-        attn_probs = jax.nn.softmax(attn_weights, axis=-1).astype(q.dtype)
-        attn_out = jnp.einsum("bhqk,bhkd->bhqd", attn_probs, v)
-        attn_out = jnp.transpose(attn_out, (0, 2, 1, 3)).reshape(
-            batch_size, seq_len, self.num_heads * self.head_dim
-        )
+        impl = _select_attention_impl(q.dtype, self.head_dim)
+        if causal_mask is None:
+            attn_out = jax.nn.dot_product_attention(
+                q,
+                k,
+                v,
+                scale=self.scaling,
+                is_causal=True,
+                implementation=impl,
+            )
+        else:
+            attn_out = jax.nn.dot_product_attention(
+                q,
+                k,
+                v,
+                mask=causal_mask,
+                scale=self.scaling,
+                is_causal=False,
+                implementation=impl,
+            )
+        attn_out = attn_out.reshape(batch_size, seq_len, self.num_heads * self.head_dim)
         return self.o_proj(attn_out)
 
 
@@ -493,7 +511,7 @@ class Qwen3VLDecoderLayer(nnx.Module):
         self,
         hidden_states: jax.Array,
         position_embeddings: tuple[jax.Array, jax.Array],
-        causal_mask: jax.Array,
+        causal_mask: jax.Array | None = None,
     ) -> jax.Array:
         residual = hidden_states
         hidden_states = self.self_attn(
@@ -514,7 +532,7 @@ def _run_decoder_layer_remat(
     hidden_states: jax.Array,
     cos: jax.Array,
     sin: jax.Array,
-    causal_mask: jax.Array,
+    causal_mask: jax.Array | None,
 ) -> jax.Array:
     return layer(hidden_states, position_embeddings=(cos, sin), causal_mask=causal_mask)
 
@@ -618,7 +636,11 @@ class Qwen3VLTextModel(nnx.Module):
             mrope_interleaved=self.config.mrope_interleaved,
             dtype=hidden_states.dtype,
         )
-        causal_mask = _build_causal_mask(batch_size, seq_len, attention_mask)
+        causal_mask = (
+            None
+            if attention_mask is None
+            else _build_causal_mask(batch_size, seq_len, attention_mask)
+        )
 
         num_deepstack = 0 if deepstack_visual_embeds is None else len(deepstack_visual_embeds)
         for layer_idx, layer in enumerate(self.layers):

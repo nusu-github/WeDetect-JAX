@@ -207,7 +207,7 @@ def select_topk_candidates(
     Returns:
         ``float32`` binary candidate mask of shape ``(B, M, N)``.
     """
-    num_priors = alignment_metrics.shape[-1]
+    batch_size, num_gt, num_priors = alignment_metrics.shape
     k = min(topk, num_priors)
     _, topk_idxs = jax.lax.top_k(alignment_metrics, k)  # (B, M, k)
 
@@ -215,9 +215,16 @@ def select_topk_candidates(
     topk_mask = jnp.broadcast_to(valid_gt, topk_idxs.shape)  # (B, M, k)
     safe_idxs = jnp.where(topk_mask, topk_idxs, jnp.zeros_like(topk_idxs))
 
-    one_hot = jax.nn.one_hot(safe_idxs, num_priors, dtype=jnp.float32)  # (B, M, k, N)
-    one_hot = one_hot * topk_mask[..., None].astype(jnp.float32)
-    is_in_topk = jnp.sum(one_hot, axis=-2)  # (B, M, N)
+    # Scatter-add into (B, M, N) avoids materializing an O(B * M * k * N) one-hot tensor
+    # (~269 MB at 640x640 B=8, ~1.07 GB at 1280x1280 B=8) while preserving exact duplicate
+    # counts for the upstream `where(is_in_topk > 1, 0, is_in_topk)` guard.
+    b_idx = jnp.arange(batch_size, dtype=jnp.int32)[:, None, None]
+    m_idx = jnp.arange(num_gt, dtype=jnp.int32)[None, :, None]
+    is_in_topk = (
+        jnp.zeros((batch_size, num_gt, num_priors), dtype=jnp.float32)
+        .at[b_idx, m_idx, safe_idxs]
+        .add(topk_mask.astype(jnp.float32))
+    )
     # Guard against any duplicate indices as in upstream `where(is_in_topk > 1, 0, is_in_topk)`.
     return jnp.where(is_in_topk > 1.0, 0.0, is_in_topk)
 

@@ -79,6 +79,7 @@ def letterbox_image(
     *,
     pad_value: int = DEFAULT_LETTERBOX_PAD_VALUE,
     scale_up: bool = True,
+    normalize: bool = True,
 ) -> LetterboxResult:
     """Resize an image with preserved aspect ratio and centered constant padding.
 
@@ -87,9 +88,12 @@ def letterbox_image(
         target_size: Target canvas dimensions ``(height, width)`` (e.g. ``(640, 640)``).
         pad_value: Constant RGB fill intensity in ``[0, 255]`` (default ``114``).
         scale_up: Allow scaling ratio ``> 1.0`` when the input is smaller than ``target_size``.
+        normalize: When ``True`` (default), return a ``float32`` tensor scaled to ``[0, 1]``
+            via ``RGB / 255.0``. When ``False``, return a contiguous ``uint8`` tensor so
+            host-to-device transfer is 4x smaller and normalization executes fused on GPU.
 
     Returns:
-        :class:`LetterboxResult` containing NHWC ``float32`` ``RGB / 255.0`` tensor and
+        :class:`LetterboxResult` containing NHWC RGB tensor (``float32`` or ``uint8``) and
         geometric mapping metadata.
 
     Raises:
@@ -130,8 +134,12 @@ def letterbox_image(
     canvas = Image.new("RGB", (target_w, target_h), (pad_value, pad_value, pad_value))
     canvas.paste(resized, (left, top))
 
-    image_hwc = np.asarray(canvas, dtype=np.float32) * np.float32(1.0 / 255.0)
-    image_nhwc = np.ascontiguousarray(image_hwc[None, ...], dtype=np.float32)
+    if normalize:
+        image_hwc = np.asarray(canvas, dtype=np.float32) * np.float32(1.0 / 255.0)
+        image_nhwc = np.ascontiguousarray(image_hwc[None, ...], dtype=np.float32)
+    else:
+        image_hwc = np.asarray(canvas, dtype=np.uint8)
+        image_nhwc = np.ascontiguousarray(image_hwc[None, ...], dtype=np.uint8)
 
     return LetterboxResult(
         image=image_nhwc,
