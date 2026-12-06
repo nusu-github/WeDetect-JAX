@@ -139,6 +139,7 @@ class WeDetect(nnx.Module):
             text_embeddings,
             train=train,
             normalize_text=normalize_text,
+            return_embeds=return_embeds,
         )
         return WeDetectOutput(
             scores=scores,

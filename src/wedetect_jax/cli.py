@@ -629,6 +629,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     platforms = tuple(p.strip() for p in args.platforms.split(",") if p.strip())
 
     if args.format == "stablehlo":
+        opt = True if args.optimize is None else bool(args.optimize)
         exported = export_stablehlo(
             model,
             mode=mode,
@@ -639,12 +640,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
             seq_len=args.seq_len,
             dtype=dtype,
             platforms=platforms,
+            optimize=opt,
         )
         out_path = Path(args.output)
         mlir_path = out_path.with_suffix(".mlirbc") if args.emit_mlirbc else None
         dest = save_stablehlo(exported, out_path, mlirbc_path=mlir_path)
         print(f"Exported StableHLO ({mode.value}, {dest.stat().st_size} bytes) -> {dest}")
     elif args.format == "orbax":
+        opt = False if args.optimize is None else bool(args.optimize)
         meta_orbax = export_orbax_serving_bundle(
             model,
             args.output,
@@ -658,6 +661,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             platforms=platforms,
             model_name=args.model,
             class_names=class_names,
+            optimize=opt,
             emit_mlirbc=args.emit_mlirbc,
         )
         print(
@@ -665,6 +669,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             f"weights={meta_orbax.num_weight_tensors} tensors) -> {args.output}"
         )
     else:
+        opt = True if args.optimize is None else bool(args.optimize)
         meta_pjrt = export_pjrt_bundle(
             model,
             args.output,
@@ -677,6 +682,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             dtype=dtype,
             model_name=args.model,
             class_names=class_names,
+            optimize=opt,
             emit_mlirbc=args.emit_mlirbc,
         )
         print(
@@ -990,6 +996,12 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument("--embeddings", default=None, type=str)
     exp.add_argument("--class-names", default=None, type=str)
     exp.add_argument("--platforms", default=_DEFAULT_PLATFORMS, type=str)
+    exp.add_argument(
+        "--optimize",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Apply portable algebraic inference optimizations (default on for stablehlo/pjrt).",
+    )
     exp.add_argument("--emit-mlirbc", action="store_true")
     exp.add_argument("--precision", default=Precision.FLOAT32.value, choices=_PRECISION_CHOICES)
     exp.set_defaults(handler=_cmd_export)

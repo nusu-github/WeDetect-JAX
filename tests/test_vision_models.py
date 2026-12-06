@@ -45,10 +45,12 @@ from wedetect_jax.models import (
     distance2bbox,
     fold_batch_norm,
     match_proposals_to_vocab,
+    optimize_for_inference,
     wedetect_base_config,
     wedetect_base_uni_config,
     wedetect_large_config,
     wedetect_large_uni_config,
+    wedetect_micro_config,
     wedetect_tiny_config,
 )
 
@@ -190,6 +192,7 @@ def test_bn_hyperparameters_exact_upstream_parity() -> None:
         assert cls_bn.use_fast_variance is False
         contrast = model.bbox_head.cls_contrasts[lvl]
         assert isinstance(contrast, BNContrastiveHead)
+        assert contrast.norm is not None
         assert contrast.norm.momentum == 0.97
         assert contrast.norm.epsilon == 1e-3
         assert contrast.norm.use_fast_variance is False
@@ -579,3 +582,75 @@ def test_fold_batch_norm_exact_parity() -> None:
     np.testing.assert_allclose(
         np.asarray(u_fold.cls_embeds), np.asarray(u_ref.cls_embeds), atol=1e-4, rtol=1e-4
     )
+
+
+def test_optimize_for_inference_exact_parity_and_idempotence() -> None:
+    """Portable optimize_for_inference folds BN, LayerScale, LN affines, and rep heads."""
+    cfg = wedetect_micro_config(include_text=False)
+    ov_model = WeDetect(cfg, rngs=nnx.Rngs(30))
+    rng = jax.random.key(31)
+    for idx, (_, mod) in enumerate(nnx.iter_modules(ov_model)):
+        k1, k2, k3, k4 = jax.random.split(jax.random.fold_in(rng, idx), 4)
+        if isinstance(mod, nnx.BatchNorm):
+            c = mod.mean[...].shape[0]
+            mod.mean[...] = jax.random.normal(k1, (c,), dtype=jnp.float32) * 0.2
+            mod.var[...] = jax.random.uniform(k2, (c,), minval=0.4, maxval=2.0, dtype=jnp.float32)
+            if mod.scale is not None:
+                mod.scale[...] = jax.random.uniform(k3, (c,), minval=0.6, maxval=1.4)
+            if mod.bias is not None:
+                mod.bias[...] = jax.random.normal(k4, (c,), dtype=jnp.float32) * 0.1
+        elif isinstance(mod, nnx.LayerNorm):
+            if mod.scale is not None:
+                c = mod.scale[...].shape[0]
+                mod.scale[...] = jax.random.uniform(k3, (c,), minval=0.6, maxval=1.4)
+            if mod.bias is not None:
+                c = mod.bias[...].shape[0]
+                mod.bias[...] = jax.random.normal(k4, (c,), dtype=jnp.float32) * 0.1
+
+    txt = jax.random.normal(jax.random.key(32), (4, cfg.embed_dims), dtype=jnp.float32)
+    rep_model = ov_model.reparameterize(txt)
+    rep_opt = optimize_for_inference(rep_model)
+    rep_opt2 = optimize_for_inference(rep_opt)  # Idempotence check
+    ov_opt = optimize_for_inference(ov_model)
+
+    # Verify structural reductions on reparameterized model:
+    assert all(m.bn is None for _, m in nnx.iter_modules(rep_opt) if isinstance(m, ConvBNAct))
+    assert all(
+        m.norm is None and m.conv is None
+        for _, m in nnx.iter_modules(rep_opt)
+        if isinstance(m, RepBNContrastiveHead)
+    )
+    assert all(
+        m.gamma is None for _, m in nnx.iter_modules(rep_opt) if isinstance(m, ConvNeXtBlock)
+    )
+    assert all(
+        not m.norm.use_scale and not m.norm.use_bias
+        for _, m in nnx.iter_modules(rep_opt)
+        if isinstance(m, ConvNeXtBlock)
+    )
+    # Parameter count strictly decreases after fusing double 1x1 heads + affines.
+    orig_params = sum(a.size for a in jax.tree.leaves(nnx.state(rep_model)) if hasattr(a, "size"))
+    opt_params = sum(a.size for a in jax.tree.leaves(nnx.state(rep_opt)) if hasattr(a, "size"))
+    assert opt_params < orig_params
+
+    x = jax.random.uniform(jax.random.key(33), (1, 64, 64, 3), dtype=jnp.float32)
+    with jax.default_matmul_precision("highest"):
+        r_ref = rep_model(x, train=False)
+        r_opt = rep_opt(x, train=False)
+        r_opt2 = rep_opt2(x, train=False)
+        o_ref = ov_model(x, txt, return_embeds=True, train=False)
+        o_opt = ov_opt(x, txt, return_embeds=True, train=False)
+
+    np.testing.assert_allclose(np.asarray(r_opt.scores), np.asarray(r_ref.scores), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(r_opt.bboxes), np.asarray(r_ref.bboxes), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(r_opt2.scores), np.asarray(r_opt.scores), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(o_opt.scores), np.asarray(o_ref.scores), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(o_opt.bboxes), np.asarray(o_ref.bboxes), atol=1e-4)
+    assert o_ref.cls_embeds is not None
+    assert o_opt.cls_embeds is not None
+    np.testing.assert_allclose(
+        np.asarray(o_opt.cls_embeds), np.asarray(o_ref.cls_embeds), atol=1e-4
+    )
+
+    with pytest.raises(RuntimeError, match="fused RepBNContrastiveHead"):
+        rep_opt(x, return_embeds=True, train=False)

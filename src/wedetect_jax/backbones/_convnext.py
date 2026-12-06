@@ -297,6 +297,69 @@ class ConvNeXtBlock(nnx.Module):
         )
         self.drop_path = DropPath(rate=drop_path_rate, rngs=rngs)
 
+    def fold_layer_scale(self) -> None:
+        """Algebraically fold LayerScale ``gamma`` into ``pwconv2`` for inference.
+
+        Maps ``gamma * (h @ W2 + b2)`` to ``h @ (W2 * gamma) + (b2 * gamma)`` in float32
+        and clears ``self.gamma = None``. Eliminates 1 full-tensor multiply per block across
+        all backends (CPU, GPU, TPU, StableHLO, PJRT).
+        """
+        if self.gamma is None:
+            return
+        gamma_f32 = self.gamma[...].astype(jnp.float32)
+        param_dtype = self.pwconv2.kernel[...].dtype
+        w2_f32 = self.pwconv2.kernel[...].astype(jnp.float32) * gamma_f32[None, :]
+        self.pwconv2.kernel = nnx.Param(w2_f32.astype(param_dtype))
+        if self.pwconv2.bias is not None:
+            b2_f32 = self.pwconv2.bias[...].astype(jnp.float32) * gamma_f32
+            self.pwconv2.bias = nnx.Param(b2_f32.astype(param_dtype))
+        self.gamma = None
+
+    def fold_layernorm_affine(self) -> None:
+        """Algebraically fold ``LayerNorm`` affine ``(scale, bias)`` into ``pwconv1``.
+
+        Maps ``(scale * x_hat + bias) @ W1 + b1`` to
+        ``x_hat @ (scale[:, None] * W1) + (bias @ W1 + b1)`` in float32 and removes the
+        affine parameters from ``self.norm``. 100% portable and algebraically exact.
+        """
+        if not self.norm.use_scale and not self.norm.use_bias:
+            return
+        param_dtype = self.pwconv1.kernel[...].dtype
+        w1_f32 = self.pwconv1.kernel[...].astype(jnp.float32)  # (C, 4C)
+        in_c, out_c = w1_f32.shape
+        b1_f32 = (
+            self.pwconv1.bias[...].astype(jnp.float32)
+            if self.pwconv1.bias is not None
+            else jnp.zeros((out_c,), dtype=jnp.float32)
+        )
+        scale_f32 = (
+            self.norm.scale[...].astype(jnp.float32)
+            if self.norm.scale is not None
+            else jnp.ones((in_c,), dtype=jnp.float32)
+        )
+        bias_f32 = (
+            self.norm.bias[...].astype(jnp.float32)
+            if self.norm.bias is not None
+            else jnp.zeros((in_c,), dtype=jnp.float32)
+        )
+
+        fused_w1 = scale_f32[:, None] * w1_f32
+        fused_b1 = b1_f32 + jnp.einsum(
+            "c,co->o", bias_f32, w1_f32, precision=jax.lax.Precision.HIGHEST
+        )
+        self.pwconv1.kernel = nnx.Param(fused_w1.astype(param_dtype))
+        self.pwconv1.use_bias = True
+        self.pwconv1.bias = nnx.Param(fused_b1.astype(param_dtype))
+        self.norm = nnx.LayerNorm(
+            in_c,
+            epsilon=self.norm.epsilon,
+            use_bias=False,
+            use_scale=False,
+            dtype=self.norm.dtype,
+            param_dtype=self.norm.param_dtype,
+            rngs=nnx.Rngs(0),
+        )
+
     def __call__(
         self,
         x: jax.Array,
@@ -418,6 +481,76 @@ class ConvNeXt(nnx.Module):
             stages.append(stage_blocks)
             cursor += depth
         self.stages = nnx.List(stages)
+
+    def fold_inference_affines(
+        self,
+        *,
+        fold_layer_scale: bool = True,
+        fold_layernorm_affine: bool = True,
+    ) -> None:
+        """Fold inference-only ConvNeXt LayerScale and LayerNorm affines in-place.
+
+        Folds:
+        1. ``ConvNeXtBlock.gamma`` into ``pwconv2`` (when ``fold_layer_scale=True``).
+        2. ``ConvNeXtBlock.norm`` ``(scale, bias)`` into ``pwconv1`` and
+           ``downsample_layers[1..3]`` ``LayerNorm`` ``(scale, bias)`` into their
+           following ``VALID``-padded ``2x2`` downsampling convolutions (when
+           ``fold_layernorm_affine=True``).
+
+        Note that ``downsample_layers[0]``'s trailing ``LayerNorm`` precedes a
+        zero-padded ``7x7`` depthwise convolution and is intentionally left untouched.
+        """
+        for stage in self.stages:
+            for blk in stage:
+                if fold_layer_scale:
+                    blk.fold_layer_scale()
+                if fold_layernorm_affine:
+                    blk.fold_layernorm_affine()
+
+        if fold_layernorm_affine:
+            for i in range(1, len(self.downsample_layers)):
+                seq = self.downsample_layers[i]
+                if len(seq.layers) != 2:
+                    continue
+                ln, conv = seq.layers[0], seq.layers[1]
+                if not isinstance(ln, nnx.LayerNorm) or not isinstance(conv, nnx.Conv):
+                    continue
+                if not ln.use_scale and not ln.use_bias:
+                    continue
+                param_dtype = conv.kernel[...].dtype
+                w_f32 = conv.kernel[...].astype(jnp.float32)  # (kh, kw, cin, cout)
+                in_c, out_c = w_f32.shape[2], w_f32.shape[3]
+                b_f32 = (
+                    conv.bias[...].astype(jnp.float32)
+                    if conv.bias is not None
+                    else jnp.zeros((out_c,), dtype=jnp.float32)
+                )
+                scale_f32 = (
+                    ln.scale[...].astype(jnp.float32)
+                    if ln.scale is not None
+                    else jnp.ones((in_c,), dtype=jnp.float32)
+                )
+                bias_f32 = (
+                    ln.bias[...].astype(jnp.float32)
+                    if ln.bias is not None
+                    else jnp.zeros((in_c,), dtype=jnp.float32)
+                )
+                fused_w = w_f32 * scale_f32[None, None, :, None]
+                fused_b = b_f32 + jnp.einsum(
+                    "c,hwco->o", bias_f32, w_f32, precision=jax.lax.Precision.HIGHEST
+                )
+                conv.kernel = nnx.Param(fused_w.astype(param_dtype))
+                conv.use_bias = True
+                conv.bias = nnx.Param(fused_b.astype(param_dtype))
+                seq.layers[0] = nnx.LayerNorm(
+                    in_c,
+                    epsilon=ln.epsilon,
+                    use_bias=False,
+                    use_scale=False,
+                    dtype=ln.dtype,
+                    param_dtype=ln.param_dtype,
+                    rngs=nnx.Rngs(0),
+                )
 
     def __call__(
         self,

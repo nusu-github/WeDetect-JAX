@@ -30,6 +30,7 @@ from flax import nnx
 
 from wedetect_jax.backbones._xlm_roberta import XLMRobertaLanguageBackbone
 from wedetect_jax.models._detector import WeDetect
+from wedetect_jax.models._fold import optimize_for_inference
 from wedetect_jax.models._head import RepBNContrastiveHead
 from wedetect_jax.models._uni import WeDetectUni
 
@@ -450,15 +451,18 @@ def extract_serving_state(
     model: nnx.Module,
     *,
     mode: ExportMode | str | None = None,
+    optimize: bool = False,
 ) -> nnx.State:
     """Extract a pure string-keyed :class:`nnx.State` of non-RNG weights for stateless serving.
 
     The returned :class:`nnx.State` matches the exact input PyTree expected by a stateless
     :class:`jax.export.Exported` graph created by :func:`export_orbax_serving_bundle`, enabling
-    zero-re-export weight swapping across compatible checkpoints.
+    zero-re-export weight swapping across compatible checkpoints. Pass ``optimize=True`` when
+    swapping weights into an Orbax bundle exported with ``optimize=True``.
     """
     resolved_mode = _infer_export_mode(model, mode)
-    _, weights_state, _ = _split_serving_module(model, resolved_mode)
+    source = optimize_for_inference(model) if optimize else model
+    _, weights_state, _ = _split_serving_module(source, resolved_mode)
     return nnx.State(_stringify_tree_keys(nnx.to_pure_dict(weights_state)))
 
 
@@ -564,7 +568,9 @@ def _make_closed_over_infer_fn(model: nnx.Module, mode: ExportMode) -> jax.stage
         def infer_reparam(images: jax.Array) -> tuple[jax.Array, jax.Array]:
             image_model, neck, bbox_head = nnx.merge(graphdef, _lift_state(), rng_state)
             feats = neck(image_model(images, train=False), train=False)
-            scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False)
+            scores, bboxes, _ = bbox_head.forward_infer(
+                feats, None, train=False, return_embeds=False
+            )
             return scores, bboxes
 
         return jax.jit(infer_reparam)
@@ -575,7 +581,7 @@ def _make_closed_over_infer_fn(model: nnx.Module, mode: ExportMode) -> jax.stage
             image_model, neck, bbox_head = nnx.merge(graphdef, _lift_state(), rng_state)
             feats = neck(image_model(images, train=False), train=False)
             scores, bboxes, _ = bbox_head.forward_infer(
-                feats, text_embeddings, train=False, normalize_text=True
+                feats, text_embeddings, train=False, normalize_text=True, return_embeds=False
             )
             return scores, bboxes
 
@@ -673,6 +679,7 @@ def export_stablehlo(
     seq_len: int = 32,
     dtype: jnp.dtype | None = None,
     platforms: Sequence[str] = _DEFAULT_EXPORT_PLATFORMS,
+    optimize: bool = True,
     output_path: str | Path | None = None,
     mlirbc_path: str | Path | None = None,
 ) -> jax.export.Exported:
@@ -688,6 +695,9 @@ def export_stablehlo(
         seq_len: Static sequence length for ``"wedetect_text"`` token inputs.
         dtype: Optional compute dtype override.
         platforms: Target XLA lowering platforms (default ``("cpu", "cuda", "tpu")``).
+        optimize: Apply portable, hardware-agnostic algebraic inference optimizations
+            (:func:`optimize_for_inference`: Conv+BN folding, ConvNeXt LayerScale/LayerNorm
+            folding, and reparameterized head fusion) prior to StableHLO tracing.
         output_path: Optional file path to serialize FlatBuffers ``model.stablehlo``.
         mlirbc_path: Optional file path to write raw VHLO bytecode ``model.mlirbc``.
 
@@ -700,7 +710,8 @@ def export_stablehlo(
         raise ValueError(msg)
 
     resolved_mode = _infer_export_mode(model, mode)
-    target = _resolve_target_for_mode(model, resolved_mode)
+    export_model = optimize_for_inference(model) if optimize else model
+    target = _resolve_target_for_mode(export_model, resolved_mode)
     resolved_dtype = _infer_model_dtype(target, dtype)
 
     input_specs, _, _ = _build_input_specs(
@@ -713,7 +724,7 @@ def export_stablehlo(
         seq_len=seq_len,
         dtype=resolved_dtype,
     )
-    infer_fn = _make_closed_over_infer_fn(model, resolved_mode)
+    infer_fn = _make_closed_over_infer_fn(export_model, resolved_mode)
     exported = jax.export.export(infer_fn, platforms=platform_tuple)(*input_specs)
 
     if output_path is not None:
@@ -737,6 +748,7 @@ def export_orbax_serving_bundle(
     platforms: Sequence[str] = _DEFAULT_EXPORT_PLATFORMS,
     model_name: str = "custom",
     class_names: Sequence[str] | None = None,
+    optimize: bool = False,
     emit_mlirbc: bool = False,
 ) -> OrbaxServingMetadata:
     """Export a stateless StableHLO graph + Orbax v1 TensorStore weights serving bundle.
@@ -759,6 +771,10 @@ def export_orbax_serving_bundle(
         platforms: Target XLA lowering platforms (default ``("cpu", "cuda", "tpu")``).
         model_name: Logical model identifier recorded in ``metadata.json``.
         class_names: Optional baked-in class names (typically for ``"wedetect_reparam"``).
+        optimize: Apply portable :func:`optimize_for_inference` algebraic fusions prior to
+            splitting weights and tracing StableHLO. Defaults to ``False`` so raw checkpoints
+            can be swapped via ``extract_serving_state(other_model)`` without pre-folding;
+            pass ``optimize=True`` to both functions for smaller/faster serving bundles.
         emit_mlirbc: Also save raw VHLO bytecode as ``model.mlirbc``.
 
     Returns:
@@ -771,7 +787,8 @@ def export_orbax_serving_bundle(
 
     _ensure_nnx_state_export_registered()
     resolved_mode = _infer_export_mode(model, mode)
-    target = _resolve_target_for_mode(model, resolved_mode)
+    export_model = optimize_for_inference(model) if optimize else model
+    target = _resolve_target_for_mode(export_model, resolved_mode)
     resolved_dtype = _infer_model_dtype(target, dtype)
 
     input_specs, input_tensors, input_size = _build_input_specs(
@@ -785,7 +802,7 @@ def export_orbax_serving_bundle(
         dtype=resolved_dtype,
     )
 
-    graphdef, weights_state, rng_state = _split_serving_module(model, resolved_mode)
+    graphdef, weights_state, rng_state = _split_serving_module(export_model, resolved_mode)
     str_weights_dict = _stringify_tree_keys(nnx.to_pure_dict(weights_state))
     pure_weights_state = nnx.State(str_weights_dict)
 
@@ -799,7 +816,9 @@ def export_orbax_serving_bundle(
             rebuilt = _rebuild_nnx_state_from_pure(weights_state, params_state)
             image_model, neck, bbox_head = nnx.merge(graphdef, rebuilt, rng_state)
             feats = neck(image_model(images, train=False), train=False)
-            scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False)
+            scores, bboxes, _ = bbox_head.forward_infer(
+                feats, None, train=False, return_embeds=False
+            )
             return scores, bboxes
 
         infer_stateless = _infer_reparam
@@ -814,7 +833,7 @@ def export_orbax_serving_bundle(
             image_model, neck, bbox_head = nnx.merge(graphdef, rebuilt, rng_state)
             feats = neck(image_model(images, train=False), train=False)
             scores, bboxes, _ = bbox_head.forward_infer(
-                feats, text_embeddings, train=False, normalize_text=True
+                feats, text_embeddings, train=False, normalize_text=True, return_embeds=False
             )
             return scores, bboxes
 
@@ -949,6 +968,7 @@ def export_pjrt_bundle(
     dtype: jnp.dtype | None = None,
     model_name: str = "custom",
     class_names: Sequence[str] | None = None,
+    optimize: bool = True,
     emit_mlirbc: bool = False,
 ) -> PjrtBundleMetadata:
     """Compile a WeDetect model into a self-contained raw PJRT AOT bundle (``wedetect_pjrt_v1``).
@@ -970,6 +990,8 @@ def export_pjrt_bundle(
         dtype: Optional compute dtype override.
         model_name: Logical model identifier recorded in ``metadata.json``.
         class_names: Optional baked-in class names for ``"wedetect_reparam"``.
+        optimize: Apply portable :func:`optimize_for_inference` algebraic graph fusions prior
+            to AOT compilation (reduces executable size and speeds up CPU/GPU/TPU PJRT runtimes).
         emit_mlirbc: Optional flag to also save portable VHLO bytecode as ``model.mlirbc``.
 
     Returns:
@@ -980,7 +1002,8 @@ def export_pjrt_bundle(
             external constant args remain (``const_args != 0``).
     """
     resolved_mode = _infer_export_mode(model, mode)
-    target = _resolve_target_for_mode(model, resolved_mode)
+    export_model = optimize_for_inference(model) if optimize else model
+    target = _resolve_target_for_mode(export_model, resolved_mode)
     resolved_dtype = _infer_model_dtype(target, dtype)
 
     input_specs, input_tensors, input_size = _build_input_specs(
@@ -993,7 +1016,7 @@ def export_pjrt_bundle(
         seq_len=seq_len,
         dtype=resolved_dtype,
     )
-    infer_fn = _make_closed_over_infer_fn(model, resolved_mode)
+    infer_fn = _make_closed_over_infer_fn(export_model, resolved_mode)
 
     # Export through StableHLO for the active platform so XLA embeds all closed-over model weights
     # inline as HLO constants (const_args == 0) rather than hoisting them as runtime arguments.

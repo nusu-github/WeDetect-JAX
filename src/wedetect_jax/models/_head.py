@@ -279,7 +279,7 @@ class BNContrastiveHead(nnx.Module):
         self.param_dtype = param_dtype
         self.bn_momentum = bn_momentum
         self.bn_epsilon = bn_epsilon
-        self.norm = nnx.BatchNorm(
+        self.norm: nnx.BatchNorm | None = nnx.BatchNorm(
             num_features=embed_dims,
             momentum=bn_momentum,
             epsilon=bn_epsilon,
@@ -292,6 +292,46 @@ class BNContrastiveHead(nnx.Module):
         self.logit_scale = nnx.Param(jnp.asarray(-1.0, dtype=param_dtype))
         self.bias = nnx.Param(jnp.asarray(bias_init, dtype=param_dtype))
 
+    def fold_bn_into_conv(self, conv: nnx.Conv) -> None:
+        """Fold ``self.norm`` into the immediately preceding ``1x1`` projection ``conv``.
+
+        Because ``conv`` outputs ``y = h @ W + b`` and ``self.norm`` applies per-channel
+        affine ``embed = (y - mean) / sqrt(var + eps) * gamma + beta``, folding produces
+        identical BN-normalized region embeddings ``embed`` (preserving retrieval and
+        ``WeDetect-Anything`` exactness) while removing the BatchNorm op entirely.
+        """
+        if self.norm is None:
+            return
+        bn = self.norm
+        kernel_f32 = conv.kernel[...].astype(jnp.float32)  # (1, 1, in_c, embed_dims)
+        param_dtype = conv.kernel[...].dtype
+        out_c = kernel_f32.shape[-1]
+        conv_bias_f32 = (
+            conv.bias[...].astype(jnp.float32)
+            if conv.bias is not None
+            else jnp.zeros((out_c,), dtype=jnp.float32)
+        )
+        mean_f32 = bn.mean[...].astype(jnp.float32)
+        var_f32 = bn.var[...].astype(jnp.float32)
+        inv_std = jax.lax.rsqrt(var_f32 + jnp.asarray(bn.epsilon, dtype=jnp.float32))
+        gamma = (
+            bn.scale[...].astype(jnp.float32)
+            if bn.scale is not None
+            else jnp.ones((out_c,), dtype=jnp.float32)
+        )
+        beta = (
+            bn.bias[...].astype(jnp.float32)
+            if bn.bias is not None
+            else jnp.zeros((out_c,), dtype=jnp.float32)
+        )
+        scale_eff = gamma * inv_std
+        fused_kernel = kernel_f32 * scale_eff[None, None, None, :]
+        fused_bias = (conv_bias_f32 - mean_f32) * scale_eff + beta
+        conv.kernel = nnx.Param(fused_kernel.astype(param_dtype))
+        conv.use_bias = True
+        conv.bias = nnx.Param(fused_bias.astype(param_dtype))
+        self.norm = None
+
     def forward_with_embed(
         self,
         x: jax.Array,
@@ -301,7 +341,13 @@ class BNContrastiveHead(nnx.Module):
         normalize_text: bool = True,
     ) -> tuple[jax.Array, jax.Array]:
         """Compute ``(cls_logits, bn_normalized_embeds)`` from NHWC region embeddings."""
-        norm_x = self.norm(x, use_running_average=not train)
+        if self.norm is None:
+            if train:
+                msg = "Cannot run BNContrastiveHead with train=True after BatchNorm folding."
+                raise RuntimeError(msg)
+            norm_x = x
+        else:
+            norm_x = self.norm(x, use_running_average=not train)
         w = text_embeddings.astype(norm_x.dtype)
         if normalize_text:
             w = l2_normalize(w, axis=-1, eps=1e-12)
@@ -405,7 +451,7 @@ class RepBNContrastiveHead(nnx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
-        self.conv = nnx.Conv(
+        self.conv: nnx.Conv | None = nnx.Conv(
             in_features=embed_dims,
             out_features=num_classes,
             kernel_size=(1, 1),
@@ -462,16 +508,20 @@ class RepBNContrastiveHead(nnx.Module):
             rngs=init_rngs,
         )
 
-        # Copy BatchNorm learned affine parameters and running statistics.
+        # Copy BatchNorm learned affine parameters and running statistics (if not yet folded).
         assert rep.norm is not None
-        if bn_head.norm.scale is not None and rep.norm.scale is not None:
-            rep.norm.scale[...] = bn_head.norm.scale[...].copy()
-        if bn_head.norm.bias is not None and rep.norm.bias is not None:
-            rep.norm.bias[...] = bn_head.norm.bias[...].copy()
-        rep.norm.mean[...] = bn_head.norm.mean[...].copy()
-        rep.norm.var[...] = bn_head.norm.var[...].copy()
+        if bn_head.norm is None:
+            rep.norm = None
+        else:
+            if bn_head.norm.scale is not None and rep.norm.scale is not None:
+                rep.norm.scale[...] = bn_head.norm.scale[...].copy()
+            if bn_head.norm.bias is not None and rep.norm.bias is not None:
+                rep.norm.bias[...] = bn_head.norm.bias[...].copy()
+            rep.norm.mean[...] = bn_head.norm.mean[...].copy()
+            rep.norm.var[...] = bn_head.norm.var[...].copy()
 
         # Fuse W (K, C), exp(logit_scale), and scalar bias into 1x1 Conv kernel (1, 1, C, K).
+        assert rep.conv is not None
         w_f32 = w.astype(jnp.float32)
         if normalize_text:
             w_f32 = l2_normalize(w_f32, axis=-1, eps=1e-12)
@@ -492,7 +542,7 @@ class RepBNContrastiveHead(nnx.Module):
         Maps ``Conv(BN(x)) = (x * s + t) @ W + b`` to ``x @ (s * W) + (t @ W + b)``
         in float32 and removes ``self.norm``.
         """
-        if self.norm is None:
+        if self.norm is None or self.conv is None:
             return
         bn = self.norm
         kernel_f32 = self.conv.kernel[...].astype(jnp.float32)  # (1, 1, C, K)
@@ -531,6 +581,44 @@ class RepBNContrastiveHead(nnx.Module):
         self.conv.bias = nnx.Param(fused_bias.astype(param_dtype))
         self.norm = None
 
+    def fuse_into_conv(self, prev_conv: nnx.Conv) -> None:
+        """Fuse ``prev_conv (C_h -> D) -> BN -> self.conv (D -> K)`` into one ``1x1`` Conv.
+
+        Eliminates the intermediate ``(B, H, W, 768)`` embedding tensor and collapses both
+        consecutive ``1x1`` convolutions into ``prev_conv (C_h -> K)`` for closed-set
+        reparameterized inference and StableHLO/PJRT export. Sets ``self.norm = None``
+        and ``self.conv = None`` (identity pass-through).
+        """
+        if self.conv is None:
+            return
+        self.fold_bn()
+        assert self.conv is not None
+
+        w_a = prev_conv.kernel[...].astype(jnp.float32)  # (1, 1, C_h, D)
+        b_a = (
+            prev_conv.bias[...].astype(jnp.float32)
+            if prev_conv.bias is not None
+            else jnp.zeros((w_a.shape[3],), dtype=jnp.float32)
+        )
+        w_b = self.conv.kernel[...].astype(jnp.float32)  # (1, 1, D, K)
+        b_b = (
+            self.conv.bias[...].astype(jnp.float32)
+            if self.conv.bias is not None
+            else jnp.zeros((w_b.shape[3],), dtype=jnp.float32)
+        )
+        param_dtype = prev_conv.kernel[...].dtype
+
+        fused_w = jnp.einsum(
+            "cd,dk->ck", w_a[0, 0], w_b[0, 0], precision=jax.lax.Precision.HIGHEST
+        )[None, None, :, :]
+        fused_b = b_b + jnp.einsum("d,dk->k", b_a, w_b[0, 0], precision=jax.lax.Precision.HIGHEST)
+
+        prev_conv.out_features = self.num_classes
+        prev_conv.kernel = nnx.Param(fused_w.astype(param_dtype))
+        prev_conv.use_bias = True
+        prev_conv.bias = nnx.Param(fused_b.astype(param_dtype))
+        self.conv = None
+
     def forward_with_embed(
         self,
         x: jax.Array,
@@ -541,6 +629,14 @@ class RepBNContrastiveHead(nnx.Module):
     ) -> tuple[jax.Array, jax.Array]:
         """Compute ``(cls_logits, bn_normalized_embeds)`` without requiring text inputs."""
         del text_embeddings, normalize_text
+        if self.conv is None:
+            if train:
+                msg = (
+                    "Cannot run RepBNContrastiveHead with train=True after fusing into "
+                    "cls_preds.conv2."
+                )
+                raise RuntimeError(msg)
+            return x, x
         if self.norm is None:
             if train:
                 msg = (
@@ -810,6 +906,7 @@ class YOLOWorldHeadModule(nnx.Module):
         *,
         train: bool = False,
         normalize_text: bool = True,
+        return_embeds: bool = True,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Run all pyramid levels and decode flattened inference predictions.
 
@@ -817,7 +914,8 @@ class YOLOWorldHeadModule(nnx.Module):
             3-tuple ``(scores, bboxes, cls_embeds)``:
             - ``scores``: ``(B, N, K)`` post-sigmoid class/objectness probabilities.
             - ``bboxes``: ``(B, N, 4)`` decoded ``xyxy`` boxes in input pixel space.
-            - ``cls_embeds``: ``(B, N, embed_dims)`` normalized region embeddings.
+            - ``cls_embeds``: ``(B, N, embed_dims)`` normalized region embeddings (or an
+              empty ``(B, 0, 0)`` placeholder when ``return_embeds=False``).
         """
         if len(img_feats) != self.num_levels:
             msg = f"Expected {self.num_levels} feature maps, got {len(img_feats)}."
@@ -841,11 +939,24 @@ class YOLOWorldHeadModule(nnx.Module):
             )
             cls_list.append(cls_l.reshape(b, h * w, -1))
             box_list.append(box_l.reshape(b, h * w, 4))
-            embed_list.append(emb_l.reshape(b, h * w, self.embed_dims))
+            if return_embeds:
+                contrast = self.cls_contrasts[i]
+                if isinstance(contrast, RepBNContrastiveHead) and contrast.conv is None:
+                    msg = (
+                        "Cannot return region embeddings from a fused RepBNContrastiveHead. "
+                        "Pass fuse_rep_head=False to optimize_for_inference() if embeddings "
+                        "are required."
+                    )
+                    raise RuntimeError(msg)
+                embed_list.append(emb_l.reshape(b, h * w, self.embed_dims))
 
         logits = jnp.concatenate(cls_list, axis=1)
         scores = jax.nn.sigmoid(logits)
-        cls_embeds = jnp.concatenate(embed_list, axis=1)
+        cls_embeds = (
+            jnp.concatenate(embed_list, axis=1)
+            if return_embeds
+            else jnp.zeros((logits.shape[0], 0, 0), dtype=logits.dtype)
+        )
         dist = jnp.concatenate(box_list, axis=1)
 
         priors, strides = self.prior_generator.flatten_priors_and_strides(

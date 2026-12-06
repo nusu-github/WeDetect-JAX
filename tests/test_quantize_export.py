@@ -189,7 +189,8 @@ def test_export_stablehlo_all_four_modes(tmp_path: Path) -> None:
     ref_uni_s, ref_uni_b, ref_uni_e = _jit_uni(uni_model, sample_img)
     np.testing.assert_allclose(np.asarray(uni_scores), np.asarray(ref_uni_s), atol=1e-5)
     np.testing.assert_allclose(np.asarray(uni_bboxes), np.asarray(ref_uni_b), atol=2e-4, rtol=1e-4)
-    np.testing.assert_allclose(np.asarray(uni_embeds), np.asarray(ref_uni_e), atol=1e-5)
+    # Algebraic Conv+BN folding in optimized StableHLO export can shift embeddings ~1e-5 under TF32.
+    np.testing.assert_allclose(np.asarray(uni_embeds), np.asarray(ref_uni_e), atol=5e-5, rtol=1e-4)
 
     # 4. wedetect_text
     text_path = tmp_path / "text.stablehlo"

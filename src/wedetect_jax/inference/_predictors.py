@@ -26,7 +26,7 @@ from wedetect_jax.models._config import (
     wedetect_tiny_config,
 )
 from wedetect_jax.models._detector import WeDetect
-from wedetect_jax.models._fold import fold_batch_norm
+from wedetect_jax.models._fold import optimize_for_inference
 from wedetect_jax.models._head import RepBNContrastiveHead
 from wedetect_jax.models._uni import WeDetectUni
 from wedetect_jax.ref._config import wedetect_ref_2b_config, wedetect_ref_4b_config
@@ -139,8 +139,8 @@ def _make_compiled_wedetect_fns(
     *,
     fold_bn: bool,
 ) -> tuple[Any, Any, Any | None]:
-    """Build closed-over pure ``@jax.jit`` inference callables with optional BN folding."""
-    infer_model = fold_batch_norm(model, fold_rep_head=True) if fold_bn else model
+    """Build closed-over pure ``@jax.jit`` inference callables with portable graph fusions."""
+    infer_model = optimize_for_inference(model) if fold_bn else model
     vision_tuple = (infer_model.image_model, infer_model.neck, infer_model.bbox_head)
     v_graphdef, v_state = nnx.split(vision_tuple)
     dtype = infer_model.config.dtype
@@ -151,7 +151,7 @@ def _make_compiled_wedetect_fns(
         images = images_u8.astype(dtype) * inv_255
         image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
         feats = neck(image_model(images, train=False), train=False)
-        scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False)
+        scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False, return_embeds=False)
         return scores, bboxes
 
     @jax.jit
@@ -162,7 +162,9 @@ def _make_compiled_wedetect_fns(
         images = images_u8.astype(dtype) * inv_255
         image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
         feats = neck(image_model(images, train=False), train=False)
-        scores, bboxes, _ = bbox_head.forward_infer(feats, text_embeddings, train=False)
+        scores, bboxes, _ = bbox_head.forward_infer(
+            feats, text_embeddings, train=False, return_embeds=False
+        )
         return scores, bboxes
 
     encode_text_fn: Any | None = None
@@ -181,9 +183,9 @@ def _make_compiled_wedetect_fns(
 
 def _make_compiled_uni_fn(model: WeDetectUni, *, fold_bn: bool) -> Any:
     """Build closed-over pure ``@jax.jit`` WeDetect-Uni forward returning GPU-reduced scores."""
-    # Fold ConvBNAct layers (84 in Base-Uni) while preserving BNContrastiveHead.norm so
-    # region embeddings remain bit-exact for historical retrieval and WeDetect-Anything.
-    infer_model = fold_batch_norm(model, fold_rep_head=False) if fold_bn else model
+    # Apply all portable fusions (ConvBNAct, BNContrastiveHead -> cls_preds.conv2,
+    # ConvNeXt LayerScale & LayerNorm affines); exact 768-d region embeddings are preserved.
+    infer_model = optimize_for_inference(model, fuse_rep_head=False) if fold_bn else model
     graphdef, state = nnx.split(infer_model)
     dtype = infer_model.config.dtype
     inv_255 = jnp.asarray(1.0 / 255.0, dtype=dtype)

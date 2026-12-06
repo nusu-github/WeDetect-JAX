@@ -25,7 +25,7 @@ from wedetect_jax.models._config import (
     wedetect_tiny_config,
 )
 from wedetect_jax.models._detector import WeDetect, build_wedetect
-from wedetect_jax.models._fold import fold_batch_norm
+from wedetect_jax.models._fold import fold_batch_norm, optimize_for_inference
 from wedetect_jax.models._head import (
     HEAD_BN_EPSILON,
     HEAD_BN_MOMENTUM,
@@ -92,6 +92,7 @@ __all__ = [
     "distance2bbox",
     "fold_batch_norm",
     "match_proposals_to_vocab",
+    "optimize_for_inference",
     "wedetect_base_config",
     "wedetect_base_uni_config",
     "wedetect_large_config",
