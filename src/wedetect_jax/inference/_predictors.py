@@ -15,6 +15,7 @@ from wedetect_jax.backbones._tokenizer import XLMRobertaTokenizer
 from wedetect_jax.backbones._xlm_roberta import l2_normalize
 from wedetect_jax.inference._nms import postprocess_detections, proposal_nms
 from wedetect_jax.inference._preprocess import (
+    letterbox_batch_jax,
     letterbox_image,
     letterbox_image_jax,
     load_image_rgb,
@@ -614,16 +615,20 @@ class WeDetectPredictor:
         for start in range(0, len(images), batch_size):
             chunk = images[start : start + batch_size]
             valid_n = len(chunk)
-            tensors: list[jax.Array] = []
-            metas: list[tuple[float, float, float, tuple[int, int]]] = []
-            for img in chunk:
-                t_u8, ratio, ox, oy, ori = self._preprocess_single(img)
-                tensors.append(t_u8)
-                metas.append((ratio, ox, oy, ori))
-            if valid_n < batch_size:
-                pad_n = batch_size - valid_n
-                tensors.append(jnp.repeat(tensors[-1], pad_n, axis=0))
-            batch_u8 = jnp.concatenate(tensors, axis=0)
+            if self._device_preprocess:
+                batch_u8, metas = letterbox_batch_jax(
+                    chunk, target_size=self._input_size, pad_to_batch=batch_size
+                )
+            else:
+                np_imgs: list[np.ndarray] = []
+                metas = []
+                for img in chunk:
+                    lb = letterbox_image(img, target_size=self._input_size, normalize=False)
+                    np_imgs.append(lb.image)
+                    metas.append((lb.ratio, lb.offset_x, lb.offset_y, lb.ori_size))
+                if valid_n < batch_size:
+                    np_imgs.extend([np_imgs[-1]] * (batch_size - valid_n))
+                batch_u8 = jnp.asarray(np.concatenate(np_imgs, axis=0), dtype=jnp.uint8)
 
             if self.is_reparameterized:
                 raw_scores, raw_bboxes = self._compiled_reparam(batch_u8)
@@ -871,16 +876,20 @@ class WeDetectUniPredictor:
         for start in range(0, len(images), batch_size):
             chunk = images[start : start + batch_size]
             valid_n = len(chunk)
-            tensors: list[jax.Array] = []
-            metas: list[tuple[float, float, float, tuple[int, int]]] = []
-            for img in chunk:
-                t_u8, ratio, ox, oy, ori = self._preprocess_single(img)
-                tensors.append(t_u8)
-                metas.append((ratio, ox, oy, ori))
-            if valid_n < batch_size:
-                pad_n = batch_size - valid_n
-                tensors.append(jnp.repeat(tensors[-1], pad_n, axis=0))
-            batch_u8 = jnp.concatenate(tensors, axis=0)
+            if self._device_preprocess:
+                batch_u8, metas = letterbox_batch_jax(
+                    chunk, target_size=self._input_size, pad_to_batch=batch_size
+                )
+            else:
+                np_imgs = []
+                metas = []
+                for img in chunk:
+                    lb = letterbox_image(img, target_size=self._input_size, normalize=False)
+                    np_imgs.append(lb.image)
+                    metas.append((lb.ratio, lb.offset_x, lb.offset_y, lb.ori_size))
+                if valid_n < batch_size:
+                    np_imgs.extend([np_imgs[-1]] * (batch_size - valid_n))
+                batch_u8 = jnp.asarray(np.concatenate(np_imgs, axis=0), dtype=jnp.uint8)
 
             obj_scores_j, bboxes_j, embeds_j = self._compiled_uni_batch(batch_u8)
             obj_scores_np = np.asarray(obj_scores_j[:valid_n], dtype=np.float32)

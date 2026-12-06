@@ -20,7 +20,8 @@ Fast open-vocabulary object detection, universal proposal generation, historical
 |---|---|
 | `wedetect_jax.types` | Domain tensor type aliases (`ImageNHWC`, `BoxesXYXY`, `Scores`, `Embeddings`, `TokenIds`) and `Precision` enum |
 | `wedetect_jax.backbones` | Flax NNX `ConvNeXt` (`tiny`/`base`/`large`/`micro`), `XLMRobertaModel`, `XLMRobertaLanguageBackbone`, and `XLMRobertaTokenizer` |
-| `wedetect_jax.models` | `CSPRepBiFPANNeck`, `YOLOWorldHeadModule`, `BNContrastiveHead`/`RepBNContrastiveHead`, `WeDetect`, `WeDetectUni`, and `WeDetectAnything` |
+| `wedetect_jax.models` | `CSPRepBiFPANNeck`, `YOLOWorldHeadModule`, `BNContrastiveHead`/`RepBNContrastiveHead`, `WeDetect`, `WeDetectUni`, `WeDetectAnything`, and portable `optimize_for_inference` / `fold_batch_norm` |
+| `wedetect_jax.kernels` | Opt-in NVIDIA CUDA FFI runtime kernels (`KernelBackend.GPU_CUSTOM`, `use_gpu_kernels`), strictly isolated from portable StableHLO/Orbax/PJRT exports |
 | `wedetect_jax.ref` | `Qwen3VLVisionModel` (`DeepStack`), pure-JAX `roi_align`, `Qwen3VLTextModel` (3D M-RoPE), `WeDetectRef`, `WeDetectRefGrounding`, and `smart_resize` |
 | `wedetect_jax.weights` | Zero-`torch` restricted `.pth` & `safetensors` I/O, NCHW-to-NHWC converters, `PRETRAINED_MODELS` registry, and atomic Hub downloader |
 | `wedetect_jax.losses` | `batch_task_aligned_assign`, `ciou_loss`, `dfl_loss`, `wedetect_detection_loss`, `sigmoid_focal_loss`, and COCO AP / AR / retrieval / REC metrics |
@@ -310,6 +311,54 @@ uv run wedetect-jax convert-weights --model wedetect_base -i wedetect_base.pth -
 - `examples/infer_wedetect_ref.py` — End-to-end `WeDetect-Uni` + `WeDetect-Ref` referring expression comprehension.
 - `examples/train_wedetect.py` — Explicit-sharding (`AxisType.Explicit`) training loop with Grain and Orbax v1 checkpoints.
 - `examples/quantize_and_export.py` — Qwix PTQ, quality evaluation, benchmarking, and all three export formats (`stablehlo`, `orbax`, `pjrt`).
+
+## Performance Optimizations (Portable vs. Opt-In GPU Kernels)
+
+WeDetect-JAX strictly separates **hardware-agnostic, export-safe optimizations** (applied uniformly across CPU, GPU, TPU, StableHLO, Orbax, and Rust PJRT bundles) from **opt-in GPU-specific runtime kernels**:
+
+### 1. Portable / Export-Safe Optimizations (Default Everywhere)
+
+- **Algebraic Inference Graph Fusion (`optimize_for_inference`)**: Clones and algebraically folds all `ConvBNAct` BatchNorms (84 layers in Base/Base-Uni), `BNContrastiveHead` BatchNorms into `cls_preds.*.conv2` (preserving exact 768-d region embeddings), `RepBNContrastiveHead` double `1x1` convolutions (`256 -> 768 -> K` + BN into a single `256 -> K` `1x1` conv, removing ~820K params and ~30% of StableHLO IR), `ConvNeXtBlock` LayerScale `gamma` into `pwconv2`, and `LayerNorm` affines into `pwconv1` / `VALID`-padded `2x2` downsampling convolutions. Enabled automatically in `WeDetectPredictor`, `WeDetectUniPredictor`, `export_stablehlo(..., optimize=True)`, and `export_pjrt_bundle(..., optimize=True)` (opt-in on `export_orbax_serving_bundle(..., optimize=True)` to preserve raw weight-swap compatibility by default).
+- **Pure `@jax.jit` Hot Paths & Deferred Sync (`J-ASYNC-HOTPATH`)**: Predictors, `benchmark_model`, and all three trainers (`WeDetectTrainer`, `WeDetectUniTrainer`, `WeDetectRefTrainer`) split NNX state once and execute pure donated `@jax.jit` steps with deferred host metric sync, eliminating per-step `@nnx.jit` Python graph traversal overhead.
+- **Portable On-Device Preprocessing & Static-Batch Predictors**: `uint8` H2D transfer with fused on-device `/ 255.0`, GPU-side score reductions & bucketed embedding gathers, opt-in portable `device_preprocess=True` (`letterbox_image_jax` / `letterbox_batch_jax` for fixed-resolution streams), and static-padded `predict_batch()` / `extract_proposals_batch()`.
+- **`WeDetect-Ref` FlashAttention & Static Bucketing**: Native `jax.nn.dot_product_attention(..., implementation="cudnn")` on GPU BF16/FP16 (automatic XLA fallback elsewhere) plus proposal/sequence-length bucketing (`bucket_shapes=True`) eliminating per-image LLM recompiles.
+
+### 2. Opt-In Hardware-Specific GPU Kernels (`wedetect_jax.kernels`)
+
+ConvNeXt's 36 `7x7` depthwise convolutions account for ~38–48% of GPU kernel time in single-image inference. `wedetect_jax.kernels` provides an opt-in, on-demand-compiled CUDA FFI kernel (`KernelBackend.GPU_CUSTOM` via `jax.ffi` API v1 with `@jax.custom_vjp`) that is **never emitted into exports** (`export_stablehlo`, `export_orbax_serving_bundle`, and `export_pjrt_bundle` unconditionally enforce `force_portable_kernels()`):
+
+```python
+from wedetect_jax.inference import WeDetectUniPredictor
+from wedetect_jax.kernels import KernelBackend, use_gpu_kernels
+
+# Opt in per predictor (recommended for low-latency B=1 GPU inference; keep PORTABLE for training/exports)
+uni = WeDetectUniPredictor.from_pretrained(
+    "wedetect_base_uni",
+    device_preprocess=True,
+    kernel_backend=KernelBackend.GPU_CUSTOM,
+)
+
+# Or scope temporarily via context manager (exports inside this block still emit 100% portable StableHLO)
+with use_gpu_kernels():
+    out = model(images, train=False)
+```
+
+### GPU Benchmarks (NVIDIA RTX PRO 4500 Blackwell, 32 GB, CUDA 13.2, JAX 0.12.1, BF16)
+
+| Workload | Baseline (`@nnx.jit`) | Portable (`PORTABLE`) | Opt-In `GPU_CUSTOM` | Speedup |
+|---|---:|---:|---:|---:|
+| `WeDetect-Base` (reparam `K=80`, `640`, `B=1`) | 56.12 ms (17.8 FPS) | **5.90 ms (168.8 FPS)** | **5.19 ms (192.3 FPS)** | **10.8x** |
+| `WeDetect-Base` (reparam `K=80`, `640`, `B=8`) | 62.07 ms (128.9 FPS) | **31.79 ms (251.6 FPS)** | 31.54 ms (253.4 FPS) | **1.97x** |
+| `WeDetect-Base-Uni` (`640`, `B=1`) | 55.69 ms (18.0 FPS) | **6.01 ms (165.7 FPS)** | **5.40 ms (184.2 FPS)** | **10.3x** |
+| `WeDetect-Base-Uni` (`640`, `B=8`) | 62.31 ms (128.4 FPS) | **31.55 ms (253.7 FPS)** | 31.52 ms (253.8 FPS) | **1.98x** |
+| `WeDetect-Large-Uni` (`1280`, `B=1`) | 67.17 ms (14.9 FPS) | **32.19 ms (31.1 FPS)** | **28.61 ms (34.9 FPS)** | **2.35x** |
+| `WeDetect-Base` StableHLO `Exported.call` (`640`, `B=1`) | — | **4.61 ms (216.9 FPS)** | *(always portable)* | — |
+| `WeDetectUniPredictor` E2E (`720x1280`→`640`, `B=1`, PIL) | 96.94 ms (10.3 FPS) | **14.64 ms (68.3 FPS)** | — | **6.6x** |
+| `WeDetectUniPredictor` E2E (`720x1280`→`640`, `B=1`, `device_preprocess=True`) | 96.94 ms (10.3 FPS) | **6.74 ms (148.5 FPS)** | **5.98 ms (167.3 FPS)** | **16.2x** |
+| `WeDetectUniPredictor` E2E (`720x1280`→`640`, `B=8`, `extract_proposals_batch`) | — | **41.40 ms/8 (193.2 FPS)** | — | **18.8x** |
+| `WeDetect-Base` Training (`640`, `B=4`, `M=64` GT, EMA) | 185.24 ms (21.6 img/s) | **94.79 ms (42.2 img/s)** | *(use `PORTABLE`)* | **1.95x** |
+| `WeDetect-Ref-2B` (`448x448`, `S=255`, `M=50`, FlashAttn) | 17.36 ms (57.6 FPS) | **16.00 ms (62.5 FPS)** | *(cuDNN SDPA)* | **1.09x** |
+| `WeDetectRefPredictor` varying proposals (`M=33..44`) | ~12,000 ms (recompile) | **22.9–23.8 ms (bucketed)** | *(zero recompile)* | **>500x** |
 
 ## Verification & Numerical Parity
 

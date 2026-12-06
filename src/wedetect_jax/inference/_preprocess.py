@@ -9,11 +9,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 # Canonical gray fill value used across WeDetect / YOLO-World letterboxing.
 DEFAULT_LETTERBOX_PAD_VALUE: int = 114
@@ -203,6 +207,70 @@ def letterbox_image_jax(
     return out, ratio, offset_x, offset_y, (ori_w, ori_h)
 
 
+def letterbox_batch_jax(
+    images: Sequence[Image.Image | np.ndarray | str | Path],
+    target_size: tuple[int, int] = (640, 640),
+    *,
+    pad_value: int = DEFAULT_LETTERBOX_PAD_VALUE,
+    scale_up: bool = True,
+    pad_to_batch: int | None = None,
+) -> tuple[jax.Array, list[tuple[float, float, float, tuple[int, int]]]]:
+    """Portable batched on-device JAX letterbox returning ``(batch_u8, metas)``.
+
+    When all images in ``images`` share identical ``(H, W)``, transfers one contiguous
+    ``(B, H, W, 3)`` ``uint8`` batch and runs a single batched ``jax.image.resize`` call on
+    the accelerator. Mixed-resolution batches fall back cleanly to per-image resizing.
+    """
+    target_h, target_w = target_size
+    if target_h <= 0 or target_w <= 0:
+        msg = f"target_size must be positive (height, width), got {target_size}."
+        raise ValueError(msg)
+    if not (0 <= pad_value <= 255):
+        msg = f"pad_value must be in [0, 255], got {pad_value}."
+        raise ValueError(msg)
+    if not images:
+        msg = "images must be non-empty."
+        raise ValueError(msg)
+
+    arrays = [_to_rgb_uint8_array(im) for im in images]
+    valid_n = len(arrays)
+    target_b = valid_n if pad_to_batch is None else max(valid_n, pad_to_batch)
+    first_hw = (int(arrays[0].shape[0]), int(arrays[0].shape[1]))
+
+    if all((int(a.shape[0]), int(a.shape[1])) == first_hw for a in arrays):
+        ori_h, ori_w = first_hw
+        ratio, new_h, new_w, top, left, ox, oy = _compute_letterbox_geometry(
+            ori_w, ori_h, target_size, scale_up=scale_up
+        )
+        if valid_n < target_b:
+            arrays.extend([arrays[-1]] * (target_b - valid_n))
+        stacked = np.stack(arrays, axis=0)
+        batch_u8 = _jit_letterbox_u8_batch(
+            jnp.asarray(stacked, dtype=jnp.uint8),
+            target_h=target_h,
+            target_w=target_w,
+            new_h=new_h,
+            new_w=new_w,
+            top=top,
+            left=left,
+            pad_value=pad_value,
+        )
+        meta = (ratio, ox, oy, (ori_w, ori_h))
+        return batch_u8, [meta] * valid_n
+
+    tensors: list[jax.Array] = []
+    metas: list[tuple[float, float, float, tuple[int, int]]] = []
+    for arr in arrays:
+        t_u8, ratio, ox, oy, ori = letterbox_image_jax(
+            arr, target_size=target_size, pad_value=pad_value, scale_up=scale_up, normalize=False
+        )
+        tensors.append(t_u8)
+        metas.append((ratio, ox, oy, ori))
+    if valid_n < target_b:
+        tensors.append(jnp.repeat(tensors[-1], target_b - valid_n, axis=0))
+    return jnp.concatenate(tensors, axis=0), metas
+
+
 def letterbox_image(
     img: Image.Image | np.ndarray | str | Path,
     target_size: tuple[int, int] = (640, 640),
@@ -323,6 +391,7 @@ def rescale_bboxes(
 __all__ = [
     "DEFAULT_LETTERBOX_PAD_VALUE",
     "LetterboxResult",
+    "letterbox_batch_jax",
     "letterbox_image",
     "letterbox_image_jax",
     "load_image_rgb",

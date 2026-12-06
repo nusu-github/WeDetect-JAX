@@ -105,7 +105,7 @@ def test_dwconv7x7_nhwc_forward_and_backward_parity(
         return jnp.sum(y.astype(jnp.float32) * cotangent.astype(jnp.float32))
 
     with jax.default_matmul_precision("highest"):
-        gx_ref, gw_ref, _gb_ref = jax.jit(jax.grad(loss_portable, argnums=(0, 1, 2)))(x, w, b)
+        gx_ref, gw_ref, gb_ref = jax.jit(jax.grad(loss_portable, argnums=(0, 1, 2)))(x, w, b)
         gx_gpu, gw_gpu, gb_gpu = jax.jit(jax.grad(loss_gpu, argnums=(0, 1, 2)))(x, w, b)
 
     grad_tol = 5e-2 if dtype == jnp.bfloat16 else 1e-3
@@ -121,12 +121,16 @@ def test_dwconv7x7_nhwc_forward_and_backward_parity(
         atol=grad_tol,
         rtol=grad_tol,
     )
-    # Compare db against exact fp32 analytical sum (portable BF16 add VJP reduces 1600 terms in
-    # bf16 and accumulates ~0.2 rounding drift, whereas our custom_vjp accumulates in fp32).
-    gb_exact = jnp.sum(cotangent.astype(jnp.float32), axis=(0, 1, 2)).astype(dtype)
+    # When the CUDA FFI custom_vjp runs, db is accumulated in fp32 (exact analytical sum);
+    # on CPU fallback, both paths run portable bf16 add VJP and match gb_ref bit-for-bit.
+    gb_expected = (
+        jnp.sum(cotangent.astype(jnp.float32), axis=(0, 1, 2)).astype(dtype)
+        if is_gpu_custom_dwconv_available()
+        else gb_ref
+    )
     np.testing.assert_allclose(
         np.asarray(gb_gpu, dtype=np.float32),
-        np.asarray(gb_exact, dtype=np.float32),
+        np.asarray(gb_expected, dtype=np.float32),
         atol=grad_tol,
         rtol=grad_tol,
     )

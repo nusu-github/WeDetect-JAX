@@ -22,6 +22,7 @@ from wedetect_jax.inference._predictors import (
 from wedetect_jax.inference._preprocess import (
     DEFAULT_LETTERBOX_PAD_VALUE,
     LetterboxResult,
+    letterbox_batch_jax,
     letterbox_image,
     letterbox_image_jax,
     load_image_rgb,
@@ -42,6 +43,7 @@ __all__ = [
     "batched_nms_numpy",
     "draw_detections",
     "filter_scores_and_topk",
+    "letterbox_batch_jax",
     "letterbox_image",
     "letterbox_image_jax",
     "load_image_rgb",
