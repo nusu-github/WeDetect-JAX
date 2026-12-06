@@ -385,6 +385,68 @@ def test_restricted_torch_zip_loader_storages_and_security(
     with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
         load_torch_state_dict(evil_path)
 
+    # Benign MMEngine message_hub metadata (HistoryBuffer + getattr on stub + _codecs.encode).
+    mmengine_path = tmp_path / "mmengine_meta.pth"
+    w_arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    stream = io.BytesIO()
+    stream.write(b"\x80\x02}(")
+    stream.write(pickle.dumps("message_hub", protocol=2)[2:-1])
+    stream.write(b"}(")
+    stream.write(pickle.dumps("buf", protocol=2)[2:-1])
+    # HistoryBuffer() + getattr(HistoryBuffer, 'min') + _codecs.encode('abc', 'latin1')
+    stream.write(b"cmmengine.logging.history_buffer\nHistoryBuffer\n)R")
+    stream.write(pickle.dumps("fn", protocol=2)[2:-1])
+    stream.write(b"c__builtin__\ngetattr\n(cmmengine.logging.history_buffer\nHistoryBuffer\n")
+    stream.write(pickle.dumps("min", protocol=2)[2:-1])
+    stream.write(b"tR")
+    stream.write(pickle.dumps("raw", protocol=2)[2:-1])
+    stream.write(b"c_codecs\nencode\n(")
+    stream.write(pickle.dumps("abc", protocol=2)[2:-1])
+    stream.write(pickle.dumps("latin1", protocol=2)[2:-1])
+    stream.write(b"tRu")
+    stream.write(pickle.dumps("state_dict", protocol=2)[2:-1])
+    stream.write(b"ccollections\nOrderedDict\n)R(")
+    stream.write(pickle.dumps("w", protocol=2)[2:-1])
+    stream.write(b"ctorch._utils\n_rebuild_tensor_v2\n((")
+    stream.write(pickle.dumps("storage", protocol=2)[2:-1])
+    stream.write(b"ctorch\nFloatStorage\n")
+    stream.write(pickle.dumps("0", protocol=2)[2:-1])
+    stream.write(pickle.dumps("cpu", protocol=2)[2:-1])
+    stream.write(pickle.dumps(3, protocol=2)[2:-1])
+    stream.write(b"tQ")
+    stream.write(pickle.dumps(0, protocol=2)[2:-1])
+    stream.write(pickle.dumps((3,), protocol=2)[2:-1])
+    stream.write(pickle.dumps((1,), protocol=2)[2:-1])
+    stream.write(b"\x89ccollections\nOrderedDict\n)RtRuu.")
+    with zipfile.ZipFile(mmengine_path, mode="w") as zf:
+        zf.writestr("archive/data.pkl", stream.getvalue())
+        zf.writestr("archive/data/0", w_arr.tobytes())
+    mm_loaded = load_torch_state_dict(mmengine_path)
+    np.testing.assert_array_equal(mm_loaded["w"], w_arr)
+
+    # Disallowed getattr on non-stub object (e.g. builtins.dict) must be rejected.
+    bad_getattr_path = tmp_path / "bad_getattr.pth"
+    bad_stream = io.BytesIO()
+    bad_stream.write(b"\x80\x02c__builtin__\ngetattr\n(cbuiltins\ndict\n")
+    bad_stream.write(pickle.dumps("__class__", protocol=2)[2:-1])
+    bad_stream.write(b"tR.")
+    with zipfile.ZipFile(bad_getattr_path, mode="w") as zf:
+        zf.writestr("archive/data.pkl", bad_stream.getvalue())
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed getattr"):
+        load_torch_state_dict(bad_getattr_path)
+
+    # Disallowed _codecs.encode encoding must be rejected.
+    bad_codec_path = tmp_path / "bad_codec.pth"
+    codec_stream = io.BytesIO()
+    codec_stream.write(b"\x80\x02c_codecs\nencode\n(")
+    codec_stream.write(pickle.dumps("abc", protocol=2)[2:-1])
+    codec_stream.write(pickle.dumps("rot_13", protocol=2)[2:-1])
+    codec_stream.write(b"tR.")
+    with zipfile.ZipFile(bad_codec_path, mode="w") as zf:
+        zf.writestr("archive/data.pkl", codec_stream.getvalue())
+    with pytest.raises(pickle.UnpicklingError, match=r"Disallowed _codecs\.encode"):
+        load_torch_state_dict(bad_codec_path)
+
 
 def test_nnx_safetensors_roundtrip_all_models_and_bf16(tmp_path: Path) -> None:
     # 1. WeDetect round-trip (vision + text).

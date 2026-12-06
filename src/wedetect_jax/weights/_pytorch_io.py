@@ -86,6 +86,33 @@ class _IgnoredCheckpointObject:
     def __setstate__(self, _state: Any) -> None:
         pass
 
+    def __call__(self, *_args: Any, **_kwargs: Any) -> _IgnoredCheckpointObject:
+        return _IgnoredCheckpointObject()
+
+
+def _safe_codecs_encode(obj: Any, encoding: str = "utf-8") -> bytes:
+    """Safely handle pickle protocol-2 bytes encoding (e.g. ``_codecs.encode(s, 'latin1')``)."""
+    if not isinstance(obj, str) or not isinstance(encoding, str):
+        msg = (
+            "Disallowed _codecs.encode argument types: "
+            f"({type(obj).__name__}, {type(encoding).__name__})."
+        )
+        raise pickle.UnpicklingError(msg)
+    norm_enc = encoding.lower().replace("-", "").replace("_", "")
+    if norm_enc not in {"latin1", "iso88591", "utf8", "ascii"}:
+        msg = f"Disallowed _codecs.encode encoding '{encoding}' in PyTorch checkpoint."
+        raise pickle.UnpicklingError(msg)
+    return obj.encode(encoding)
+
+
+def _safe_getattr(obj: Any, attr: Any) -> _IgnoredCheckpointObject:
+    """Permit ``getattr`` strictly on inert :class:`_IgnoredCheckpointObject` stubs."""
+    is_stub = obj is _IgnoredCheckpointObject or isinstance(obj, _IgnoredCheckpointObject)
+    if not is_stub or not isinstance(attr, str) or attr.startswith("_"):
+        msg = f"Disallowed getattr({type(obj).__name__}, {attr!r}) in PyTorch checkpoint."
+        raise pickle.UnpicklingError(msg)
+    return _IgnoredCheckpointObject()
+
 
 def _bfloat16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
     """Convert raw IEEE bfloat16 uint16 bit-patterns into float32 NumPy arrays."""
@@ -198,8 +225,13 @@ class _RestrictedTorchUnpickler(pickle.Unpickler):
             return collections.OrderedDict
         if module == "collections" and name == "deque":
             return collections.deque
-        if module == "builtins" and name in _SAFE_BUILTINS:
-            return _SAFE_BUILTINS[name]
+        if module in {"builtins", "__builtin__"}:
+            if name in _SAFE_BUILTINS:
+                return _SAFE_BUILTINS[name]
+            if name == "getattr":
+                return _safe_getattr
+        if module == "_codecs" and name == "encode":
+            return _safe_codecs_encode
         if module == "torch._utils" and name in {
             "_rebuild_tensor",
             "_rebuild_tensor_v2",
