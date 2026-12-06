@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -31,10 +32,10 @@ from wedetect_jax.backbones import (
     xlm_roberta_micro_config,
 )
 
-_BUNDLED_XLMR_BASE_DIR = Path(
-    "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
-    "cb3f5e0e-dce5-46d2-967e-309be6e85afa/scratch/WeDetect/xlm-roberta-base"
+_UPSTREAM_ROOT = Path(
+    os.environ.get("WEDETECT_UPSTREAM_DIR", str(Path(__file__).resolve().parents[2] / "WeDetect"))
 )
+_BUNDLED_XLMR_BASE_DIR = _UPSTREAM_ROOT / "xlm-roberta-base"
 
 
 def test_xlm_roberta_no_transformers_import() -> None:
