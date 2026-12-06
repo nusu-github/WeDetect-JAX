@@ -1,0 +1,36 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Reference upstream checkout (shallow clone for porting reference)
+/_references/
+
+# Model weights, checkpoints, exported artifacts, and outputs
+/checkpoints/
+/weights/
+/outputs/
+checkpoints/
+*.pth
+*.pt
+*.safetensors
+*.pjrt
+*.stablehlo
+*.onnx
+*.npy
+
+# Native Rust build artifacts
+target/
+/native/*/target/
+
+# Profiling and logs
+xprof_logs/
+tensorboard/
+*.log

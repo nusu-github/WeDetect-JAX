@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-typecheck-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies (CPU)
+        run: uv sync --extra cpu --group dev
+
+      - name: Ruff format check
+        run: uv run ruff format --check src tests examples
+
+      - name: Ruff lint check
+        run: uv run ruff check src tests examples
+
+      - name: Pyrefly type check
+        run: uv run pyrefly check
+
+      - name: Pyright type check
+        run: uv run pyright src examples
+
+      - name: Pytest (CPU)
+        env:
+          JAX_PLATFORMS: cpu
+        run: uv run pytest -m "not parity and not gpu" -q
+
+  rust-pjrt-runtime:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native/wedetect-pjrt-rs
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust format check
+        run: cargo fmt --check
+
+      - name: Rust clippy check
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test

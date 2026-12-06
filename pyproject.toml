@@ -1,0 +1,116 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wedetect-jax"
+version = "0.1.0"
+description = "WeDetect open-vocabulary object detection, proposal generation, and referring expression comprehension implemented natively on the JAX AI Stack."
+license = "GPL-3.0-only"
+requires-python = ">=3.12"
+dependencies = [
+    "jax>=0.12.1",
+    "flax>=0.12.12",
+    "optax>=0.2.9",
+    "orbax-checkpoint>=0.12.0",
+    "grain>=0.2.18",
+    "qwix>=0.1.9",
+    "chex>=0.1.90",
+    "jaxtyping>=0.3.0",
+    "safetensors>=0.5.0",
+    "etils[epath]>=1.10.0",
+    "pyyaml>=6.0.0",
+    "flatbuffers>=24.3.25",
+    "numpy>=2.0.0",
+    "pillow>=10.0.0",
+    "tokenizers>=0.20.0",
+    "sentencepiece>=0.2.0",
+]
+
+[project.optional-dependencies]
+cpu = ["jax[cpu]>=0.12.1"]
+cuda12 = ["jax[cuda12]>=0.12.1"]
+cuda13 = ["jax[cuda13]>=0.12.1"]
+tpu = ["jax[tpu]>=0.12.1"]
+
+[project.scripts]
+wedetect-jax = "wedetect_jax.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "pyright>=1.1.390",
+    "pyrefly>=1.5.0",
+]
+reference = [
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "transformers>=4.57.0",
+    "timm>=1.0.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wedetect_jax"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "PERF",
+    "PIE",
+    "RUF",
+    "PT",
+    "N",
+    "C4",
+    "TC",
+]
+ignore = [
+    "F722",  # jaxtyping shape annotations use multi-token strings
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wedetect_jax"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+docstring-code-format = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "parity: upstream PyTorch numerical parity tests",
+    "gpu: tests requiring an active GPU accelerator",
+]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src", "examples"]
+
+[tool.pyrefly]
+project-includes = ["src", "tests", "examples"]
+project-excludes = ["tests/parity"]
+search-path = ["src", "."]
+python-version = "3.12"
+python-platform = "linux"
