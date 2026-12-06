@@ -14,6 +14,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
+from wedetect_jax.kernels._backend import KernelBackend, active_kernel_backend
+from wedetect_jax.kernels._dwconv7x7 import dwconv7x7_nhwc
+
 _DEFAULT_DTYPE: jnp.dtype = jnp.dtype(jnp.float32)
 
 # Upstream ConvNeXt uses truncated normal (std=0.02) for conv and linear weights.
@@ -369,7 +372,18 @@ class ConvNeXtBlock(nnx.Module):
     ) -> jax.Array:
         """Apply ConvNeXt residual block to NHWC tensor ``(B, H, W, C)``."""
         identity = x
-        x = self.dwconv(x)
+        if (
+            active_kernel_backend() is KernelBackend.GPU_CUSTOM
+            and isinstance(self.dwconv.kernel[...], jax.Array)
+            and (self.dwconv.bias is None or isinstance(self.dwconv.bias[...], jax.Array))
+        ):
+            x = dwconv7x7_nhwc(
+                x,
+                self.dwconv.kernel[...],
+                self.dwconv.bias[...] if self.dwconv.bias is not None else None,
+            )
+        else:
+            x = self.dwconv(x)
         x = self.norm(x)
         x = self.pwconv1(x)
         # PyTorch nn.GELU() defaults to exact erf-based GELU (approximate=False).

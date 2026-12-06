@@ -813,8 +813,24 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     w = default_w if args.width is None else args.width
     sample = jax.random.uniform(jax.random.key(0), (args.batch_size, h, w, 3), dtype=dtype)
 
-    if args.trace_dir is not None:
-        with trace_to(args.trace_dir):
+    if args.optimize:
+        from wedetect_jax.models import optimize_for_inference
+
+        model = optimize_for_inference(model)
+
+    from wedetect_jax.kernels import use_kernel_backend
+
+    with use_kernel_backend(args.kernel_backend):
+        if args.trace_dir is not None:
+            with trace_to(args.trace_dir):
+                res = benchmark_model(
+                    model,
+                    sample,
+                    text_embeddings=txt_emb,
+                    warmup=args.warmup,
+                    runs=args.runs,
+                )
+        else:
             res = benchmark_model(
                 model,
                 sample,
@@ -822,14 +838,6 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                 warmup=args.warmup,
                 runs=args.runs,
             )
-    else:
-        res = benchmark_model(
-            model,
-            sample,
-            text_embeddings=txt_emb,
-            warmup=args.warmup,
-            runs=args.runs,
-        )
 
     print(
         f"Benchmark {args.model} ({res.device}): mean={res.mean_ms:.2f} ms, "
@@ -1043,6 +1051,18 @@ def build_parser() -> argparse.ArgumentParser:
     bmk.add_argument("--batch-size", default=1, type=_parse_positive_int)
     bmk.add_argument("--num-classes", default=8, type=_parse_positive_int)
     bmk.add_argument("--reparameterize", action="store_true")
+    bmk.add_argument(
+        "--optimize",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply portable algebraic inference graph optimizations before benchmarking.",
+    )
+    bmk.add_argument(
+        "--kernel-backend",
+        default="portable",
+        choices=("portable", "gpu_custom"),
+        help="Kernel backend ('portable' standard XLA or opt-in 'gpu_custom' CUDA FFI).",
+    )
     bmk.add_argument("--warmup", default=2, type=_parse_positive_int)
     bmk.add_argument("--runs", default=5, type=_parse_positive_int)
     bmk.add_argument("--trace-dir", default=None, type=str)

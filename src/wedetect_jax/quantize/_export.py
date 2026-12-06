@@ -29,6 +29,7 @@ import orbax.checkpoint.experimental.v1 as ocp_v1
 from flax import nnx
 
 from wedetect_jax.backbones._xlm_roberta import XLMRobertaLanguageBackbone
+from wedetect_jax.kernels._backend import force_portable_kernels
 from wedetect_jax.models._detector import WeDetect
 from wedetect_jax.models._fold import optimize_for_inference
 from wedetect_jax.models._head import RepBNContrastiveHead
@@ -725,7 +726,9 @@ def export_stablehlo(
         dtype=resolved_dtype,
     )
     infer_fn = _make_closed_over_infer_fn(export_model, resolved_mode)
-    exported = jax.export.export(infer_fn, platforms=platform_tuple)(*input_specs)
+    # Unconditionally disable hardware-specific FFI kernels so StableHLO stays 100% portable.
+    with force_portable_kernels():
+        exported = jax.export.export(infer_fn, platforms=platform_tuple)(*input_specs)
 
     if output_path is not None:
         save_stablehlo(exported, output_path, mlirbc_path=mlirbc_path)
@@ -867,10 +870,12 @@ def export_orbax_serving_bundle(
         lambda arr: jax.ShapeDtypeStruct(arr.shape, arr.dtype),
         pure_weights_state,
     )
-    exported = jax.export.export(jax.jit(infer_stateless), platforms=platform_tuple)(
-        state_spec,
-        *input_specs,
-    )
+    # Unconditionally disable hardware-specific FFI kernels so Orbax StableHLO stays portable.
+    with force_portable_kernels():
+        exported = jax.export.export(jax.jit(infer_stateless), platforms=platform_tuple)(
+            state_spec,
+            *input_specs,
+        )
     output_tensors = _build_output_specs(exported.out_avals, resolved_mode)
 
     out_dir = Path(output_dir)
@@ -1020,11 +1025,14 @@ def export_pjrt_bundle(
 
     # Export through StableHLO for the active platform so XLA embeds all closed-over model weights
     # inline as HLO constants (const_args == 0) rather than hoisting them as runtime arguments.
-    exported = jax.export.export(
-        infer_fn,
-        platforms=(jax.export.default_export_platform(),),
-    )(*input_specs)
-    lowered = jax.jit(exported.call).lower(*input_specs)
+    # Hardware-specific FFI kernels are forced off so PJRT bundles execute in zero-Python runtimes
+    # without external FFI handler symbols.
+    with force_portable_kernels():
+        exported = jax.export.export(
+            infer_fn,
+            platforms=(jax.export.default_export_platform(),),
+        )(*input_specs)
+        lowered = jax.jit(exported.call).lower(*input_specs)
     compiled = lowered.compile()
 
     jaxlib_ver = _jaxlib_version()

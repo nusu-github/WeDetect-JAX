@@ -15,6 +15,7 @@ from wedetect_jax.backbones._tokenizer import XLMRobertaTokenizer
 from wedetect_jax.backbones._xlm_roberta import l2_normalize
 from wedetect_jax.inference._nms import postprocess_detections, proposal_nms
 from wedetect_jax.inference._preprocess import letterbox_image, load_image_rgb, rescale_bboxes
+from wedetect_jax.kernels._backend import KernelBackend, use_kernel_backend
 from wedetect_jax.models._anything import build_level_constants, match_proposals_to_vocab
 from wedetect_jax.models._config import (
     WeDetectConfig,
@@ -138,6 +139,7 @@ def _make_compiled_wedetect_fns(
     model: WeDetect,
     *,
     fold_bn: bool,
+    kernel_backend: KernelBackend = KernelBackend.PORTABLE,
 ) -> tuple[Any, Any, Any | None]:
     """Build closed-over pure ``@jax.jit`` inference callables with portable graph fusions."""
     infer_model = optimize_for_inference(model) if fold_bn else model
@@ -149,9 +151,12 @@ def _make_compiled_wedetect_fns(
     @jax.jit
     def _forward_reparam_u8(images_u8: jax.Array) -> tuple[jax.Array, jax.Array]:
         images = images_u8.astype(dtype) * inv_255
-        image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
-        feats = neck(image_model(images, train=False), train=False)
-        scores, bboxes, _ = bbox_head.forward_infer(feats, None, train=False, return_embeds=False)
+        with use_kernel_backend(kernel_backend):
+            image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
+            feats = neck(image_model(images, train=False), train=False)
+            scores, bboxes, _ = bbox_head.forward_infer(
+                feats, None, train=False, return_embeds=False
+            )
         return scores, bboxes
 
     @jax.jit
@@ -160,11 +165,12 @@ def _make_compiled_wedetect_fns(
         text_embeddings: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         images = images_u8.astype(dtype) * inv_255
-        image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
-        feats = neck(image_model(images, train=False), train=False)
-        scores, bboxes, _ = bbox_head.forward_infer(
-            feats, text_embeddings, train=False, return_embeds=False
-        )
+        with use_kernel_backend(kernel_backend):
+            image_model, neck, bbox_head = nnx.merge(v_graphdef, v_state)
+            feats = neck(image_model(images, train=False), train=False)
+            scores, bboxes, _ = bbox_head.forward_infer(
+                feats, text_embeddings, train=False, return_embeds=False
+            )
         return scores, bboxes
 
     encode_text_fn: Any | None = None
@@ -181,7 +187,12 @@ def _make_compiled_wedetect_fns(
     return _forward_reparam_u8, _forward_ov_u8, encode_text_fn
 
 
-def _make_compiled_uni_fn(model: WeDetectUni, *, fold_bn: bool) -> Any:
+def _make_compiled_uni_fn(
+    model: WeDetectUni,
+    *,
+    fold_bn: bool,
+    kernel_backend: KernelBackend = KernelBackend.PORTABLE,
+) -> Any:
     """Build closed-over pure ``@jax.jit`` WeDetect-Uni forward returning GPU-reduced scores."""
     # Apply all portable fusions (ConvBNAct, BNContrastiveHead -> cls_preds.conv2,
     # ConvNeXt LayerScale & LayerNorm affines); exact 768-d region embeddings are preserved.
@@ -193,8 +204,9 @@ def _make_compiled_uni_fn(model: WeDetectUni, *, fold_bn: bool) -> Any:
     @jax.jit
     def _forward_uni_u8(images_u8: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         images = images_u8.astype(dtype) * inv_255
-        merged = nnx.merge(graphdef, state)
-        out = merged(images, train=False)
+        with use_kernel_backend(kernel_backend):
+            merged = nnx.merge(graphdef, state)
+            out = merged(images, train=False)
         # Reduce (1, N, P) -> (N,) on GPU to avoid transferring 8.6-34 MB of prompt scores D2H.
         obj_scores = jnp.max(out.scores[0], axis=-1)
         return obj_scores, out.bboxes[0], out.cls_embeds[0]
@@ -302,6 +314,7 @@ class WeDetectPredictor:
         post_nms_topk: int = 300,
         enable_cache: bool = False,
         fold_bn: bool = True,
+        kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> None:
         self._model = model
         self._tokenizer = tokenizer
@@ -312,12 +325,17 @@ class WeDetectPredictor:
         self.pre_nms_topk = pre_nms_topk
         self.post_nms_topk = post_nms_topk
         self._fold_bn = fold_bn
+        self._kernel_backend = KernelBackend(kernel_backend)
         _enable_cache_if_requested(enable_cache)
         (
             self._compiled_reparam,
             self._compiled_ov,
             self._compiled_encode_text,
-        ) = _make_compiled_wedetect_fns(model, fold_bn=fold_bn)
+        ) = _make_compiled_wedetect_fns(
+            model,
+            fold_bn=fold_bn,
+            kernel_backend=self._kernel_backend,
+        )
 
     @property
     def model(self) -> WeDetect:
@@ -357,6 +375,7 @@ class WeDetectPredictor:
         score_thr: float = 0.05,
         iou_thr: float = 0.7,
         enable_cache: bool = True,
+        kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> WeDetectPredictor:
         """Load a pretrained :class:`WeDetectPredictor` from HuggingFace Hub or local weights."""
         from wedetect_jax.weights import (
@@ -394,6 +413,7 @@ class WeDetectPredictor:
             score_thr=score_thr,
             iou_thr=iou_thr,
             enable_cache=enable_cache,
+            kernel_backend=kernel_backend,
         )
 
     def encode_texts(
@@ -461,6 +481,8 @@ class WeDetectPredictor:
             pre_nms_topk=self.pre_nms_topk,
             post_nms_topk=self.post_nms_topk,
             enable_cache=False,
+            fold_bn=self._fold_bn,
+            kernel_backend=self._kernel_backend,
         )
 
     def predict(
@@ -542,6 +564,7 @@ class WeDetectUniPredictor:
         keep_top_k: int = 100,
         enable_cache: bool = False,
         fold_bn: bool = True,
+        kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> None:
         self._model = model
         self._input_size = model.config.img_size if input_size is None else input_size
@@ -549,8 +572,13 @@ class WeDetectUniPredictor:
         self.iou_thr = iou_thr
         self.keep_top_k = keep_top_k
         self._fold_bn = fold_bn
+        self._kernel_backend = KernelBackend(kernel_backend)
         _enable_cache_if_requested(enable_cache)
-        self._compiled_uni = _make_compiled_uni_fn(model, fold_bn=fold_bn)
+        self._compiled_uni = _make_compiled_uni_fn(
+            model,
+            fold_bn=fold_bn,
+            kernel_backend=self._kernel_backend,
+        )
         # Precompute per-anchor retrieval scale/bias constants on CPU once (avoids per-frame
         # un-jitted GPU broadcast & D2H transfer).
         grid_sizes = model.get_level_grid_sizes(self._input_size)
@@ -582,6 +610,7 @@ class WeDetectUniPredictor:
         iou_thr: float = 0.7,
         keep_top_k: int = 100,
         enable_cache: bool = True,
+        kernel_backend: KernelBackend | str = KernelBackend.PORTABLE,
     ) -> WeDetectUniPredictor:
         """Load a pretrained :class:`WeDetectUniPredictor` from Hub or local weights."""
         from wedetect_jax.weights import (
@@ -614,6 +643,7 @@ class WeDetectUniPredictor:
             iou_thr=iou_thr,
             keep_top_k=keep_top_k,
             enable_cache=enable_cache,
+            kernel_backend=kernel_backend,
         )
 
     def extract_proposals(
