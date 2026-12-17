@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+build/
+.pytest_cache/
+checkpoints_src/
+checkpoints_jax/
+exports/
+.jax_cache/
+*.pth
+*.safetensors
+*.tflite
+*.vhlo
+*.pjrt
+*.bin
+*.tar.gz
