@@ -1,0 +1,468 @@
+"""Comprehensive tests for WeDetect & WeDetect-Ref training (Shardy, Orbax v1, Grain) and all 7+3 benchmarks."""
+
+import json
+from pathlib import Path
+
+import chex
+import flax.nnx as nnx
+import jax.numpy as jnp
+import numpy as np
+from PIL import Image
+
+from wedetect_jax.config import (
+    Qwen3VLRefConfig,
+    Qwen3VLTextConfig,
+    Qwen3VLVisionConfig,
+    WeDetectConfig,
+)
+from wedetect_jax.data.vocab import COCO_ID_MAP
+from wedetect_jax.eval import (
+    compute_d3_metrics,
+    compute_grefcoco_metrics,
+    compute_humanref_metrics,
+    compute_refcoco_metrics,
+    eval_recalls,
+    evaluate_coco_predictions,
+    evaluate_retrieval_per_class,
+    get_retrieval_vocab,
+    xyxy_to_xywh_list,
+)
+from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs
+from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
+from wedetect_jax.models.wedetect import WeDetectProposalTower
+from wedetect_jax.training import (
+    WeDetectTrainPair,
+    apply_wedetect_random_affine,
+    batch_task_aligned_assign,
+    bbox_overlaps,
+    build_ref_optimizer,
+    build_stage3_proposals_and_targets,
+    build_wedetect_optimizer,
+    distribution_focal_loss,
+    make_data_mesh,
+    make_ref_train_step,
+    make_wedetect_train_step,
+    merge_multi_segment,
+    ref_causal_lm_loss,
+    ref_stage3_focal_loss,
+    replicate_nnx_on_mesh,
+    restore_orbax_v1_checkpoint,
+    rle_to_polygons,
+    save_orbax_v1_checkpoint,
+    shard_batch_on_mesh,
+)
+
+
+def _make_small_proposal_cfg(num_prompts: int = 4) -> WeDetectConfig:
+    base = WeDetectConfig.from_variant("tiny")
+    return WeDetectConfig(
+        variant="tiny",
+        depths=(1, 1, 1, 1),
+        dims=base.dims,
+        neck_scale_factor=base.neck_scale_factor,
+        neck_num_repeats=(1, 1, 1, 1),
+        head_in_channels=base.head_in_channels,
+        embed_dims=64,
+        img_size=128,
+        num_prompts=num_prompts,
+    )
+
+
+def test_iou_assigner_and_dfl_contracts() -> None:
+    """Verify CIoU/GIoU/DIoU bounds, BatchTaskAlignedAssigner foreground matches, and DFL loss."""
+    b1 = jnp.array([[10.0, 10.0, 50.0, 50.0], [20.0, 20.0, 60.0, 60.0]], dtype=jnp.float32)
+    b2 = jnp.array([[10.0, 10.0, 50.0, 50.0], [100.0, 100.0, 140.0, 140.0]], dtype=jnp.float32)
+    for mode in ("iou", "giou", "ciou", "siou"):
+        ov = bbox_overlaps(b1, b2, iou_mode=mode)
+        chex.assert_shape(ov, (2,))
+        chex.assert_tree_all_finite(ov)
+        assert abs(float(ov[0]) - 1.0) < 1e-5
+        assert float(ov[1]) < 0.1
+
+    priors = jnp.array(
+        [[20.0, 20.0], [30.0, 30.0], [90.0, 90.0], [110.0, 110.0]], dtype=jnp.float32
+    )
+    pred_boxes = jnp.array(
+        [
+            [
+                [10.0, 10.0, 40.0, 40.0],
+                [12.0, 12.0, 42.0, 42.0],
+                [80.0, 80.0, 120.0, 120.0],
+                [85.0, 85.0, 125.0, 125.0],
+            ]
+        ],
+        dtype=jnp.float32,
+    )
+    pred_scores = jnp.full((1, 4, 3), 0.7, dtype=jnp.float32)
+    gt_bboxes = jnp.array([[[10.0, 10.0, 42.0, 42.0], [0.0, 0.0, 0.0, 0.0]]], dtype=jnp.float32)
+    gt_labels = jnp.array([[1, 0]], dtype=jnp.int32)
+    gt_valid = jnp.array([[True, False]])
+
+    res = batch_task_aligned_assign(
+        pred_bboxes=pred_boxes,
+        pred_scores=pred_scores,
+        priors_xy=priors,
+        gt_labels=gt_labels,
+        gt_bboxes=gt_bboxes,
+        gt_valid_mask=gt_valid,
+        num_classes=3,
+        topk=2,
+    )
+    assert int(jnp.sum(res.fg_mask)) == 2
+    assert float(jnp.sum(res.assigned_scores[:, :, 1])) > 0.0
+    assert float(jnp.sum(res.assigned_scores[:, :, 0])) == 0.0
+
+    dfl = distribution_focal_loss(
+        jnp.zeros((4, 16), jnp.float32), jnp.array([2.3, 5.0, 0.0, 14.9], jnp.float32)
+    )
+    chex.assert_shape(dfl, (4,))
+    chex.assert_tree_all_finite(dfl)
+
+
+def test_wedetect_multistep_loss_decrease_shardy_mesh_and_orbax_v1(tmp_path: Path) -> None:
+    """Verify multi-step loss decrease, freeze levels, Shardy 4-CPU parity, and Orbax v1 checkpointing."""
+    cfg = _make_small_proposal_cfg(num_prompts=4)
+    # 1. Exact single-device vs 4-CPU Shardy AxisType.Explicit parity (with eval-mode BN in uni_prompt)
+    rng_b = np.random.default_rng(7)
+    batch_np = {
+        "images": rng_b.uniform(0.1, 0.9, size=(8, 128, 128, 3)).astype(np.float32),
+        "gt_bboxes": np.tile(
+            np.array([[[20.0, 20.0, 80.0, 80.0], [0.0, 0.0, 0.0, 0.0]]], np.float32), (8, 1, 1)
+        ),
+        "gt_labels": np.tile(np.array([[2, 0]], np.int32), (8, 1)),
+        "gt_valid_mask": np.tile(np.array([[True, False]]), (8, 1)),
+    }
+
+    m_s_uni = WeDetectProposalTower(cfg, fused=False, use_mlp_adapter=True, rngs=nnx.Rngs(11))
+    pair_s_uni = WeDetectTrainPair(vision=m_s_uni, text=None)
+    opt_s_uni, _, _ = build_wedetect_optimizer(
+        pair_s_uni,
+        mode="uni_prompt",
+        base_lr=1e-3,
+        total_steps=20,
+        global_batch_size=8,
+        warmup_steps=0,
+    )
+    step_s_uni = make_wedetect_train_step(mode="uni_prompt", num_classes=4, global_batch_size=8)
+    metrics_s1 = step_s_uni(pair_s_uni, opt_s_uni, {k: jnp.asarray(v) for k, v in batch_np.items()})
+
+    mesh = make_data_mesh()
+    m_m_uni = WeDetectProposalTower(cfg, fused=False, use_mlp_adapter=True, rngs=nnx.Rngs(11))
+    pair_m_uni = WeDetectTrainPair(vision=m_m_uni, text=None)
+    opt_m_uni, _, _ = build_wedetect_optimizer(
+        pair_m_uni,
+        mode="uni_prompt",
+        base_lr=1e-3,
+        total_steps=20,
+        global_batch_size=8,
+        warmup_steps=0,
+    )
+    replicate_nnx_on_mesh(pair_m_uni, mesh)
+    replicate_nnx_on_mesh(opt_m_uni, mesh)
+    sharded_batch = shard_batch_on_mesh(batch_np, mesh)
+    metrics_m1 = step_s_uni(pair_m_uni, opt_m_uni, sharded_batch)
+    chex.assert_trees_all_close(metrics_s1.loss_total, metrics_m1.loss_total, atol=1e-4, rtol=1e-4)
+    chex.assert_trees_all_close(
+        m_s_uni.embeddings[...], m_m_uni.embeddings[...], atol=1e-5, rtol=1e-5
+    )
+
+    # Multi-step closed_set training on 4-CPU Shardy mesh (warmup_steps=0 so active LR updates on step 0)
+    m_mesh = WeDetectProposalTower(cfg, fused=False, use_mlp_adapter=True, rngs=nnx.Rngs(11))
+    pair_mesh = WeDetectTrainPair(vision=m_mesh, text=None)
+    opt_mesh, _, _ = build_wedetect_optimizer(
+        pair_mesh,
+        mode="closed_set",
+        base_lr=2e-4,
+        weight_decay=1e-4,
+        total_steps=20,
+        global_batch_size=8,
+        warmup_steps=0,
+    )
+    replicate_nnx_on_mesh(pair_mesh, mesh)
+    replicate_nnx_on_mesh(opt_mesh, mesh)
+    step_mesh = make_wedetect_train_step(mode="closed_set", num_classes=4, global_batch_size=8)
+    losses = [float(step_mesh(pair_mesh, opt_mesh, sharded_batch).loss_total) for _ in range(5)]
+    assert losses[-1] < losses[0], f"Expected loss decrease, got {losses}"
+
+    # 2. WeDetect-Uni Stage 2 freeze check (backbone & neck frozen, head & prompt updated)
+    m_uni = WeDetectProposalTower(cfg, fused=False, rngs=nnx.Rngs(3))
+    bb_before = np.asarray(m_uni.backbone.stem_conv.kernel[...]).copy()
+    emb_before = np.asarray(m_uni.embeddings[...]).copy()
+    pair_uni = WeDetectTrainPair(vision=m_uni, text=None)
+    opt_uni, _, _ = build_wedetect_optimizer(
+        pair_uni,
+        mode="uni_prompt_head",
+        base_lr=1e-3,
+        weight_decay=0.0,
+        total_steps=10,
+        global_batch_size=4,
+        warmup_steps=0,
+    )
+    step_uni = make_wedetect_train_step(mode="uni_prompt_head", num_classes=4, global_batch_size=4)
+    step_uni(pair_uni, opt_uni, {k: jnp.asarray(v) for k, v in batch_np.items()})
+    np.testing.assert_array_equal(bb_before, np.asarray(m_uni.backbone.stem_conv.kernel[...]))
+    assert not np.allclose(emb_before, np.asarray(m_uni.embeddings[...]))
+
+    # 3. Orbax v1 atomic checkpoint save & restore
+    ckpt_dir = tmp_path / "orbax_ckpt"
+    save_orbax_v1_checkpoint(ckpt_dir, 5, pair_mesh, opt_mesh)
+    fresh_vis = WeDetectProposalTower(cfg, fused=False, use_mlp_adapter=True, rngs=nnx.Rngs(99))
+    fresh_pair = WeDetectTrainPair(vision=fresh_vis, text=None)
+    fresh_opt, _, _ = build_wedetect_optimizer(
+        fresh_pair,
+        mode="closed_set",
+        base_lr=1e-4,
+        weight_decay=1e-4,
+        total_steps=20,
+        global_batch_size=4,
+    )
+    restored_step = restore_orbax_v1_checkpoint(ckpt_dir, fresh_pair, fresh_opt)
+    assert restored_step == 5
+    chex.assert_trees_all_close(
+        fresh_vis.embeddings[...],
+        m_mesh.embeddings[...],
+        atol=1e-6,
+    )
+
+
+def test_ref_stage2_lm_and_stage3_referring_training() -> None:
+    """Verify Ref Stage 1/2 visual-masked causal LM loss and Stage 3 proposal-injection focal SFT."""
+    rcfg = Qwen3VLRefConfig(
+        variant="tiny",
+        vision=Qwen3VLVisionConfig(
+            depth=1,
+            hidden_size=64,
+            intermediate_size=128,
+            num_heads=4,
+            out_hidden_size=64,
+            num_position_embeddings=2304,
+            deepstack_visual_indexes=(0, 0),
+        ),
+        text=Qwen3VLTextConfig(
+            vocab_size=152000,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            mrope_section=(2, 3, 3),
+        ),
+        roi_output_size=2,
+    )
+    model = WeDetectRefModel(
+        rcfg, dtype=jnp.float32, param_dtype=jnp.float32, attn_impl="xla", rngs=nnx.Rngs(0)
+    )
+
+    # Verify visual/pad/object token masking in ref_causal_lm_loss
+    fake_logits = jnp.zeros((1, 6, 152000), dtype=jnp.float32)
+    only_masked_targets = jnp.array(
+        [[100, 151652, 151655, 151669, 151653, 151643]], dtype=jnp.int32
+    )
+    assert float(ref_causal_lm_loss(fake_logits, only_masked_targets)) == 0.0
+
+    # Verify missed-GT injection in build_stage3_proposals_and_targets
+    props = np.array([[0.0, 0.0, 10.0, 10.0]], dtype=np.float32)
+    missed_gt = np.array([[30.0, 30.0, 50.0, 50.0]], dtype=np.float32)
+    mixed_props, targets = build_stage3_proposals_and_targets(
+        props, missed_gt, np.random.default_rng(0)
+    )
+    assert mixed_props.shape == (2, 4)
+    assert float(np.max(targets)) == 1.0 and float(np.min(targets)) == 0.0
+    assert (
+        float(ref_stage3_focal_loss(jnp.array([[4.0, -4.0]]), jnp.asarray(targets)[None, :])) > 0.0
+    )
+
+    # Run Stage 3 SFT train step and verify loss decreases
+    img = Image.new("RGB", (64, 64), (100, 120, 140))
+    prep = prepare_ref_inputs(
+        img, mixed_props, "target box", resized_hw=(64, 64), pad_proposals_to=4, pad_seq_to=64
+    )
+    tgt_padded = np.zeros((4,), dtype=np.float32)
+    tgt_padded[:2] = targets
+    batch_s3 = {
+        "input_ids": jnp.asarray(prep["input_ids"]),
+        "attention_mask": jnp.asarray(prep["attention_mask"]),
+        "pixel_values": jnp.asarray(prep["pixel_values"])[None, ...],
+        "interp_indices": jnp.asarray(prep["interp_indices"])[None, ...],
+        "interp_weights": jnp.asarray(prep["interp_weights"])[None, ...],
+        "vision_pos_ids": jnp.asarray(prep["vision_pos_ids"])[None, ...],
+        "text_pos_ids": jnp.asarray(prep["text_pos_ids"][:, 0, :])[None, ...],
+        "bboxes": jnp.asarray(prep["bboxes"])[None, ...],
+        "proposal_valid_mask": jnp.asarray(prep["proposal_valid_mask"])[None, ...],
+        "ori_wh": jnp.asarray(prep["ori_wh"])[None, ...],
+        "image_token_indices": jnp.asarray(prep["image_token_indices"])[None, ...],
+        "object_token_indices": jnp.asarray(prep["object_token_indices"])[None, ...],
+        "target_scores": jnp.asarray(tgt_padded)[None, ...],
+    }
+    opt_ref, _ = build_ref_optimizer(model, stage=3, base_lr=5e-5, total_steps=10, warmup_ratio=0.0)
+    step_s3 = make_ref_train_step(
+        stage=3, grid_hm=int(prep["grid_hm"]), grid_wm=int(prep["grid_wm"])
+    )
+    m0 = step_s3(model, opt_ref, batch_s3)
+    m1 = step_s3(model, opt_ref, batch_s3)
+    chex.assert_tree_all_finite((m0.loss_total, m1.loss_total, m0.grad_norm))
+    assert float(m1.loss_total) < float(m0.loss_total)
+
+
+def test_mask_refine_polygon_bridging_and_affine() -> None:
+    """Verify merge_multi_segment, uncompressed RLE contour decode, and 1000-vertex mask-refine."""
+    p1 = np.array([10.0, 10.0, 20.0, 10.0, 20.0, 20.0, 10.0, 20.0], dtype=np.float32)
+    p2 = np.array([40.0, 40.0, 50.0, 40.0, 50.0, 50.0, 40.0, 50.0], dtype=np.float32)
+    merged = merge_multi_segment([p1, p2])
+    assert merged.ndim == 1 and merged.size >= 16
+    pts = merged.reshape(-1, 2)
+    np.testing.assert_allclose(pts.min(axis=0), [10.0, 10.0])
+    np.testing.assert_allclose(pts.max(axis=0), [50.0, 50.0])
+
+    # Uncompressed RLE square [2:6, 2:6] in 8x8 column-major image
+    mask = np.zeros((8, 8), dtype=np.uint8)
+    mask[2:6, 2:6] = 1
+    flat_f = mask.reshape(-1, order="F")
+    counts: list[int] = []
+    cur = 0
+    run = 0
+    for v in flat_f.tolist():
+        if v == cur:
+            run += 1
+        else:
+            counts.append(run)
+            cur = v
+            run = 1
+    counts.append(run)
+    polys = rle_to_polygons({"counts": counts, "size": [8, 8]}, 8, 8)
+    assert len(polys) == 1
+
+    img = np.full((64, 64, 3), 114, dtype=np.uint8)
+    boxes = np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32)
+    labels = np.array([0], dtype=np.int32)
+    warped_img, warped_boxes, warped_labels, _ = apply_wedetect_random_affine(
+        img,
+        boxes,
+        labels,
+        [merged],
+        np.random.default_rng(0),
+        max_rotate_degree=0.0,
+        max_shear_degree=0.0,
+        scaling_ratio_range=(1.0, 1.0),
+        max_translate_ratio=0.0,
+        use_mask_refine=True,
+    )
+    assert warped_img.shape == (64, 64, 3)
+    assert len(warped_labels) == 1
+    np.testing.assert_allclose(warped_boxes[0], [10.0, 10.0, 50.0, 50.0], atol=1e-4)
+
+
+def test_all_evaluation_suites_mock(tmp_path: Path) -> None:
+    """Verify COCO mAP, Proposal AR@100, LVIS 1,203 Retrieval, RefCOCO, gRefCOCO, D3, and HumanRef."""
+    # 1. COCO mAP & D3 DODCocoMetric
+    coco_dict = {
+        "info": {"description": "mock"},
+        "licenses": [],
+        "images": [{"id": 1, "file_name": "a.jpg", "width": 100, "height": 100}],
+        "categories": [
+            {"id": COCO_ID_MAP[0], "name": "short red chair"},
+            {"id": COCO_ID_MAP[1], "name": "a medium length five word query"},
+        ],
+        "annotations": [
+            {
+                "id": 1,
+                "image_id": 1,
+                "category_id": COCO_ID_MAP[0],
+                "bbox": [10, 10, 40, 40],
+                "area": 1600,
+                "iscrowd": 0,
+            },
+            {
+                "id": 2,
+                "image_id": 1,
+                "category_id": COCO_ID_MAP[1],
+                "bbox": [50, 50, 30, 30],
+                "area": 900,
+                "iscrowd": 0,
+            },
+        ],
+    }
+    ann_p = tmp_path / "mock_coco.json"
+    ann_p.write_text(json.dumps(coco_dict), encoding="utf-8")
+    dets_json = [
+        {
+            "image_id": 1,
+            "category_id": COCO_ID_MAP[0],
+            "bbox": xyxy_to_xywh_list([10, 10, 50, 50]),
+            "score": 0.99,
+        },
+        {
+            "image_id": 1,
+            "category_id": COCO_ID_MAP[1],
+            "bbox": xyxy_to_xywh_list([50, 50, 80, 80]),
+            "score": 0.95,
+        },
+    ]
+    coco_m = evaluate_coco_predictions(ann_p, dets_json)
+    assert abs(coco_m["mAP"] - 1.0) < 1e-4
+    d3_m = compute_d3_metrics(ann_p, dets_json)
+    assert abs(d3_m["mAP"] - 1.0) < 1e-4
+    assert abs(d3_m["mAP_short"] - 1.0) < 1e-4 and abs(d3_m["mAP_mid"] - 1.0) < 1e-4
+
+    # 2. Proposal AR@100 / AR@300
+    rec = eval_recalls(
+        [np.array([[10.0, 10.0, 50.0, 50.0]], np.float32)],
+        [np.array([[10.0, 10.0, 50.0, 50.0, 0.95]], np.float32)],
+        proposal_nums=(100, 300),
+    )
+    assert abs(float(rec["AR@100"]) - 1.0) < 1e-5
+
+    # 3. Retrieval P/R/F1 & Canonical 1,203-class LVIS vocab
+    lvis_en, lvis_zh = get_retrieval_vocab("lvis")
+    assert len(lvis_en) == 1203 and len(lvis_zh) == 1203
+    assert "aerosol_can" in lvis_en
+    ret_m = evaluate_retrieval_per_class(
+        {"cat_a": [1, 2], "cat_b": [2]}, {"cat_a": {1, 2}, "cat_b": {2, 3}}
+    )
+    assert abs(ret_m["per_class"]["cat_a"]["f1"] - 1.0) < 1e-4
+    assert abs(ret_m["per_class"]["cat_b"]["recall"] - 0.5) < 1e-4
+
+    # 4. RefCOCO P@1/5/10
+    rc_m = compute_refcoco_metrics(
+        [
+            {
+                "gt_bbox": [10, 10, 50, 50],
+                "pred_bboxes": [[0, 0, 5, 5], [10, 10, 50, 50]],
+                "pred_scores": [0.4, 0.9],
+            }
+        ]
+    )
+    assert rc_m["P@1"] == 1.0
+
+    # 5. gRefCOCO F1_score / N_acc / T_acc (including empty-target sample)
+    gr_m = compute_grefcoco_metrics(
+        [
+            {
+                "pred_bboxes": [[10, 10, 50, 50]],
+                "gt_bboxes": [[10, 10, 50, 50]],
+                "no_target": False,
+            },
+            {"pred_bboxes": np.zeros((0, 4)), "gt_bboxes": np.zeros((0, 4)), "no_target": True},
+        ]
+    )
+    assert gr_m["F1_score"] == 1.0 and gr_m["N_acc"] == 1.0 and gr_m["T_acc"] == 1.0
+
+    # 6. HumanRef DensityF1 + rejection domain
+    hr_gt = [
+        {
+            "id": "1",
+            "domain": "attribute",
+            "answer_boxes": [[10, 10, 40, 40]],
+            "candidate_boxes": [[10, 10, 40, 40], [50, 50, 80, 80]],
+        },
+        {
+            "id": "2",
+            "domain": "rejection",
+            "answer_boxes": [],
+            "candidate_boxes": [[10, 10, 40, 40]],
+        },
+    ]
+    hr_m = compute_humanref_metrics(hr_gt, {"1": [[10, 10, 40, 40]], "2": []})
+    assert abs(hr_m["overall"]["density_f1_50"] - 1.0) < 1e-5
+    assert abs(hr_m["rejection_score"] - 1.0) < 1e-5

@@ -1,81 +1,98 @@
 # wedetect-jax
 
-Pure JAX 0.12 / Flax NNX port of the complete WeDetect model family (`WeDetect`, `WeDetect-Uni` / `WeDetect-Anything`, `WeDetect-Ref` 2B & 4B) optimized across **NVIDIA Turing (SM 7.5, non-BF16)**, **Ampere/Ada/Hopper/Blackwell (SM 8.0–12.0)**, zero-Python **Direct PJRT C++ AOT** serving, and **LiteRT** edge deployment.
+100% pure-JAX 0.12 / Flax NNX port of the complete [`WeChatCV/WeDetect`](https://github.com/WeChatCV/WeDetect) foundation model ecosystem (**`WeDetect` Tiny/Base/Large**, **`WeDetect-Uni` / `WeDetect-Anything` Base/Large**, and **`WeDetect-Ref` 2B & 4B** Referring Classifier + Generative Region VLM), covering **inference, distributed Shardy training/fine-tuning across all modes, all evaluation benchmarks, object retrieval, Gradio Web UI, Edge LiteRT (`.tflite`), and a true zero-Python C++20 Direct PJRT GPU engine**.
 
-## Architecture & Multi-Generation Optimizations
+## Highlights
 
-- **Core stack**: `jax>=0.12.1`, `flax>=0.12.12` (NNX), `optax>=0.2.9`, `orbax-checkpoint>=0.11.40`, `grain>=0.2.18`, `qwix>=0.1.10`, `litert-converter>=0.6.0`, `ai-edge-litert>=2.3.0`. Zero `mmcv`/`mmdet`/`mmengine`/`transformers Flax*`/`jax2tf` dependencies.
-- **WeDetect & WeDetect-Uni (`WeDetectVisionTower`, `WeDetectProposalTower`)**:
-  - Native `NHWC` `ConvNeXt` + `CSPRepBiFPANNeck` + `YOLOWorldHead`.
-  - **FP64 Inference Folding (`fused=True`)**: Mathematically folds all ~50 `BatchNorm` layers (neck, head, and `BNContrastiveHead`) and ConvNeXt `LayerScale` (`gamma`) into adjacent `Conv`/`Linear` weights in FP64 before casting to **FP16** (peak Tensor Core throughput on **Turing SM 7.5 through Blackwell SM 12.0**, with 10×–30× tighter score accuracy than unfused BF16 and up to 16% faster Edge LiteRT CPU inference).
-- **Language Tower (`XLMRobertaTextTower`)**: Pure Flax NNX XLM-RoBERTa with FP32 additive attention masking (`0.0 / -1e9`) so FP16 on Turing never produces `0 * -inf = NaN`.
-- **Referring Grounding (`WeDetectRefModel`, Qwen3-VL 2B / 4B)**:
-  - **Fused QKV (`qkv_proj`) & Gate+Up (`gate_up_proj`)** projections (140→56 GEMMs on 2B, 180→72 GEMMs on 4B).
-  - **Exact Last-Layer `<object>` Token Pruning**: Skips ~96% of attention, `o_proj`, SwiGLU MLP, and final `RMSNorm` on non-`<object>` tokens in the last decoder layer with zero numerical approximation.
-  - **Turing SM 7.5+ Portable Attention (`attn_impl="turing_chunked"`)**: Q-chunked FP16-accumulate bidirectional ViT attention (FP32 softmax) + XLA GQA LLM attention — **100% pure StableHLO** (`allow_cudnn_fmha=False`, zero SM 80+ `__cudnn$fmha` custom calls), **1.85–2.0× faster** than naive XLA and **14× lower ViT attention VRAM**.
-  - **Turing-Native INT8 Tensor Core `QuantizedLinear` (`w8a8` / `w8a16`)**: Pure Flax NNX per-token INT8 × per-channel INT8 → INT32 → FP32-scale → FP16 linear layer (bypasses Qwix 0.1.10's FP16 zeroing bug, halves VRAM to **3.05 GB / 5.74 GB** so both 2B & 4B fit on 8–16 GB Turing GPUs like Tesla T4 / RTX 2080 Ti).
-  - **Auto GPU Profile (`detect_gpu_profile()`)**: Automatically picks `turing_chunked` + `FP16/W8A8` on SM 7.5, `cudnn` + `W8A8` on SM 8.0–8.6, and `cudnn` + `FP8/W8A8` on SM 8.9+.
-- **Zero-Python GPU Runner (`cpp_pjrt/wedetect_pjrt_runner`)**: Direct PJRT C API binary (`dlopen("xla_cuda_plugin.so")`) with zero-copy POSIX `mmap` + async pipelined H2D DMA Safetensors weight upload and XLA GPU Command Buffers (CUDA Graphs) (`J-FFI-BOUNDARY`).
+- **Zero Legacy ML Runtime Dependencies**: Built strictly on `jax>=0.12.1`, `flax>=0.12.12` (NNX), `optax>=0.2.9`, `orbax-checkpoint>=0.12.0` (`orbax.checkpoint.experimental.v1`), `grain>=0.2.18`, `qwix>=0.1.10`, `tokenizers>=0.20`, `jaxtyping`, and `beartype` — zero `mmcv`, `mmdet`, `mmengine`, `torch`, `torchvision`, `transformers` runtime, or `tensorflow` build/runtime dependencies.
+- **Complete Model & Task Parity**:
+  - **`WeDetect` (`WeDetectVisionTower` + `XLMRobertaTextTower`)**: Native NHWC `ConvNeXt` + `CSPRepBiFPANNeck` + `YOLOWorldHead` supporting live `BatchNorm` training (`fused=False`) and exact FP64 Conv+BN+ContrastiveBN+LayerScale folding (`fused=True`), plus 512-token truncation guards.
+  - **`WeDetect-Uni` & `WeDetect-Anything` (`WeDetectProposalTower`)**: Universal region proposal network + 4,585-category open-world recognition with variant-matched embedding banks (`assets/prompt_free.npy` for Base-Uni and `assets/prompt_free_large.npy` for Large-Uni).
+  - **`WeDetect-Ref` 2B & 4B (`WeDetectRefModel`)**:
+    - Pure Python + NumPy `qwen3_vl_preprocess.py` (`smart_resize`, RGBA white composite, Bicubic `patchify_image_np` & multi-frame `patchify_video_np`, 3D M-RoPE, static bucket padding with `R == 0` empty-proposal support).
+    - Stage 3 single-pass `<object>` referring classifier (`out_proj`, ViT+RoI caching `encode_image_and_rois` + `score_proposals_from_cached`, exact last-layer `<object>` pruning).
+    - Stage 1/2 generative region-aware VLM (`qwen3vl_grounding.py` port with tied/untied `lm_head` and static-shape `RefKVCache` autoregressive decoding `generate_text`).
+  - **Auto-Detecting Checkpoint Loaders**: `load_vision_safetensors`, `load_proposal_safetensors`, and `load_ref_safetensors` transparently load unfused training weights, FP64-folded FP16 weights, `QuantizedLinear` W8A8 INT8, and `FP8Linear` Qwix FP8 `.safetensors` (plus zero-warning `orbax.checkpoint.experimental.v1` `CheckpointLayout.SAFETENSORS`).
+- **Complete Training & Evaluation Suites**:
+  - **Training (`src/wedetect_jax/training/`)**: `BatchTaskAlignedAssigner`, YOLOv5 CIoU + Soft-BCE + DFL (`yolo_world_loss`), `WeDetect` 4 modes (`ov_full`, `ov_mask_refine` with 1,000-vertex polygon resampling & `merge_multi_segment`, `closed_set`, `uni_*` 3 freeze levels), `WeDetect-Ref` Stage 1/2 visual-masked causal LM SFT & Stage 3 proposal-injection focal SFT (`nnx.LoRALinear`, `optax.MultiSteps`, Qwix `OdmlQatProvider`), Shardy `AxisType.Explicit` data parallelism, and atomic Orbax v1 + Grain iterator checkpointing.
+  - **Evaluation (`src/wedetect_jax/eval/`)**: COCO `val2017` mAP (`--tta` horizontal flip), Proposal `AR@100`/`AR@300` (COCO/LVIS/PACO), Object Retrieval `extract` + `metric` (COCO 80 & LVIS 1,203 canonical categories), and all 7 `WeDetect-Ref` benchmarks (`coco`, `refcoco`, `grefcoco`, `d3`, `humanref`, `odinw13`, `odinw35`).
+  - **Visualization & UI**: Chinese typography (`assets/simsun.ttc`) in `vis.py` and 3-tab Gradio Web UI (`scripts/wedetect_unified_app.py`).
+- **True Zero-Python C++20 Direct PJRT GPU Engine (`cpp_pjrt/wedetect_pjrt_runner`)**:
+  - Vendored `pjrt_c_api.h` + `libjpeg`/`libpng` C++ image decoding + PIL-compatible Bilinear/Bicubic resize + C++ Qwen3-VL Byte-Level BPE & XLM-RoBERTa Unigram Viterbi tokenizers + strict overflow-checked `J-FFI-BOUNDARY` Safetensors validation.
+  - Runs full end-to-end `--pipeline ref`, `--pipeline wedetect`, and `--pipeline anything` with zero Python, supporting `--aot-cache` automatic local compilation from Turing SM 7.5+ portable `.vhlo` graphs and precompiled `*_sm120.pjrt` Blackwell executables.
+
+---
 
 ## Benchmarks
 
-### NVIDIA RTX PRO 6000 Blackwell (CUDA 13.0, Batch=1, p50 latency, CUDA Graphs enabled)
+### 1. NVIDIA RTX PRO 6000 Blackwell (CUDA 13.0, Batch=1, p50 latency, CUDA Graphs enabled)
 
-#### Detectors (Fused Conv+BN+LayerScale FP16 — 100% Turing SM 7.5+ Portable)
+#### Detectors (Fused Conv+BN+LayerScale FP16 — 100% Turing SM 7.5+ Portable `.vhlo`)
 
-| Model | Input | PyTorch BF16 Eager | JAX Fused FP32 | JAX Fused FP16 | Direct PJRT C++ FP16 AOT | Weights | AOT Load |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **WeDetect-Tiny** | `640×640` | 4.74 ms (211 FPS) | 3.47 ms (288 FPS) | 2.02 ms (494 FPS) | **2.02 ms (495 FPS)** | 74.6 MB | 21 ms |
-| **WeDetect-Base** | `640×640` | 7.72 ms (130 FPS) | 7.13 ms (140 FPS) | **4.17 ms (240 FPS)** | 4.24 ms (236 FPS) | 214.2 MB | 37 ms |
-| **WeDetect-Large** | `1280×1280` | 25.95 ms (39 FPS) | 29.53 ms (34 FPS) | 15.30 ms (65 FPS) | **15.25 ms (66 FPS)** | 470.3 MB | 34 ms |
-| **WeDetect-Base-Uni** | `640×640` | — | — | 4.19 ms (238 FPS) | **4.17 ms (240 FPS)** | 214.6 MB | 35 ms |
-| **WeDetect-Large-Uni** | `1280×1280` | — | — | 15.37 ms (65 FPS) | **15.30 ms (65 FPS)** | 470.7 MB | 35 ms |
+| Model | Input | JAX Fused FP32 | JAX Fused FP16 | Direct PJRT C++ FP16 AOT | Weights |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **WeDetect-Tiny** | `640×640` | 3.45 ms (290 FPS) | 2.03 ms (492 FPS) | **2.01 ms (498 FPS)** | 74.6 MB |
+| **WeDetect-Base** | `640×640` | 7.12 ms (140 FPS) | **4.16 ms (241 FPS)** | 4.32 ms (231 FPS) | 214.2 MB |
+| **WeDetect-Large** | `1280×1280` | 29.36 ms (34 FPS) | **15.21 ms (66 FPS)** | 15.24 ms (66 FPS) | 470.3 MB |
+| **WeDetect-Base-Uni** | `640×640` | — | **4.16 ms (240 FPS)** | 4.24 ms (236 FPS) | 214.6 MB |
+| **WeDetect-Large-Uni** | `1280×1280` | — | **15.31 ms (65 FPS)** | **15.31 ms (65 FPS)** | 470.7 MB |
 
-#### WeDetect-Ref 2B & 4B (42 proposals, S=989, Fused QKV/Gate+Up + Last-Layer Pruning, Zero-Python Direct PJRT C++ AOT)
+#### WeDetect-Ref 2B & 4B (Static Bucket `R_pad=100, S_pad=2048`, Fused QKV/Gate+Up + Last-Layer `<object>` Pruning)
 
-| Model | Naive XLA FP16 (Before) | Turing SM 7.5+ Portable FP16 (`turing_chunked`) | Turing SM 7.5+ Portable W8A8 INT8 (`turing_chunked`) | SM 8.0+ W8A8 INT8 (`cudnn`) | SM 8.9+ Qwix FP8 (`cudnn`) | W8A8 / FP8 VRAM |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **WeDetect-Ref-2B** | 68.57 ms (14.6 FPS) | **37.16 ms (26.9 FPS)** (`cos=0.99994`) | **35.39 ms (28.3 FPS)** (`cos=0.99963`) | **23.43 ms (42.7 FPS)** (`cos=0.99979`) | **22.61 ms (44.2 FPS)** (`cos=0.99914`) | **3.05 GB** |
-| **WeDetect-Ref-4B** | — | **56.64 ms (17.7 FPS)** (`cos=0.99986`) | **51.48 ms (19.4 FPS)** (`cos=0.99617`) | **35.46 ms (28.2 FPS)** (`cos=0.99988`) | **33.90 ms (29.5 FPS)** (`cos=0.98941`) | **5.74 GB** |
-
-*All `Turing SM 7.5+ Portable` `.vhlo` graphs are exported with `allow_cudnn_fmha=False` (zero SM 80+ cuDNN FMHA custom calls, zero BF16, zero FP8). On a Turing GPU (e.g. Tesla T4 / RTX 2080 Ti), compile the `.vhlo` once with `--vhlo ... --save-aot turing.pjrt` and serve from `turing.pjrt`.*
-
-### Edge LiteRT (`.tflite`, Conv+BN+LayerScale Folded, `ai_edge_litert` XNNPACK CPU, 8 threads)
-
-| Model | FP32 Size | FP32 p50 | INT8 (`dynamic_wi8_afp32`) Size | INT8 p50 | Size Reduction |
+| Model | Turing SM 7.5+ Portable FP16 | Turing SM 7.5+ Portable W8A8 INT8 | SM 8.0+ W8A8 INT8 (`cudnn`) | SM 8.9+ Qwix FP8 (`cudnn`) | W8A8 / FP8 Weights |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **WeDetect-Tiny Vision** | 149.4 MB | 218.2 ms (4.6 FPS) | **38.4 MB** | **172.0 ms (5.8 FPS)** | **3.9×** |
-| **WeDetect-Base Vision** | 428.8 MB | 566.6 ms (1.8 FPS) | **109.6 MB** | **415.1 ms (2.4 FPS)** | **3.9×** |
-| **WeDetect-Large Vision** | 941.1 MB | 4489.1 ms (0.2 FPS) | **238.7 MB** | **3243.8 ms (0.3 FPS)** | **3.9×** |
-| **WeDetect-Base-Uni** | 431.2 MB | 562.2 ms (1.8 FPS) | **110.2 MB** | **396.5 ms (2.5 FPS)** | **3.9×** |
-| **WeDetect-Large-Uni** | 943.4 MB | 4496.7 ms (0.2 FPS) | **239.3 MB** | **3177.4 ms (0.3 FPS)** | **3.9×** |
-| **XLM-RoBERTa-Base Text** | 1112.4 MB | 23.8 ms (42.0 FPS) | **856.8 MB** | **10.9 ms (91.7 FPS)** | **1.3×** |
+| **WeDetect-Ref-2B** | 57.45 ms (`cos=0.99993`) | 57.16 ms (`cos=0.99911`) | 31.00 ms (`cos=0.99676`) | **29.16 ms (34.3 FPS)** (`cos=0.99871`) | **3.05 GB** |
+| **WeDetect-Ref-4B** | 109.66 ms (`cos=0.99994`) | 102.08 ms (`cos=0.99828`) | 56.29 ms (`cos=0.99443`) | **51.24 ms (19.5 FPS)** (`cos=0.99950`) | **5.73 GB** |
+
+### 2. Edge LiteRT (`.tflite`, `ai_edge_litert` XNNPACK CPU, 8 threads, Verified Sub-Pixel Accuracy)
+
+| Model | FP32 Size | FP16 (`ML Drift`) | `accurate_wi8` Size | `accurate_wi8` Foreground Box Diff | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **WeDetect-Tiny Vision** | 149.4 MB | 75.0 MB | **39.9 MB** (3.7×) | 2.41 px | + `npu_w8a8` (39.0 MB) & `e2e_nms_wi8` (40.1 MB) |
+| **WeDetect-Base Vision** | 428.9 MB | 215.0 MB | **133.3 MB** (3.2×) | **0.59 px** (`score_diff=0.054`) | Eliminates legacy 58.7 px / 0.91 collapse |
+| **WeDetect-Large Vision** | 941.1 MB | 471.3 MB | **255.9 MB** (3.7×) | **1.19 px** | Eliminates legacy 43.0 px / 0.86 collapse |
+| **WeDetect-Base-Uni** | 431.2 MB | — | **135.7 MB** (3.2×) | **0.64 px** (`score_diff=0.082`) | Universal proposal network |
+| **WeDetect-Large-Uni** | 943.5 MB | — | **258.2 MB** (3.7×) | **1.19 px** | 1280px universal proposal network |
+| **Tiny / Base Text (`XLM-R-Base`)** | 1112.4 MB | — | **281.8 MB (G8) / 185.8 MB (G4)** | `cos = 0.9998 / 0.9997` | **4.0×–6.0× smaller** via 8/4-bit `GATHER` LUT |
+| **Large Text (`XLM-R-Large`)** | ~1470 MB | — | **566.2 MB (G8) / 438.2 MB (G4)** | `cos = 0.9983 / 0.9984` | 24-layer `XLM-RoBERTa-Large` |
+
+---
 
 ## Quick Start
 
 ```bash
-# Install editable package & run 9-test CPU invariant suite
-pip install -e . --no-deps
-JAX_PLATFORMS=cpu pytest -v tests/test_invariants.py
+# 1. Static checks & 4-virtual-CPU Shardy invariant test suite
+ruff check . && ruff format --check . && pyrefly check
+XLA_FLAGS="--xla_force_host_platform_device_count=4" JAX_PLATFORMS=cpu pytest -v tests/
 
-# Pure JAX inference demos
-python3 scripts/demo_infer.py --mode wedetect --variant base --image assets/demo.jpeg --text "鞋,床,桌子,画"
-python3 scripts/demo_infer.py --mode anything --variant base --image assets/demo.jpeg
+# 2. Pure JAX inference CLIs (Open-Vocab, Prompt-Free Anything, 2-Stage Referring & Generative VLM)
+python3 scripts/infer_wedetect.py --variant base --image assets/demo.jpeg --text "鞋,床,人,椅子,桌子,画,灯,枕头" --output pred_ov.jpg
+python3 scripts/infer_anything.py --variant large --image assets/demo.jpeg --output pred_anything.jpg
+python3 scripts/infer_wedetect_ref.py --variant 2b --uni-variant base --image assets/demo.jpeg --query "床头灯" --output pred_ref.jpg
+python3 scripts/infer_wedetect_ref.py --variant 2b --image assets/demo.jpeg --generative --boxes "404.8,204.5,596.5,514.4" --query "Describe <object>."
 
-# Zero-Python Direct PJRT C++ GPU runner:
+# 3. 3-Tab Gradio Web UI
+python3 scripts/wedetect_unified_app.py --port 7860
+
+# 4. Distributed Shardy Training (WeDetect & WeDetect-Ref Stages 1-3)
+python3 scripts/train_wedetect.py --mode ov_mask_refine --variant base --ann-file /path/to/train.json --img-dir /path/to/imgs
+python3 scripts/train_wedetect_ref.py --stage 3 --variant 2b --ann-file /path/to/ref_sft.jsonl --img-dir /path/to/imgs --use-lora
+
+# 5. Evaluation Suites (COCO mAP + TTA, Proposal AR@100/300, Retrieval, Ref 7 Benchmarks)
+python3 scripts/eval_coco.py --variant base --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017 --tta
+python3 scripts/eval_recall.py --variant large --dataset coco --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017
+python3 scripts/eval_retrieval.py extract --variant large --dataset lvis --ann-file /path/to/lvis_v1_val.json --img-dir /path/to/coco --out lvis_emb.npz
+python3 scripts/eval_grounding.py --dataset refcoco --ann-file /path/to/refcoco_val.jsonl --img-dir /path/to/train2014
+
+# 6. Zero-Python C++20 Direct PJRT 2-Stage GPU Engine (zero TensorFlow/Python build or runtime deps)
 bash cpp_pjrt/build.sh
-
-# On Turing (SM 7.5, e.g. Tesla T4 / RTX 2080 Ti) — compile portable .vhlo once -> AOT .pjrt:
 ./cpp_pjrt/wedetect_pjrt_runner \
-  --plugin /path/to/xla_cuda_plugin.so \
-  --manifest exports/pjrt/wedetect_ref_2b_turing_w8a8/wedetect_ref_2b_turing_w8a8_manifest.txt \
-  --vhlo exports/pjrt/wedetect_ref_2b_turing_w8a8/wedetect_ref_2b_turing_w8a8.vhlo \
-  --save-aot wedetect_ref_2b_turing_w8a8_sm75.pjrt --warmup 3 --iters 20
-
-# On Blackwell / SM 8.9+ — load precompiled FP8 AOT .pjrt in ~145ms:
-./cpp_pjrt/wedetect_pjrt_runner \
+  --pipeline ref \
   --plugin /usr/local/lib/python3.13/dist-packages/jax_plugins/xla_cuda13/xla_cuda_plugin.so \
-  --manifest exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn_manifest.txt \
-  --aot exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn.pjrt \
-  --warmup 5 --iters 30
+  --image assets/demo.jpeg --query "床头灯" \
+  --uni-manifest exports/pjrt/wedetect_base_uni_fused_fp16/wedetect_base_uni_fused_fp16_manifest.txt \
+  --uni-aot exports/pjrt/wedetect_base_uni_fused_fp16/wedetect_base_uni_fused_fp16_sm120.pjrt \
+  --ref-manifest exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn_manifest.txt \
+  --ref-aot exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn_sm120.pjrt \
+  --tokenizer-dir assets/tokenizers/qwen3-vl
 ```

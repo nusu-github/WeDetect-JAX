@@ -1,7 +1,8 @@
 """Export Flax NNX models to StableHLO VHLO + manifest for zero-Python Direct PJRT C++ GPU execution."""
 
+import os
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,28 +49,18 @@ def export_nnx_module_for_pjrt(
     model_name: str,
     platform: str = "cuda",
     allow_cudnn_fmha: bool = True,
+    metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Export an NNX module to portable StableHLO VHLO + Direct PJRT manifest + golden I/O.
+    """Export an NNX module to portable StableHLO VHLO + relocatable Direct PJRT manifest + golden I/O.
 
     Weights are passed as flat StableHLO arguments (loaded directly from ``safetensors_path``
     into GPU VRAM once by ``wedetect_pjrt_runner``), keeping the ``.vhlo`` graph compact
-    even for 4B-parameter models like WeDetect-Ref-4B.
-
-    Args:
-        module: Loaded Flax NNX model.
-        call_fn: Pure function ``(rebuilt_module, *runtime_inputs) -> tuple_or_array``.
-        safetensors_path: Path to the JAX ``.safetensors`` file containing module weights.
-        sample_inputs: Ordered list of ``(name, array)`` runtime inputs for tracing & golden parity.
-        output_names: Ordered list of output tensor names.
-        out_dir: Directory where ``.vhlo``, ``manifest.txt``, and golden ``.bin`` files are written.
-        model_name: File stem (e.g. ``wedetect_ref_2b_bf16``).
-        platform: Target PJRT platform for ``jax.export`` (default ``"cuda"``).
-
-    Returns:
-        Dict with paths to ``vhlo``, ``manifest``, ``golden_outputs``, and ``jax_outputs``.
+    even for 4B-parameter models like WeDetect-Ref-4B. All paths inside ``manifest.txt``
+    are written relative to ``out_dir`` so exported artifacts are 100% relocatable across hosts.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir_resolved = out_dir.resolve()
 
     graphdef, state = nnx.split(module)
     flat_state = list(nnx.to_flat_state(state))
@@ -82,7 +73,7 @@ def export_nnx_module_for_pjrt(
     input_specs = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in input_arrays]
 
     @jax.jit
-    def flat_forward(*all_args):
+    def flat_forward(*all_args: Any) -> tuple[jax.Array, ...]:
         w_leaves = all_args[:n_weights]
         rt_inputs = all_args[n_weights:]
         rebuilt_state = nnx.from_flat_state(list(zip(weight_paths, w_leaves, strict=True)))
@@ -95,7 +86,7 @@ def export_nnx_module_for_pjrt(
     # 1. Export portable StableHLO VHLO bytecode via top-level jax.export.
     # For Turing SM 7.5+ portable exports, pass allow_cudnn_fmha=False so jax.export
     # guarantees zero SM 80+ __cudnn$fmha custom calls in the exported VHLO graph.
-    disabled_checks = ()
+    disabled_checks: tuple[Any, ...] = ()
     if platform == "cuda" and allow_cudnn_fmha:
         disabled_checks = (
             jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaSoftmax"),
@@ -113,9 +104,8 @@ def export_nnx_module_for_pjrt(
     weight_arrays = [leaf for _, leaf in flat_state]
     jax_outs = flat_forward(*weight_arrays, *input_arrays)
     jax_outs_np = [np.asarray(o) for o in jax_outs]
-    assert len(jax_outs_np) == len(output_names), (
-        f"Expected {len(output_names)} outputs, got {len(jax_outs_np)}"
-    )
+    if len(jax_outs_np) != len(output_names):
+        raise ValueError(f"Expected {len(output_names)} outputs, got {len(jax_outs_np)}")
 
     # 3. Dump runtime inputs & golden reference outputs as raw .bin files
     in_bin_paths: list[Path] = []
@@ -132,20 +122,24 @@ def export_nnx_module_for_pjrt(
         golden_bin_paths.append(gp)
         out_bin_paths.append(out_dir / f"{model_name}_pjrt_out_{name}.bin")
 
-    # 4. Write manifest.txt consumed by cpp_pjrt/wedetect_pjrt_runner
+    # 4. Write relocatable manifest.txt (relative paths resolved against manifest parent dir)
+    rel_sf = os.path.relpath(Path(safetensors_path).resolve(), out_dir_resolved)
     manifest_lines = [
         f"# Direct PJRT C++ manifest for {model_name}",
-        f"SAFETENSORS {Path(safetensors_path).resolve()}",
+        f"SAFETENSORS {rel_sf}",
     ]
+    if metadata:
+        for mk, mv in metadata.items():
+            manifest_lines.append(f"META {mk} {mv}")
     for key, spec in zip(weight_keys, weight_specs, strict=True):
         manifest_lines.append(f"WEIGHT {key} {_dtype_str(spec.dtype)} {_shape_str(spec.shape)}")
     for (name, _), spec, bp in zip(sample_inputs, input_specs, in_bin_paths, strict=True):
         manifest_lines.append(
-            f"INPUT {name} {_dtype_str(spec.dtype)} {_shape_str(spec.shape)} {bp.resolve()}"
+            f"INPUT {name} {_dtype_str(spec.dtype)} {_shape_str(spec.shape)} {bp.name}"
         )
     for name, arr_np, op in zip(output_names, jax_outs_np, out_bin_paths, strict=True):
         manifest_lines.append(
-            f"OUTPUT {name} {_dtype_str(arr_np.dtype)} {_shape_str(arr_np.shape)} {op.resolve()}"
+            f"OUTPUT {name} {_dtype_str(arr_np.dtype)} {_shape_str(arr_np.shape)} {op.name}"
         )
 
     manifest_path = out_dir / f"{model_name}_manifest.txt"
@@ -160,17 +154,32 @@ def export_nnx_module_for_pjrt(
     }
 
 
+def _pjrt_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    env.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.25")
+    xla_flags = env.get("XLA_FLAGS", "")
+    if "--xla_gpu_enable_command_buffer" not in xla_flags:
+        xla_flags = (
+            xla_flags + " --xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUDNN,CUSTOM_CALL"
+        ).strip()
+        env["XLA_FLAGS"] = xla_flags
+    return env
+
+
 def run_pjrt_cpp_binary(
     runner_bin: str | Path,
     plugin_path: str | Path,
     manifest_path: str | Path,
     vhlo_path: str | Path | None = None,
     aot_path: str | Path | None = None,
+    aot_cache_path: str | Path | None = None,
     save_aot_path: str | Path | None = None,
+    weights_override: str | Path | None = None,
     warmup: int = 3,
     iters: int = 20,
 ) -> str:
-    """Invoke the zero-Python C++ Direct PJRT GPU runner and return stdout."""
+    """Invoke the zero-Python C++ Direct PJRT GPU runner in single-manifest mode."""
     cmd = [
         str(runner_bin),
         "--plugin",
@@ -188,21 +197,35 @@ def run_pjrt_cpp_binary(
         cmd += ["--vhlo", str(vhlo_path)]
     else:
         raise ValueError("Must specify either vhlo_path or aot_path")
+    if aot_cache_path is not None:
+        cmd += ["--aot-cache", str(aot_cache_path)]
     if save_aot_path is not None:
         cmd += ["--save-aot", str(save_aot_path)]
+    if weights_override is not None:
+        cmd += ["--weights", str(weights_override)]
 
-    import os
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, env=_pjrt_subprocess_env()
+    )
+    return proc.stdout.strip()
 
-    env = os.environ.copy()
-    # Allow C++ PJRT runner to coexist with an active Python JAX process without BFC OOM.
-    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-    env.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.25")
-    # Enable CUDA Graph command buffers to minimize host kernel launch latency on Turing+ GPUs.
-    xla_flags = env.get("XLA_FLAGS", "")
-    if "--xla_gpu_enable_command_buffer" not in xla_flags:
-        xla_flags = (
-            xla_flags + " --xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUDNN,CUSTOM_CALL"
-        ).strip()
-        env["XLA_FLAGS"] = xla_flags
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
+
+def run_pjrt_cpp_pipeline(
+    runner_bin: str | Path,
+    plugin_path: str | Path,
+    pipeline: str,
+    extra_args: Sequence[str],
+) -> str:
+    """Invoke ``wedetect_pjrt_runner --pipeline <ref|wedetect|anything|test-tokenizers>``."""
+    cmd = [
+        str(runner_bin),
+        "--pipeline",
+        pipeline,
+        "--plugin",
+        str(plugin_path),
+        *extra_args,
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, env=_pjrt_subprocess_env()
+    )
     return proc.stdout.strip()

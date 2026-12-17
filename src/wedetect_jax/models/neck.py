@@ -1,4 +1,4 @@
-"""Pure Flax NNX CSPRepBiFPANNeck operating natively in NHWC layout."""
+"""Pure Flax NNX CSPRepBiFPANNeck operating natively in NHWC layout (train & fused inference)."""
 
 import flax.nnx as nnx
 import jax
@@ -23,8 +23,8 @@ def _apply_activation(x: jax.Array, activation_type: str | None) -> jax.Array:
 class ConvBNAct(nnx.Module):
     """Conv2D + BatchNorm (eps=1e-5, momentum=0.9) + Activation in NHWC.
 
-    Matches PyTorch ``ConvModule_torch`` (which uses default ``nn.BatchNorm2d``
-    with PyTorch momentum=0.1 -> Flax momentum=0.9, eps=1e-5).
+    Matches PyTorch ``ConvModule_torch`` (default ``nn.BatchNorm2d`` with PyTorch
+    ``momentum=0.1`` -> Flax ``momentum=0.9, epsilon=1e-5``).
     """
 
     def __init__(
@@ -74,10 +74,10 @@ class ConvBNAct(nnx.Module):
             )
         )
 
-    def __call__(self, x: jax.Array) -> jax.Array:
+    def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
         x = self.conv(x)
         if self.bn is not None:
-            x = self.bn(x)
+            x = self.bn(x, use_running_average=use_running_average)
         return _apply_activation(x, self.activation_type)
 
 
@@ -123,8 +123,11 @@ class BottleRep(nnx.Module):
         if use_alpha:
             self.alpha = nnx.Param(jnp.ones((1,), dtype=param_dtype))
 
-    def __call__(self, x: jax.Array) -> jax.Array:
-        out = self.conv2(self.conv1(x))
+    def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
+        out = self.conv2(
+            self.conv1(x, use_running_average=use_running_average),
+            use_running_average=use_running_average,
+        )
         if not self.shortcut:
             return out
         scale = self.alpha[...].astype(out.dtype) if self.use_alpha else 1.0
@@ -173,10 +176,10 @@ class RepBlock(nnx.Module):
             ]
         )
 
-    def __call__(self, x: jax.Array) -> jax.Array:
-        x = self.conv1(x)
+    def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
+        x = self.conv1(x, use_running_average=use_running_average)
         for blk in self.blocks:
-            x = blk(x)
+            x = blk(x, use_running_average=use_running_average)
         return x
 
 
@@ -240,10 +243,13 @@ class BepC3(nnx.Module):
             rngs=rngs,
         )
 
-    def __call__(self, x: jax.Array) -> jax.Array:
-        y1 = self.m(self.cv1(x))
-        y2 = self.cv2(x)
-        return self.cv3(jnp.concatenate([y1, y2], axis=-1))
+    def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
+        y1 = self.m(
+            self.cv1(x, use_running_average=use_running_average),
+            use_running_average=use_running_average,
+        )
+        y2 = self.cv2(x, use_running_average=use_running_average)
+        return self.cv3(jnp.concatenate([y1, y2], axis=-1), use_running_average=use_running_average)
 
 
 class BiFusion(nnx.Module):
@@ -292,9 +298,6 @@ class BiFusion(nnx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
-        # PyTorch nn.ConvTranspose2d(C, C, kernel_size=2, stride=2, bias=True).
-        # With transpose_kernel=True and padding="VALID", Flax ConvTranspose matches
-        # PyTorch ConvTranspose2d when weights are mapped (I, O, kH, kW) -> (kH, kW, O, I).
         self.upsample = nnx.ConvTranspose(
             in_features=out_channels,
             out_features=out_channels,
@@ -319,11 +322,23 @@ class BiFusion(nnx.Module):
             rngs=rngs,
         )
 
-    def __call__(self, x0: jax.Array, x1: jax.Array, x2: jax.Array) -> jax.Array:
+    def __call__(
+        self,
+        x0: jax.Array,
+        x1: jax.Array,
+        x2: jax.Array,
+        *,
+        use_running_average: bool = True,
+    ) -> jax.Array:
         u = self.upsample(x0)
-        m = self.cv1(x1)
-        d = self.downsample(self.cv2(x2))
-        return self.cv3(jnp.concatenate([u, m, d], axis=-1))
+        m = self.cv1(x1, use_running_average=use_running_average)
+        d = self.downsample(
+            self.cv2(x2, use_running_average=use_running_average),
+            use_running_average=use_running_average,
+        )
+        return self.cv3(
+            jnp.concatenate([u, m, d], axis=-1), use_running_average=use_running_average
+        )
 
 
 class CSPRepBiFPANNeck(nnx.Module):
@@ -441,22 +456,31 @@ class CSPRepBiFPANNeck(nnx.Module):
         )
 
     def __call__(
-        self, inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+        self,
+        inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        *,
+        use_running_average: bool = True,
     ) -> list[jax.Array]:
         x3, x2, x1, x0 = inputs
 
-        fpn_out0 = self.reduce_layer0(x0)
-        f_concat_layer0 = self.Bifusion0(fpn_out0, x1, x2)
-        f_out0 = self.Rep_p4(f_concat_layer0)
+        fpn_out0 = self.reduce_layer0(x0, use_running_average=use_running_average)
+        f_concat_layer0 = self.Bifusion0(fpn_out0, x1, x2, use_running_average=use_running_average)
+        f_out0 = self.Rep_p4(f_concat_layer0, use_running_average=use_running_average)
 
-        fpn_out1 = self.reduce_layer1(f_out0)
-        f_concat_layer1 = self.Bifusion1(fpn_out1, x2, x3)
-        pan_out2 = self.Rep_p3(f_concat_layer1)
+        fpn_out1 = self.reduce_layer1(f_out0, use_running_average=use_running_average)
+        f_concat_layer1 = self.Bifusion1(fpn_out1, x2, x3, use_running_average=use_running_average)
+        pan_out2 = self.Rep_p3(f_concat_layer1, use_running_average=use_running_average)
 
-        down_feat1 = self.downsample2(pan_out2)
-        pan_out1 = self.Rep_n3(jnp.concatenate([down_feat1, fpn_out1], axis=-1))
+        down_feat1 = self.downsample2(pan_out2, use_running_average=use_running_average)
+        pan_out1 = self.Rep_n3(
+            jnp.concatenate([down_feat1, fpn_out1], axis=-1),
+            use_running_average=use_running_average,
+        )
 
-        down_feat0 = self.downsample1(pan_out1)
-        pan_out0 = self.Rep_n4(jnp.concatenate([down_feat0, fpn_out0], axis=-1))
+        down_feat0 = self.downsample1(pan_out1, use_running_average=use_running_average)
+        pan_out0 = self.Rep_n4(
+            jnp.concatenate([down_feat0, fpn_out0], axis=-1),
+            use_running_average=use_running_average,
+        )
 
         return [pan_out2, pan_out1, pan_out0]

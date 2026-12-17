@@ -1,16 +1,18 @@
-"""Pure Flax NNX WeDetect-Ref (Qwen3-VL + Multi-Scale RoIAlign + Single-Pass Classifier).
+"""Pure Flax NNX WeDetect-Ref (Qwen3-VL + Multi-Scale RoIAlign + Referring & Generative VLM).
+
+Supports both:
+1. **Stage 3 Single-Pass Referring Detection** (``__call__``, ``encode_image_and_rois``,
+   ``score_proposals_from_cached``, ``forward_train_referring``) via ``out_proj``.
+2. **Stage 1/2 Generative Region VLM** (``qwen3vl_grounding.py`` port: ``compute_lm_logits`` with
+   tied ``embed_tokens`` or untied ``lm_head``, static ``RefKVCache`` ``prefill_for_generation``
+   + ``decode_one_token``, ``generate_text``, ``forward_train_lm``, and video frame inputs).
 
 Designed for static-shape ``@jax.jit``, ``jax.export`` (StableHLO VHLO), and zero-Python
-Direct PJRT C API execution on NVIDIA Blackwell/Hopper GPUs.
-
-All data-dependent grid/token layout indexing (``interp_indices``, ``interp_weights``,
-``vision_pos_ids``, ``text_pos_ids``, ``image_token_indices``, ``object_token_indices``)
-is precomputed on host via ``prepare_ref_inputs`` (following ``J-SANS-IO-STEP``) so the
-compiled JAX graph is 100% static-shape with zero dynamic boolean indexing or recompilation.
+Direct PJRT C API execution from Turing (SM 7.5) through Blackwell (SM 12.0).
 """
 
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import flax.nnx as nnx
 import jax
@@ -19,57 +21,24 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from wedetect_jax.config import Qwen3VLRefConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
+from wedetect_jax.models.qwen3_vl_preprocess import (
+    EOS_TOKEN_IDS,
+    compute_mrope_position_ids,
+    load_qwen3_vl_tokenizer,
+)
 from wedetect_jax.models.roi_align import roi_align_nhwc
+from wedetect_jax.types import RefKVCache, RefVisualCache
 
 AttnImpl = Literal["cudnn", "xla", "turing_chunked"] | None
 
 
-# --------------------------------------------------------------------------- #
-#  Host-side static-shape input preparation (J-SANS-IO-STEP)                  #
-# --------------------------------------------------------------------------- #
-def _interp_axis_taps_np(index: np.ndarray, size: int, side: int) -> tuple[np.ndarray, np.ndarray]:
-    """NumPy equivalent of HF bilinear align_corners=True axis taps."""
-    src = index.astype(np.float32) * (side - 1) / max(size - 1, 1)
-    floor = np.floor(src)
-    offsets = np.array([0, 1], dtype=np.int32)
-    taps = np.clip(floor.astype(np.int32)[:, None] + offsets[None, :], 0, side - 1)
-    dist = np.abs(src[:, None] - floor[:, None] - offsets[None, :].astype(np.float32))
-    weights = np.clip(1.0 - dist, 0.0, None)
-    return taps, weights
-
-
-def precompute_vision_grid_arrays(
-    grid_h: int,
-    grid_w: int,
-    num_position_embeddings: int = 2304,
-    spatial_merge_size: int = 2,
-) -> dict[str, np.ndarray]:
-    """Precompute bilinear pos-embed gather tables and 2D RoPE coords for a single image."""
-    side = round(math.sqrt(num_position_embeddings))
-    merge = spatial_merge_size
-    n_patches = grid_h * grid_w
-    within = np.arange(n_patches, dtype=np.int32)
-
-    blocks_w = grid_w // merge
-    in_col = within % merge
-    in_row = (within // merge) % merge
-    block_col = (within // (merge * merge)) % blocks_w
-    block_row = within // (merge * merge * blocks_w)
-    row = block_row * merge + in_row
-    col = block_col * merge + in_col
-
-    h_taps, h_w = _interp_axis_taps_np(row, grid_h, side)
-    w_taps, w_w = _interp_axis_taps_np(col, grid_w, side)
-    interp_indices = (
-        (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4).astype(np.int32)
-    )
-    interp_weights = (h_w[:, :, None] * w_w[:, None, :]).reshape(-1, 4).astype(np.float32)
-    vision_pos_ids = np.stack([row, col], axis=-1).astype(np.int32)
-    return {
-        "interp_indices": interp_indices,
-        "interp_weights": interp_weights,
-        "vision_pos_ids": vision_pos_ids,
-    }
+def _resolve_dpa_impl(attn_impl: AttnImpl) -> Literal["cudnn", "xla"] | None:
+    """Resolve ``jax.nn.dot_product_attention`` backend safely across GPU and CPU."""
+    if attn_impl == "turing_chunked":
+        return "xla"
+    if attn_impl == "cudnn" and jax.default_backend() == "cpu":
+        return "xla"
+    return attn_impl
 
 
 def compute_mrope_position_ids_single(
@@ -79,42 +48,20 @@ def compute_mrope_position_ids_single(
     image_token_id: int = 151655,
     vision_start_token_id: int = 151652,
     spatial_merge_size: int = 2,
+    attention_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute Qwen3-VL 3D M-RoPE ``position_ids`` of shape ``(3, 1, S)`` for one image."""
-    ids = input_ids[0] if input_ids.ndim == 2 else input_ids
-    seq_len = int(ids.shape[0])
-    llm_h = grid_h // spatial_merge_size
-    llm_w = grid_w // spatial_merge_size
-    n_img = llm_h * llm_w
-
-    # Locate the first image_token_id position.
-    img_locs = np.nonzero(ids == image_token_id)[0]
-    if img_locs.size == 0:
-        p = np.arange(seq_len, dtype=np.int32)
-        return np.broadcast_to(p[None, None, :], (3, 1, seq_len)).copy()
-
-    img_start = int(img_locs[0])
-    img_end = img_start + n_img
-    assert img_locs.size == n_img, f"Expected {n_img} image tokens, got {img_locs.size}"
-
-    # Prefix text tokens: 0 .. img_start - 1
-    prefix = np.arange(img_start, dtype=np.int32)
-    prefix_3 = np.broadcast_to(prefix[None, :], (3, img_start))
-
-    # Image grid tokens: T=img_start, H=img_start + 0..llm_h-1, W=img_start + 0..llm_w-1
-    t_idx = np.full((n_img,), img_start, dtype=np.int32)
-    h_idx = np.repeat(np.arange(llm_h, dtype=np.int32), llm_w) + img_start
-    w_idx = np.tile(np.arange(llm_w, dtype=np.int32), llm_h) + img_start
-    img_3 = np.stack([t_idx, h_idx, w_idx], axis=0)
-
-    # Suffix text + <object> tokens start at max(img_3) + 1 = img_start + max(llm_h, llm_w)
-    suffix_start = img_start + max(llm_h, llm_w)
-    suffix_len = seq_len - img_end
-    suffix = np.arange(suffix_len, dtype=np.int32) + suffix_start
-    suffix_3 = np.broadcast_to(suffix[None, :], (3, suffix_len))
-
-    pos_3 = np.concatenate([prefix_3, img_3, suffix_3], axis=1)
-    return pos_3[:, None, :]
+    del vision_start_token_id
+    ids_2d = input_ids[None, :] if input_ids.ndim == 1 else input_ids[:1]
+    has_img = bool(np.any(ids_2d == image_token_id))
+    pos_ids, _ = compute_mrope_position_ids(
+        ids_2d,
+        attention_mask=attention_mask,
+        image_grid_thw=[(1, grid_h, grid_w)] if has_img else None,
+        image_token_id=image_token_id,
+        spatial_merge_size=spatial_merge_size,
+    )
+    return pos_ids
 
 
 # --------------------------------------------------------------------------- #
@@ -179,12 +126,7 @@ class Qwen3RMSNorm(nnx.Module):
 #  Turing-portable Q-chunked attention (SM 7.5+, zero cuDNN FMHA custom call) #
 # --------------------------------------------------------------------------- #
 def _choose_q_chunk(seq_len: int) -> int:
-    """Choose a static Q chunk size <= 384 minimizing padding for ViT bidirectional attention.
-
-    On Turing (SM 7.5), cuDNN FMHA is unsupported and naive XLA materializes a full
-    (H, N, N) FP32 softmax buffer (~867 MB for N=3680). Chunking Q to ~256-368 tokens
-    keeps intermediate logits in L2 cache (14x lower VRAM, 2.3-2.7x faster than XLA).
-    """
+    """Choose a static Q chunk size <= 384 minimizing padding for ViT bidirectional attention."""
     for cand in (368, 256, 230, 192, 128):
         if seq_len >= cand and seq_len % cand == 0:
             return cand
@@ -192,12 +134,16 @@ def _choose_q_chunk(seq_len: int) -> int:
 
 
 def q_chunked_bidirectional_attention(
-    q: jax.Array, k: jax.Array, v: jax.Array, q_chunk: int | None = None
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    q_chunk: int | None = None,
+    key_valid_mask: jax.Array | None = None,
 ) -> jax.Array:
     """Memory-efficient pure-StableHLO bidirectional attention for ViT (Turing SM 7.5+).
 
-    Args:
-        q, k, v: ``(B, T, H, D)`` in ``float16`` / ``bfloat16`` / ``float32``.
+    Accumulates ``probs @ V`` in ``jnp.float32`` (native FP32-accumulate Tensor Core HMMA on
+    SM 7.5+) to prevent FP16 mantissa loss across 3,680+ patches, with optional ``key_valid_mask``.
     """
     b, t, h, d = q.shape
     chunk = _choose_q_chunk(t) if q_chunk is None else q_chunk
@@ -206,16 +152,24 @@ def q_chunked_bidirectional_attention(
         q = jnp.pad(q, ((0, 0), (0, pad), (0, 0), (0, 0)))
     nq = q.shape[1] // chunk
 
-    # FP16-accumulate Tensor Core HMMA runs at 2x throughput on Turing SM 7.5;
-    # softmax always runs in float32 to guarantee zero exp/sum overflow.
-    acc_dtype = jnp.float16 if q.dtype == jnp.float16 else jnp.float32
+    logits_acc = jnp.float16 if q.dtype == jnp.float16 else jnp.float32
     scale = jnp.asarray(1.0 / math.sqrt(d), dtype=q.dtype)
     q_blks = (q * scale).reshape(b, nq, chunk, h, d)
 
-    def _body(carry, q_blk):
-        logits = jnp.einsum("bqhd,bkhd->bhqk", q_blk, k, preferred_element_type=acc_dtype)
-        probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(q.dtype)
-        out = jnp.einsum("bhqk,bkhd->bqhd", probs, v, preferred_element_type=acc_dtype).astype(
+    kmask: jax.Array | None = None
+    if key_valid_mask is not None:
+        km = key_valid_mask.astype(jnp.bool_)
+        kmask = km[None, None, None, :] if km.ndim == 1 else km[:, None, None, :]
+
+    def _body(carry: None, q_blk: jax.Array) -> tuple[None, jax.Array]:
+        logits = jnp.einsum("bqhd,bkhd->bhqk", q_blk, k, preferred_element_type=logits_acc).astype(
+            jnp.float32
+        )
+        if kmask is not None:
+            logits = jnp.where(kmask, logits, -1e9)
+        probs = jax.nn.softmax(logits, axis=-1).astype(q.dtype)
+        # Always accumulate probs @ V in float32 to preserve precision over 3,680+ patches.
+        out = jnp.einsum("bhqk,bkhd->bqhd", probs, v, preferred_element_type=jnp.float32).astype(
             q.dtype
         )
         return carry, out
@@ -226,7 +180,7 @@ def q_chunked_bidirectional_attention(
 
 
 # --------------------------------------------------------------------------- #
-#  Qwen3-VL Vision Encoder                                                    #
+#  Qwen3-VL Vision Encoder (Image + Video Temporal Slice Batching)            #
 # --------------------------------------------------------------------------- #
 class Qwen3VLVisionBlock(nnx.Module):
     """Vision Transformer block with 2D axial RoPE and gelu_pytorch_tanh MLP."""
@@ -290,35 +244,43 @@ class Qwen3VLVisionBlock(nnx.Module):
             rngs=rngs,
         )
 
-    def __call__(self, x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
-        # x: (N_patches, D), cos/sin: (N_patches, 1, head_dim) in x.dtype
-        h = self.norm1(x)
-        n = h.shape[0]
-        qkv = self.qkv(h).reshape(n, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+    def __call__(
+        self,
+        x: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        key_valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
+        # Supports both 2D (N_patches, D) image and 3D (T_grid, N_patches, D) video frames.
+        squeeze_batch = x.ndim == 2
+        xb = x[None, ...] if squeeze_batch else x
+        bsz, n_patches, _ = xb.shape
 
-        q = ((q * cos) + (_rotate_half(q) * sin)).astype(h.dtype)
-        k = ((k * cos) + (_rotate_half(k) * sin)).astype(h.dtype)
+        h = self.norm1(xb)
+        qkv = self.qkv(h).reshape(bsz, n_patches, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
 
-        if self.attn_impl == "turing_chunked":
-            attn_out = q_chunked_bidirectional_attention(q[None, ...], k[None, ...], v[None, ...])[
-                0
-            ].reshape(n, -1)
+        # cos, sin: (N_patches, 1, head_dim) -> broadcast across batch/temporal axis
+        cos_b = cos[None, ...]
+        sin_b = sin[None, ...]
+        q = ((q * cos_b) + (_rotate_half(q) * sin_b)).astype(h.dtype)
+        k = ((k * cos_b) + (_rotate_half(k) * sin_b)).astype(h.dtype)
+
+        if self.attn_impl == "turing_chunked" or key_valid_mask is not None:
+            attn_out = q_chunked_bidirectional_attention(
+                q, k, v, key_valid_mask=key_valid_mask
+            ).reshape(bsz, n_patches, -1)
         else:
-            # Single-image bidirectional attention via cuDNN FlashAttention (SM80+) or XLA.
-            dpa_impl: Literal["cudnn", "xla"] | None = self.attn_impl
+            dpa_impl = _resolve_dpa_impl(self.attn_impl)
             attn_out = jax.nn.dot_product_attention(
-                q[None, ...],
-                k[None, ...],
-                v[None, ...],
-                is_causal=False,
-                implementation=dpa_impl,
-            )[0].reshape(n, -1)
-        x = x + self.proj(attn_out)
+                q, k, v, is_causal=False, implementation=dpa_impl
+            ).reshape(bsz, n_patches, -1)
+        xb = xb + self.proj(attn_out)
 
-        m = self.norm2(x)
+        m = self.norm2(xb)
         m = self.mlp_fc2(jax.nn.gelu(self.mlp_fc1(m), approximate=True))
-        return x + m
+        out = xb + m
+        return out[0] if squeeze_batch else out
 
 
 class Qwen3VLVisionMerger(nnx.Module):
@@ -365,7 +327,7 @@ class Qwen3VLVisionMerger(nnx.Module):
 
 
 class Qwen3VLVisionEncoder(nnx.Module):
-    """Full Qwen3-VL ViT with DeepStack multi-level mergers."""
+    """Full Qwen3-VL ViT with DeepStack multi-level mergers and optional ``lax.scan``."""
 
     def __init__(
         self,
@@ -373,10 +335,12 @@ class Qwen3VLVisionEncoder(nnx.Module):
         dtype: DTypeLike = jnp.bfloat16,
         param_dtype: DTypeLike = jnp.bfloat16,
         attn_impl: AttnImpl = "cudnn",
+        use_scan: bool = False,
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
+        self.use_scan = use_scan
         patch_in = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size
         self.patch_embed = nnx.Linear(
             patch_in,
@@ -426,28 +390,60 @@ class Qwen3VLVisionEncoder(nnx.Module):
         emb = jnp.concatenate([freq_hw, freq_hw], axis=-1)
         return jnp.cos(emb)[:, None, :].astype(dtype), jnp.sin(emb)[:, None, :].astype(dtype)
 
+    def _run_block_segment(
+        self,
+        x: jax.Array,
+        start: int,
+        end: int,
+        cos: jax.Array,
+        sin: jax.Array,
+        key_valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
+        seg = [self.blocks[i] for i in range(start, end)]
+        if not self.use_scan or len(seg) <= 1:
+            for blk in seg:
+                x = blk(x, cos, sin, key_valid_mask=key_valid_mask)
+            return x
+        gdefs, states = zip(*(nnx.split(b) for b in seg), strict=True)
+        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *states)
+
+        def _body(carry: jax.Array, st: Any) -> tuple[jax.Array, None]:
+            blk = nnx.merge(gdefs[0], st)
+            return blk(carry, cos, sin, key_valid_mask=key_valid_mask), None
+
+        out, _ = jax.lax.scan(_body, x, stacked)
+        return out
+
     def __call__(
         self,
         pixel_values: jax.Array,
         interp_indices: jax.Array,
         interp_weights: jax.Array,
         vision_pos_ids: jax.Array,
+        key_valid_mask: jax.Array | None = None,
     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        """Encode 2D image patches ``(N_patches, 1536)`` or 3D video ``(T_grid, N_patches, 1536)``."""
         x = self.patch_embed(pixel_values)
         pos = jnp.sum(
             self.pos_embed(interp_indices).astype(jnp.float32)
             * interp_weights.astype(jnp.float32)[:, :, None],
             axis=1,
         ).astype(x.dtype)
-        x = x + pos
+        x = x + (pos[None, :, :] if x.ndim == 3 else pos)
         cos, sin = self._compute_2d_rope(vision_pos_ids, x.dtype)
 
-        ds_map = {idx: i for i, idx in enumerate(self.cfg.deepstack_visual_indexes)}
-        deepstack_feats = []
-        for layer_idx, blk in enumerate(self.blocks):
-            x = blk(x, cos, sin)
-            if layer_idx in ds_map:
-                deepstack_feats.append(self.deepstack_mergers[ds_map[layer_idx]](x))
+        deepstack_feats: list[jax.Array] = []
+        prev_idx = 0
+        for merger_idx, ds_layer_idx in enumerate(self.cfg.deepstack_visual_indexes):
+            x = self._run_block_segment(
+                x, prev_idx, ds_layer_idx + 1, cos, sin, key_valid_mask=key_valid_mask
+            )
+            deepstack_feats.append(self.deepstack_mergers[merger_idx](x))
+            prev_idx = ds_layer_idx + 1
+        if prev_idx < len(self.blocks):
+            x = self._run_block_segment(
+                x, prev_idx, len(self.blocks), cos, sin, key_valid_mask=key_valid_mask
+            )
 
         merged = self.merger(x)
         return merged, tuple(deepstack_feats)
@@ -584,30 +580,93 @@ class Qwen3VLDecoderLayer(nnx.Module):
             return self.down_proj(jax.nn.silu(gate) * up)
         return self.down_proj(jax.nn.silu(self.gate_proj(m)) * self.up_proj(m))
 
+    def forward_prefill_with_kv(
+        self,
+        x: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        attention_mask: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Causal prefill returning ``(out, k_rot, v)`` with right-padding ``attention_mask``."""
+        b, s, _ = x.shape
+        h = self.input_layernorm(x)
+        q, k, v = self._project_qkv(h)
+
+        q = (q * cos + _rotate_half(q) * sin).astype(h.dtype)
+        k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
+
+        llm_impl = _resolve_dpa_impl(self.attn_impl)
+        if attention_mask is not None:
+            seq_lens = jnp.sum(attention_mask.astype(jnp.int32), axis=-1)
+            attn_out = jax.nn.dot_product_attention(
+                q,
+                k,
+                v,
+                is_causal=True,
+                query_seq_lengths=seq_lens,
+                key_value_seq_lengths=seq_lens,
+                implementation=llm_impl,
+            )
+        else:
+            attn_out = jax.nn.dot_product_attention(
+                q, k, v, is_causal=True, implementation=llm_impl
+            )
+        attn_out = self.o_proj(attn_out.reshape(b, s, self.num_heads * self.head_dim))
+        x = x + attn_out
+        m = self.post_attention_layernorm(x)
+        return x + self._mlp(m), k, v
+
     def __call__(
         self,
         x: jax.Array,
         cos: jax.Array,
         sin: jax.Array,
+        attention_mask: jax.Array | None = None,
     ) -> jax.Array:
-        b, s, _ = x.shape
-        h = self.input_layernorm(x)
-        q, k, v = self._project_qkv(h)
+        out, _, _ = self.forward_prefill_with_kv(x, cos, sin, attention_mask=attention_mask)
+        return out
 
-        # cos, sin: (B, S, 1, head_dim)
-        q = (q * cos + _rotate_half(q) * sin).astype(h.dtype)
-        k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
+    def forward_decode_one(
+        self,
+        x_step: jax.Array,
+        cos_step: jax.Array,
+        sin_step: jax.Array,
+        layer_k_cache: jax.Array,
+        layer_v_cache: jax.Array,
+        cache_pos: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Single-token autoregressive step updating static ``(B, max_len, kv_heads, head_dim)`` KV cache."""
+        b = x_step.shape[0]
+        h = self.input_layernorm(x_step)
+        q, k, v = self._project_qkv(h)  # (B, 1, H, D)
 
-        # For Turing SM 7.5 ('turing_chunked'), XLA native GQA on S<=1024 is fast (~4ms/28L) and 100% portable.
-        llm_impl: Literal["cudnn", "xla"] | None = (
-            "xla" if self.attn_impl == "turing_chunked" else self.attn_impl
+        q = (q * cos_step + _rotate_half(q) * sin_step).astype(h.dtype)
+        k = (k * cos_step + _rotate_half(k) * sin_step).astype(h.dtype)
+
+        new_k = jax.lax.dynamic_update_slice(
+            layer_k_cache, k.astype(layer_k_cache.dtype), (0, cache_pos, 0, 0)
         )
-        attn_out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=llm_impl)
-        attn_out = self.o_proj(attn_out.reshape(b, s, self.num_heads * self.head_dim))
-        x = x + attn_out
+        new_v = jax.lax.dynamic_update_slice(
+            layer_v_cache, v.astype(layer_v_cache.dtype), (0, cache_pos, 0, 0)
+        )
 
-        m = self.post_attention_layernorm(x)
-        return x + self._mlp(m)
+        g = self.num_heads // self.num_kv_heads
+        q_g = q.reshape(b, 1, self.num_kv_heads, g, self.head_dim)
+        scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
+        logits = (
+            jnp.einsum("bqhgd,bshd->bhgqs", q_g, new_k, preferred_element_type=jnp.float32) * scale
+        )
+        valid_kv = jnp.arange(new_k.shape[1], dtype=jnp.int32) <= cache_pos
+        logits = jnp.where(valid_kv[None, None, None, None, :], logits, -1e9)
+        probs = jax.nn.softmax(logits, axis=-1).astype(h.dtype)
+        ctx = jnp.einsum(
+            "bhgqs,bshd->bqhgd", probs, new_v, preferred_element_type=jnp.float32
+        ).astype(h.dtype)
+        attn_out = self.o_proj(ctx.reshape(b, 1, self.num_heads * self.head_dim))
+
+        y = x_step + attn_out
+        m = self.post_attention_layernorm(y)
+        return y + self._mlp(m), new_k, new_v
 
     def forward_subset(
         self,
@@ -615,32 +674,31 @@ class Qwen3VLDecoderLayer(nnx.Module):
         cos: jax.Array,
         sin: jax.Array,
         query_indices: jax.Array,
+        attention_mask: jax.Array | None = None,
     ) -> jax.Array:
-        """Exact causal decoder forward returning only ``output[:, query_indices, :]``.
-
-        In WeDetect-Ref's final decoder layer, only the ``R`` ``<object>`` tokens are read
-        by ``norm -> out_proj``. Skipping attention, ``o_proj``, and SwiGLU MLP on the
-        other ``S - R`` tokens (~96%) is mathematically identical and saves ~1 full layer.
-        """
+        """Exact causal decoder forward returning only ``output[:, query_indices, :]``."""
         b, s, _ = x.shape
         r = query_indices.shape[0]
         h = self.input_layernorm(x)
         q_all, k, v = self._project_qkv(h)
 
-        # Slice Q to the R target positions before RoPE and attention.
         q = q_all[:, query_indices, :, :]  # (B, R, Hq, D)
         cos_q = cos[:, query_indices, :, :]
         sin_q = sin[:, query_indices, :, :]
         q = (q * cos_q + _rotate_half(q) * sin_q).astype(h.dtype)
         k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
 
-        # Exact GQA causal attention: query at query_indices[i] attends to key j <= query_indices[i].
         g = self.num_heads // self.num_kv_heads
         q_g = q.reshape(b, r, self.num_kv_heads, g, self.head_dim)
         scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
         logits = jnp.einsum("brhgd,bshd->bhgrs", q_g, k, preferred_element_type=jnp.float32) * scale
-        causal_mask = jnp.arange(s, dtype=jnp.int32)[None, :] <= query_indices[:, None]  # (R, S)
-        logits = jnp.where(causal_mask[None, None, None, :, :], logits, -1e9)
+
+        causal_mask = (jnp.arange(s, dtype=jnp.int32)[None, :] <= query_indices[:, None])[
+            None, :, :
+        ]  # (1, R, S)
+        if attention_mask is not None:
+            causal_mask = causal_mask & attention_mask[:, None, :].astype(jnp.bool_)
+        logits = jnp.where(causal_mask[:, None, None, :, :], logits, -1e9)
         probs = jax.nn.softmax(logits, axis=-1).astype(h.dtype)
         ctx = jnp.einsum("bhgrs,bshd->brhgd", probs, v, preferred_element_type=jnp.float32).astype(
             h.dtype
@@ -676,14 +734,10 @@ class MLP2xGELU(nnx.Module):
 
 
 # --------------------------------------------------------------------------- #
-#  WeDetect-Ref Full Grounding Model                                          #
+#  WeDetect-Ref Full Model (Referring Classifier + Generative Region VLM)     #
 # --------------------------------------------------------------------------- #
 class WeDetectRefModel(nnx.Module):
-    """Pure Flax NNX WeDetect-Ref (Qwen3-VL + Multi-Scale RoIAlign + Single-Pass Classifier).
-
-    All inputs are static-shape tensors so the full model compiles once with ``@jax.jit``
-    and exports cleanly via ``jax.export`` to StableHLO VHLO / Direct PJRT C++ GPU binaries.
-    """
+    """Pure Flax NNX WeDetect-Ref supporting Stage 3 Referring and Stage 1/2 Generative VLM."""
 
     def __init__(
         self,
@@ -691,9 +745,10 @@ class WeDetectRefModel(nnx.Module):
         dtype: DTypeLike = jnp.bfloat16,
         param_dtype: DTypeLike = jnp.bfloat16,
         attn_impl: AttnImpl = "cudnn",
-        roi_sampling_ratio: int = 2,
+        roi_sampling_ratio: int = 4,
         fused_proj: bool = False,
         prune_last_layer: bool = True,
+        use_scan: bool = False,
         *,
         rngs: nnx.Rngs,
     ):
@@ -701,10 +756,16 @@ class WeDetectRefModel(nnx.Module):
         self.roi_sampling_ratio = roi_sampling_ratio
         self.fused_proj = fused_proj
         self.prune_last_layer = prune_last_layer
+        self.use_scan = use_scan
         d = cfg.text.hidden_size
 
         self.visual = Qwen3VLVisionEncoder(
-            cfg.vision, dtype=dtype, param_dtype=param_dtype, attn_impl=attn_impl, rngs=rngs
+            cfg.vision,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            attn_impl=attn_impl,
+            use_scan=use_scan,
+            rngs=rngs,
         )
         self.embed_tokens = nnx.Embed(
             cfg.text.vocab_size, d, dtype=dtype, param_dtype=param_dtype, rngs=rngs
@@ -768,8 +829,9 @@ class WeDetectRefModel(nnx.Module):
             d // 4 + d // 2 + d, d, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.image_pos_projector = MLP2xGELU(d, d, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        obj_vis_in_dim = d if d > 4000 else d * cfg.roi_output_size * cfg.roi_output_size
         self.object_vision_projector = MLP2xGELU(
-            d * cfg.roi_output_size * cfg.roi_output_size,
+            obj_vis_in_dim,
             d,
             dtype=dtype,
             param_dtype=param_dtype,
@@ -779,6 +841,25 @@ class WeDetectRefModel(nnx.Module):
         self.out_proj = nnx.Linear(
             d, 1, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
+        self.lm_head: nnx.Linear | None = (
+            None
+            if cfg.text.tie_word_embeddings
+            else nnx.Linear(
+                d,
+                cfg.text.vocab_size,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+        )
+
+    def compute_lm_logits(self, hidden: jax.Array) -> jax.Array:
+        """Project decoder hidden states ``(..., D)`` to vocabulary logits ``(..., V)`` in float32."""
+        if self.lm_head is not None:
+            return self.lm_head(hidden).astype(jnp.float32)
+        emb_w = self.embed_tokens.embedding[...].astype(hidden.dtype)
+        return jnp.einsum("...d,vd->...v", hidden, emb_w, preferred_element_type=jnp.float32)
 
     def _compute_text_mrope(
         self, position_ids: jax.Array, dtype: jnp.dtype
@@ -789,14 +870,11 @@ class WeDetectRefModel(nnx.Module):
             self.cfg.text.rope_theta
             ** (jnp.arange(0, head_dim, 2, dtype=jnp.float32) / float(head_dim))
         )
-        # position_ids: (3, B, S) -> freqs: (3, B, S, head_dim // 2)
         freqs = position_ids.astype(jnp.float32)[..., None] * inv_freq[None, None, None, :]
         cos_all = jnp.cos(freqs)
         sin_all = jnp.sin(freqs)
 
         def _recompose(arr: jax.Array) -> jax.Array:
-            # Overwrite indices 1,4,7,... (up to mrope_section[1]*3) with H,
-            # and indices 2,5,8,... (up to mrope_section[2]*3) with W.
             out = arr[0]
             h_end = self.cfg.text.mrope_section[1] * 3
             w_end = self.cfg.text.mrope_section[2] * 3
@@ -808,44 +886,45 @@ class WeDetectRefModel(nnx.Module):
         sin = _recompose(sin_all)[:, :, None, :].astype(dtype)
         return cos, sin
 
-    def __call__(
+    def _run_decoder_range(
         self,
-        input_ids: jax.Array,
+        hidden: jax.Array,
+        start: int,
+        end: int,
+        cos: jax.Array,
+        sin: jax.Array,
+        attention_mask: jax.Array | None = None,
+    ) -> jax.Array:
+        sub = [self.layers[i] for i in range(start, end)]
+        if not self.use_scan or len(sub) <= 1:
+            for lyr in sub:
+                hidden = lyr(hidden, cos, sin, attention_mask=attention_mask)
+            return hidden
+        gdefs, states = zip(*(nnx.split(lyr) for lyr in sub), strict=True)
+        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *states)
+
+        def _body(carry: jax.Array, st: Any) -> tuple[jax.Array, None]:
+            lyr = nnx.merge(gdefs[0], st)
+            return lyr(carry, cos, sin, attention_mask=attention_mask), None
+
+        out, _ = jax.lax.scan(_body, hidden, stacked)
+        return out
+
+    def encode_image_and_rois(
+        self,
         pixel_values: jax.Array,
         interp_indices: jax.Array,
         interp_weights: jax.Array,
         vision_pos_ids: jax.Array,
-        text_pos_ids: jax.Array,
         bboxes: jax.Array,
         ori_wh: jax.Array,
-        image_token_indices: jax.Array,
-        object_token_indices: jax.Array,
         grid_hm: int,
         grid_wm: int,
-    ) -> jax.Array:
-        """Single-pass referring grounding returning per-proposal sigmoid scores ``(R,)``.
-
-        Args:
-            input_ids: ``(1, S)`` int32 prompt tokens including ``N_img`` image tokens
-                and ``R`` ``<object>`` tokens.
-            pixel_values: ``(N_patches, 1536)`` float32/bf16 patchified image pixels.
-            interp_indices: ``(N_patches, 4)`` int32 precomputed bilinear pos-embed taps.
-            interp_weights: ``(N_patches, 4)`` float32 bilinear pos-embed weights.
-            vision_pos_ids: ``(N_patches, 2)`` int32 2D vision RoPE coords.
-            text_pos_ids: ``(3, 1, S)`` int32 3D M-RoPE positions.
-            bboxes: ``(R, 4)`` float32 xyxy proposals in original image pixel coords.
-            ori_wh: ``(2,)`` float32 ``[ori_w, ori_h]``.
-            image_token_indices: ``(N_img,)`` int32 positions of image tokens in ``input_ids[0]``.
-            object_token_indices: ``(R,)`` int32 positions of ``<object>`` tokens in ``input_ids[0]``.
-            grid_hm: Static merged feature height ``grid_h // 2``.
-            grid_wm: Static merged feature width ``grid_w // 2``.
-
-        Returns:
-            ``scores`` of shape ``(R,)`` float32 sigmoid grounding probabilities.
-        """
+        proposal_valid_mask: jax.Array | None = None,
+    ) -> RefVisualCache:
+        """Encode query-independent ViT features, DeepStack tokens, and multi-scale RoI tokens once."""
         d = self.cfg.text.hidden_size
-        inputs_embeds = self.embed_tokens(input_ids)  # (1, S, D)
-        model_dtype = inputs_embeds.dtype
+        model_dtype = self.embed_tokens.embedding[...].dtype
 
         image_embeds, deepstack_embeds = self.visual(
             pixel_values.astype(model_dtype),
@@ -854,7 +933,6 @@ class WeDetectRefModel(nnx.Module):
             vision_pos_ids,
         )
 
-        # Multi-scale feature pyramid in NHWC: (1, H_m, W_m, D)
         scale3 = image_embeds.reshape(1, grid_hm, grid_wm, d)
         scale2 = deepstack_embeds[-1].reshape(1, grid_hm, grid_wm, d)
         scale1 = deepstack_embeds[-2].reshape(1, grid_hm, grid_wm, d)
@@ -864,7 +942,6 @@ class WeDetectRefModel(nnx.Module):
         scale1 = self.first_scale_conv2(scale1)  # (1, 4*H_m, 4*W_m, D//4)
         scale2 = self.second_scale_conv(scale2)  # (1, 2*H_m, 2*W_m, D//2)
 
-        # Rescale boxes from original image coords -> [W_m*32, H_m*32] feature pixel coords.
         feat_w = float(grid_wm * 32)
         feat_h = float(grid_hm * 32)
         scale_xy = jnp.array(
@@ -895,7 +972,6 @@ class WeDetectRefModel(nnx.Module):
             sampling_ratio=self.roi_sampling_ratio,
         ).astype(model_dtype)
 
-        # Image 2D sine positional embedding (matches generate_coordinate + 0.5 in PyTorch)
         x_range = jnp.linspace(0.0, float(grid_wm - 1), grid_wm, dtype=jnp.float32) / float(grid_wm)
         y_range = jnp.linspace(0.0, float(grid_hm - 1), grid_hm, dtype=jnp.float32) / float(grid_hm)
         yy, xx = jnp.meshgrid(y_range, x_range, indexing="ij")
@@ -903,44 +979,604 @@ class WeDetectRefModel(nnx.Module):
         img_pos = self.image_pos_projector(gen_sineembed_for_position(img_coord, d))
         img_tokens = image_embeds + img_pos
 
-        # Object RoI features + 4D box positional embedding
-        roi_cat = jnp.concatenate([roi1, roi2, roi3], axis=-1)  # (R, 7, 7, 7D/4)
-        roi_merged = self.merge(roi_cat)  # (R, 7, 7, D)
-        obj_vis = self.object_vision_projector(roi_merged.reshape(gt_bbox.shape[0], -1))
+        roi_cat = jnp.concatenate([roi1, roi2, roi3], axis=-1)
+        roi_merged = self.merge(roi_cat)
+        if d > 4000:
+            obj_vis = self.object_vision_projector(jnp.mean(roi_merged, axis=(1, 2)))
+        else:
+            obj_vis = self.object_vision_projector(roi_merged.reshape(gt_bbox.shape[0], -1))
 
         norm_wh = jnp.array([feat_w, feat_h, feat_w, feat_h], dtype=jnp.float32)
         box_coord = (box_xyxy_to_cxcywh(gt_bbox) / norm_wh[None, :]).astype(model_dtype)
         obj_pos = self.object_pos_projector(gen_sineembed_for_position(box_coord, d))
         obj_tokens = obj_vis + obj_pos
 
-        # Static-shape scatter into sequence embeddings
-        inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(img_tokens)
-        inputs_embeds = inputs_embeds.at[0, object_token_indices, :].set(obj_tokens)
+        valid_mask = (
+            jnp.ones((bboxes.shape[0],), dtype=jnp.bool_)
+            if proposal_valid_mask is None
+            else proposal_valid_mask.astype(jnp.bool_)
+        )
+        return RefVisualCache(
+            img_tokens=img_tokens,
+            deepstack_embeds=deepstack_embeds,
+            obj_tokens=obj_tokens,
+            proposal_valid_mask=valid_mask,
+        )
+
+    def score_proposals_from_cached(
+        self,
+        visual_cache: RefVisualCache,
+        input_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        image_token_indices: jax.Array,
+        object_token_indices: jax.Array,
+        attention_mask: jax.Array | None = None,
+        *,
+        return_logits: bool = False,
+    ) -> jax.Array:
+        """Score cached image + RoI proposals for a text query without re-running ViT/RoIAlign."""
+        inputs_embeds = self.embed_tokens(input_ids)  # (1, S, D)
+        model_dtype = inputs_embeds.dtype
+
+        inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
+            visual_cache.img_tokens.astype(model_dtype)
+        )
+        inputs_embeds = inputs_embeds.at[0, object_token_indices, :].set(
+            visual_cache.obj_tokens.astype(model_dtype)
+        )
 
         cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
         hidden = inputs_embeds
+        deepstack_embeds = visual_cache.deepstack_embeds
         num_layers = len(self.layers)
+        ds_len = min(len(deepstack_embeds), num_layers)
+
         if self.prune_last_layer and num_layers > len(deepstack_embeds):
-            for layer_idx in range(num_layers - 1):
-                hidden = self.layers[layer_idx](hidden, cos, sin)
-                if layer_idx < len(deepstack_embeds):
-                    hidden = hidden.at[0, image_token_indices, :].add(
-                        deepstack_embeds[layer_idx].astype(hidden.dtype)
-                    )
-            # Final layer: exact causal pruning to only the R <object> tokens.
+            for layer_idx in range(ds_len):
+                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                hidden = hidden.at[0, image_token_indices, :].add(
+                    deepstack_embeds[layer_idx].astype(hidden.dtype)
+                )
+            if ds_len < num_layers - 1:
+                hidden = self._run_decoder_range(
+                    hidden, ds_len, num_layers - 1, cos, sin, attention_mask=attention_mask
+                )
             obj_hidden = self.layers[num_layers - 1].forward_subset(
-                hidden, cos, sin, object_token_indices
+                hidden, cos, sin, object_token_indices, attention_mask=attention_mask
             )
             obj_hidden = self.norm(obj_hidden)[0]  # (R, D)
         else:
-            for layer_idx, layer in enumerate(self.layers):
-                hidden = layer(hidden, cos, sin)
-                if layer_idx < len(deepstack_embeds):
-                    hidden = hidden.at[0, image_token_indices, :].add(
-                        deepstack_embeds[layer_idx].astype(hidden.dtype)
-                    )
+            for layer_idx in range(ds_len):
+                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                hidden = hidden.at[0, image_token_indices, :].add(
+                    deepstack_embeds[layer_idx].astype(hidden.dtype)
+                )
+            if ds_len < num_layers:
+                hidden = self._run_decoder_range(
+                    hidden, ds_len, num_layers, cos, sin, attention_mask=attention_mask
+                )
             hidden = self.norm(hidden)
             obj_hidden = hidden[0, object_token_indices, :]  # (R, D)
 
         logits = self.out_proj(obj_hidden).squeeze(-1).astype(jnp.float32)
-        return jax.nn.sigmoid(logits)
+        if return_logits:
+            return logits
+        probs = jax.nn.sigmoid(logits)
+        return jnp.where(visual_cache.proposal_valid_mask, probs, 0.0)
+
+    def __call__(
+        self,
+        input_ids: jax.Array,
+        pixel_values: jax.Array,
+        interp_indices: jax.Array,
+        interp_weights: jax.Array,
+        vision_pos_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        bboxes: jax.Array,
+        ori_wh: jax.Array,
+        image_token_indices: jax.Array,
+        object_token_indices: jax.Array,
+        grid_hm: int,
+        grid_wm: int,
+        attention_mask: jax.Array | None = None,
+        proposal_valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
+        """Single-pass referring grounding returning per-proposal sigmoid scores ``(R,)``."""
+        visual_cache = self.encode_image_and_rois(
+            pixel_values=pixel_values,
+            interp_indices=interp_indices,
+            interp_weights=interp_weights,
+            vision_pos_ids=vision_pos_ids,
+            bboxes=bboxes,
+            ori_wh=ori_wh,
+            grid_hm=grid_hm,
+            grid_wm=grid_wm,
+            proposal_valid_mask=proposal_valid_mask,
+        )
+        return self.score_proposals_from_cached(
+            visual_cache=visual_cache,
+            input_ids=input_ids,
+            text_pos_ids=text_pos_ids,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            attention_mask=attention_mask,
+            return_logits=False,
+        )
+
+    def forward_train_referring(
+        self,
+        input_ids: jax.Array,
+        pixel_values: jax.Array,
+        interp_indices: jax.Array,
+        interp_weights: jax.Array,
+        vision_pos_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        bboxes: jax.Array,
+        ori_wh: jax.Array,
+        image_token_indices: jax.Array,
+        object_token_indices: jax.Array,
+        grid_hm: int,
+        grid_wm: int,
+        attention_mask: jax.Array | None = None,
+        proposal_valid_mask: jax.Array | None = None,
+    ) -> jax.Array:
+        """Stage 3 SFT forward returning raw pre-sigmoid ``<object>`` logits ``(R,)`` in float32."""
+        visual_cache = self.encode_image_and_rois(
+            pixel_values=pixel_values,
+            interp_indices=interp_indices,
+            interp_weights=interp_weights,
+            vision_pos_ids=vision_pos_ids,
+            bboxes=bboxes,
+            ori_wh=ori_wh,
+            grid_hm=grid_hm,
+            grid_wm=grid_wm,
+            proposal_valid_mask=proposal_valid_mask,
+        )
+        return self.score_proposals_from_cached(
+            visual_cache=visual_cache,
+            input_ids=input_ids,
+            text_pos_ids=text_pos_ids,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            attention_mask=attention_mask,
+            return_logits=True,
+        )
+
+    def _build_multimodal_embeds(
+        self,
+        input_ids: jax.Array,
+        pixel_values: jax.Array | None,
+        interp_indices: jax.Array | None,
+        interp_weights: jax.Array | None,
+        vision_pos_ids: jax.Array | None,
+        bboxes: jax.Array | None,
+        ori_wh: jax.Array | None,
+        image_token_indices: jax.Array | None,
+        object_token_indices: jax.Array | None,
+        grid_hm: int,
+        grid_wm: int,
+        video_pixel_values: jax.Array | None = None,
+        video_interp_indices: jax.Array | None = None,
+        video_interp_weights: jax.Array | None = None,
+        video_pos_ids: jax.Array | None = None,
+        video_token_indices: jax.Array | None = None,
+    ) -> tuple[jax.Array, list[tuple[jax.Array, tuple[jax.Array, ...]]]]:
+        """Build token embeddings with scattered image, ``<object>`` RoI, and/or video tokens."""
+        inputs_embeds = self.embed_tokens(input_ids)  # (1, S, D)
+        model_dtype = inputs_embeds.dtype
+        deepstack_targets: list[tuple[jax.Array, tuple[jax.Array, ...]]] = []
+
+        if (
+            pixel_values is not None
+            and interp_indices is not None
+            and interp_weights is not None
+            and vision_pos_ids is not None
+            and bboxes is not None
+            and ori_wh is not None
+            and image_token_indices is not None
+            and object_token_indices is not None
+            and image_token_indices.shape[0] > 0
+        ):
+            vcache = self.encode_image_and_rois(
+                pixel_values=pixel_values,
+                interp_indices=interp_indices,
+                interp_weights=interp_weights,
+                vision_pos_ids=vision_pos_ids,
+                bboxes=bboxes,
+                ori_wh=ori_wh,
+                grid_hm=grid_hm,
+                grid_wm=grid_wm,
+            )
+            inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
+                vcache.img_tokens.astype(model_dtype)
+            )
+            if object_token_indices.shape[0] > 0:
+                inputs_embeds = inputs_embeds.at[0, object_token_indices, :].set(
+                    vcache.obj_tokens.astype(model_dtype)
+                )
+            deepstack_targets.append((image_token_indices, vcache.deepstack_embeds))
+
+        if (
+            video_pixel_values is not None
+            and video_interp_indices is not None
+            and video_interp_weights is not None
+            and video_pos_ids is not None
+            and video_token_indices is not None
+            and video_token_indices.shape[0] > 0
+        ):
+            vid_embeds, vid_deepstack = self.visual(
+                video_pixel_values.astype(model_dtype),
+                video_interp_indices,
+                video_interp_weights,
+                video_pos_ids,
+            )
+            inputs_embeds = inputs_embeds.at[0, video_token_indices, :].set(
+                vid_embeds.astype(model_dtype)
+            )
+            deepstack_targets.append((video_token_indices, vid_deepstack))
+
+        return inputs_embeds, deepstack_targets
+
+    def forward_train_lm(
+        self,
+        input_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        *,
+        attention_mask: jax.Array | None = None,
+        pixel_values: jax.Array | None = None,
+        interp_indices: jax.Array | None = None,
+        interp_weights: jax.Array | None = None,
+        vision_pos_ids: jax.Array | None = None,
+        bboxes: jax.Array | None = None,
+        ori_wh: jax.Array | None = None,
+        image_token_indices: jax.Array | None = None,
+        object_token_indices: jax.Array | None = None,
+        grid_hm: int = 0,
+        grid_wm: int = 0,
+        video_pixel_values: jax.Array | None = None,
+        video_interp_indices: jax.Array | None = None,
+        video_interp_weights: jax.Array | None = None,
+        video_pos_ids: jax.Array | None = None,
+        video_token_indices: jax.Array | None = None,
+    ) -> jax.Array:
+        """Stage 1/2 generative SFT forward returning full sequence logits ``(1, S, V)`` float32."""
+        inputs_embeds, deepstack_targets = self._build_multimodal_embeds(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            interp_indices=interp_indices,
+            interp_weights=interp_weights,
+            vision_pos_ids=vision_pos_ids,
+            bboxes=bboxes,
+            ori_wh=ori_wh,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            grid_hm=grid_hm,
+            grid_wm=grid_wm,
+            video_pixel_values=video_pixel_values,
+            video_interp_indices=video_interp_indices,
+            video_interp_weights=video_interp_weights,
+            video_pos_ids=video_pos_ids,
+            video_token_indices=video_token_indices,
+        )
+        model_dtype = inputs_embeds.dtype
+        cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
+        hidden = inputs_embeds
+        num_layers = len(self.layers)
+        ds_len = max((len(ds) for _, ds in deepstack_targets), default=0)
+        ds_len = min(ds_len, num_layers)
+
+        for layer_idx in range(ds_len):
+            hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+            for tok_indices, ds_tuple in deepstack_targets:
+                if layer_idx < len(ds_tuple):
+                    hidden = hidden.at[0, tok_indices, :].add(
+                        ds_tuple[layer_idx].astype(hidden.dtype)
+                    )
+        if ds_len < num_layers:
+            hidden = self._run_decoder_range(
+                hidden, ds_len, num_layers, cos, sin, attention_mask=attention_mask
+            )
+        hidden = self.norm(hidden)
+        return self.compute_lm_logits(hidden)
+
+    # ----------------------------------------------------------------------- #
+    #  Autoregressive Generative Region VLM (Static RefKVCache + 3D M-RoPE)   #
+    # ----------------------------------------------------------------------- #
+    def init_kv_cache(
+        self,
+        batch_size: int = 1,
+        max_cache_len: int = 2048,
+        dtype: DTypeLike | None = None,
+    ) -> RefKVCache:
+        """Allocate a static-shape ``RefKVCache`` for JIT-compiled token generation."""
+        cache_dtype = self.embed_tokens.embedding[...].dtype if dtype is None else dtype
+        shape = (
+            len(self.layers),
+            batch_size,
+            max_cache_len,
+            self.cfg.text.num_key_value_heads,
+            self.cfg.text.head_dim,
+        )
+        return RefKVCache(
+            k=jnp.zeros(shape, dtype=cache_dtype),
+            v=jnp.zeros(shape, dtype=cache_dtype),
+            cache_pos=jnp.asarray(0, dtype=jnp.int32),
+            rope_delta=jnp.asarray(0, dtype=jnp.int32),
+        )
+
+    def prefill_for_generation(
+        self,
+        input_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        valid_seq_len: jax.Array,
+        rope_delta: jax.Array,
+        *,
+        attention_mask: jax.Array | None = None,
+        max_cache_len: int = 2048,
+        pixel_values: jax.Array | None = None,
+        interp_indices: jax.Array | None = None,
+        interp_weights: jax.Array | None = None,
+        vision_pos_ids: jax.Array | None = None,
+        bboxes: jax.Array | None = None,
+        ori_wh: jax.Array | None = None,
+        image_token_indices: jax.Array | None = None,
+        object_token_indices: jax.Array | None = None,
+        grid_hm: int = 0,
+        grid_wm: int = 0,
+        video_pixel_values: jax.Array | None = None,
+        video_interp_indices: jax.Array | None = None,
+        video_interp_weights: jax.Array | None = None,
+        video_pos_ids: jax.Array | None = None,
+        video_token_indices: jax.Array | None = None,
+    ) -> tuple[jax.Array, RefKVCache]:
+        """Prefill prompt + multimodal features into static ``RefKVCache``, returning ``(logits, cache)``."""
+        s_pad = input_ids.shape[1]
+        if max_cache_len < s_pad:
+            raise ValueError(
+                f"max_cache_len ({max_cache_len}) must be >= padded prompt length ({s_pad})"
+            )
+
+        inputs_embeds, deepstack_targets = self._build_multimodal_embeds(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            interp_indices=interp_indices,
+            interp_weights=interp_weights,
+            vision_pos_ids=vision_pos_ids,
+            bboxes=bboxes,
+            ori_wh=ori_wh,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            grid_hm=grid_hm,
+            grid_wm=grid_wm,
+            video_pixel_values=video_pixel_values,
+            video_interp_indices=video_interp_indices,
+            video_interp_weights=video_interp_weights,
+            video_pos_ids=video_pos_ids,
+            video_token_indices=video_token_indices,
+        )
+        model_dtype = inputs_embeds.dtype
+        cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
+        hidden = inputs_embeds
+
+        pad_len = max_cache_len - s_pad
+        k_layers: list[jax.Array] = []
+        v_layers: list[jax.Array] = []
+        for layer_idx, layer in enumerate(self.layers):
+            hidden, k_rot, v_cur = layer.forward_prefill_with_kv(
+                hidden, cos, sin, attention_mask=attention_mask
+            )
+            if pad_len > 0:
+                k_rot = jnp.pad(k_rot, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+                v_cur = jnp.pad(v_cur, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+            k_layers.append(k_rot)
+            v_layers.append(v_cur)
+            for tok_indices, ds_tuple in deepstack_targets:
+                if layer_idx < len(ds_tuple):
+                    hidden = hidden.at[0, tok_indices, :].add(
+                        ds_tuple[layer_idx].astype(hidden.dtype)
+                    )
+
+        val_len = jnp.asarray(valid_seq_len, dtype=jnp.int32)
+        last_idx = jnp.maximum(val_len - 1, 0).reshape(1, 1, 1)
+        last_hidden = self.norm(jnp.take_along_axis(hidden, last_idx, axis=1))  # (1, 1, D)
+        first_logits = self.compute_lm_logits(last_hidden)[:, 0, :]  # (1, V)
+
+        kv_cache = RefKVCache(
+            k=jnp.stack(k_layers, axis=0),
+            v=jnp.stack(v_layers, axis=0),
+            cache_pos=val_len,
+            rope_delta=jnp.asarray(rope_delta, dtype=jnp.int32),
+        )
+        return first_logits, kv_cache
+
+    def decode_one_token(
+        self,
+        token_ids: jax.Array,
+        kv_cache: RefKVCache,
+    ) -> tuple[jax.Array, RefKVCache]:
+        """Single-step autoregressive decode updating ``RefKVCache`` without recompilation."""
+        bsz = token_ids.shape[0]
+        hidden = self.embed_tokens(token_ids)  # (B, 1, D)
+        model_dtype = hidden.dtype
+
+        pos_val = kv_cache.cache_pos + kv_cache.rope_delta
+        step_pos_ids = jnp.broadcast_to(pos_val.reshape(1, 1, 1), (3, bsz, 1))
+        cos_step, sin_step = self._compute_text_mrope(step_pos_ids, model_dtype)
+
+        new_k_list: list[jax.Array] = []
+        new_v_list: list[jax.Array] = []
+        for layer_idx, layer in enumerate(self.layers):
+            hidden, nk, nv = layer.forward_decode_one(
+                hidden,
+                cos_step,
+                sin_step,
+                kv_cache.k[layer_idx],
+                kv_cache.v[layer_idx],
+                kv_cache.cache_pos,
+            )
+            new_k_list.append(nk)
+            new_v_list.append(nv)
+
+        hidden = self.norm(hidden)
+        logits = self.compute_lm_logits(hidden)[:, 0, :]  # (B, V)
+        next_cache = RefKVCache(
+            k=jnp.stack(new_k_list, axis=0),
+            v=jnp.stack(new_v_list, axis=0),
+            cache_pos=kv_cache.cache_pos + jnp.asarray(1, dtype=jnp.int32),
+            rope_delta=kv_cache.rope_delta,
+        )
+        return logits, next_cache
+
+
+def sample_next_token(
+    logits: jax.Array,
+    *,
+    rng_key: jax.Array | None = None,
+    temperature: float = 0.0,
+    top_k: int = 50,
+    top_p: float = 1.0,
+) -> jax.Array:
+    """Sample or argmax next token ``(B, 1)`` int32 from ``(B, V)`` float32 logits."""
+    if temperature <= 0.0 or rng_key is None:
+        return jnp.argmax(logits, axis=-1, keepdims=True).astype(jnp.int32)
+
+    scaled = logits / float(temperature)
+    vocab_size = scaled.shape[-1]
+    if 0 < top_k < vocab_size:
+        topk_vals, _ = jax.lax.top_k(scaled, top_k)
+        kth = topk_vals[:, -1:]
+        scaled = jnp.where(scaled >= kth, scaled, -1e9)
+    if 0.0 < top_p < 1.0:
+        sorted_logits = jnp.sort(scaled, axis=-1)[:, ::-1]
+        sorted_probs = jax.nn.softmax(sorted_logits, axis=-1)
+        cum_probs = jnp.cumsum(sorted_probs, axis=-1)
+        # Keep the first token that crosses top_p
+        keep = (cum_probs - sorted_probs) < float(top_p)
+        min_kept = jnp.min(jnp.where(keep, sorted_logits, 1e9), axis=-1, keepdims=True)
+        scaled = jnp.where(scaled >= min_kept, scaled, -1e9)
+    sampled = jax.random.categorical(rng_key, scaled, axis=-1)
+    return sampled[:, None].astype(jnp.int32)
+
+
+def generate_text(
+    model: WeDetectRefModel,
+    prepared_inputs: dict[str, Any],
+    *,
+    max_new_tokens: int = 128,
+    temperature: float = 0.0,
+    top_k: int = 50,
+    top_p: float = 1.0,
+    seed: int = 0,
+    eos_token_ids: tuple[int, ...] = EOS_TOKEN_IDS,
+    tokenizer_path: str | None = None,
+) -> tuple[str, list[int]]:
+    """Run JIT-compiled 2-phase ``prefill_for_generation`` + ``decode_one_token`` on prepared inputs."""
+    s_pad = int(prepared_inputs["input_ids"].shape[1])
+    max_cache_len = math.ceil((s_pad + max_new_tokens + 1) / 128) * 128
+    grid_hm = int(prepared_inputs.get("grid_hm", 0))
+    grid_wm = int(prepared_inputs.get("grid_wm", 0))
+
+    graphdef, state = nnx.split(model)
+
+    @jax.jit
+    def _jit_prefill(
+        st: Any,
+        input_ids: jax.Array,
+        attention_mask: jax.Array,
+        text_pos_ids: jax.Array,
+        valid_seq_len: jax.Array,
+        rope_delta: jax.Array,
+        bboxes: jax.Array,
+        ori_wh: jax.Array,
+        image_token_indices: jax.Array,
+        object_token_indices: jax.Array,
+        pixel_values: jax.Array | None,
+        interp_indices: jax.Array | None,
+        interp_weights: jax.Array | None,
+        vision_pos_ids: jax.Array | None,
+        video_pixel_values: jax.Array | None,
+        video_interp_indices: jax.Array | None,
+        video_interp_weights: jax.Array | None,
+        video_pos_ids: jax.Array | None,
+        video_token_indices: jax.Array,
+    ) -> tuple[jax.Array, RefKVCache]:
+        m = nnx.merge(graphdef, st)
+        return m.prefill_for_generation(
+            input_ids=input_ids,
+            text_pos_ids=text_pos_ids,
+            valid_seq_len=valid_seq_len,
+            rope_delta=rope_delta,
+            attention_mask=attention_mask,
+            max_cache_len=max_cache_len,
+            pixel_values=pixel_values,
+            interp_indices=interp_indices,
+            interp_weights=interp_weights,
+            vision_pos_ids=vision_pos_ids,
+            bboxes=bboxes,
+            ori_wh=ori_wh,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            grid_hm=grid_hm,
+            grid_wm=grid_wm,
+            video_pixel_values=video_pixel_values,
+            video_interp_indices=video_interp_indices,
+            video_interp_weights=video_interp_weights,
+            video_pos_ids=video_pos_ids,
+            video_token_indices=video_token_indices,
+        )
+
+    @jax.jit
+    def _jit_decode(st: Any, tok: jax.Array, cache: RefKVCache) -> tuple[jax.Array, RefKVCache]:
+        m = nnx.merge(graphdef, st)
+        return m.decode_one_token(tok, cache)
+
+    def _opt_arr(key: str) -> jax.Array | None:
+        val = prepared_inputs.get(key)
+        return None if val is None else jnp.asarray(val)
+
+    logits, kv_cache = _jit_prefill(
+        state,
+        jnp.asarray(prepared_inputs["input_ids"]),
+        jnp.asarray(prepared_inputs["attention_mask"]),
+        jnp.asarray(prepared_inputs["text_pos_ids"]),
+        jnp.asarray(prepared_inputs["valid_seq_len"]),
+        jnp.asarray(prepared_inputs["rope_delta"]),
+        jnp.asarray(prepared_inputs["bboxes"]),
+        jnp.asarray(prepared_inputs["ori_wh"]),
+        jnp.asarray(prepared_inputs["image_token_indices"]),
+        jnp.asarray(prepared_inputs["object_token_indices"]),
+        _opt_arr("pixel_values"),
+        _opt_arr("interp_indices"),
+        _opt_arr("interp_weights"),
+        _opt_arr("vision_pos_ids"),
+        _opt_arr("video_pixel_values"),
+        _opt_arr("video_interp_indices"),
+        _opt_arr("video_interp_weights"),
+        _opt_arr("video_pos_ids"),
+        jnp.asarray(prepared_inputs["video_token_indices"]),
+    )
+
+    rng = jax.random.key(seed)
+    generated_ids: list[int] = []
+    eos_set = set(eos_token_ids)
+
+    for _ in range(max_new_tokens):
+        rng, step_key = jax.random.split(rng)
+        next_tok = sample_next_token(
+            logits,
+            rng_key=step_key if temperature > 0.0 else None,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+        )
+        tok_id = int(jax.device_get(next_tok)[0, 0])
+        if tok_id in eos_set:
+            break
+        generated_ids.append(tok_id)
+        if len(generated_ids) >= max_new_tokens:
+            break
+        logits, kv_cache = _jit_decode(state, next_tok, kv_cache)
+
+    tok = load_qwen3_vl_tokenizer(tokenizer_path)
+    text = tok.decode(generated_ids, skip_special_tokens=True)
+    return text, generated_ids

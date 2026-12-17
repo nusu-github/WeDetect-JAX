@@ -1,20 +1,23 @@
-"""Convert WeDetect / WeDetect-Uni PyTorch checkpoints (.pth) to JAX NHWC Safetensors.
+"""Convert and load WeDetect / WeDetect-Uni checkpoints (.pth <-> JAX NHWC Safetensors / Orbax v1).
 
 Zero mmcv/mmdet/mmengine runtime dependency: stubs OpenMMLab metadata objects during
 unpickling, extracts raw tensors, transposes Conv/Linear/ConvTranspose weights to native
-Flax NNX NHWC layout, and saves canonical ``.safetensors`` files.
+Flax NNX NHWC layout, supports bidirectional unfused <-> FP64-folded fused conversion,
+and integrates with ``orbax.checkpoint.experimental.v1`` ``CheckpointLayout.SAFETENSORS``.
 """
 
 import io
 import pickle
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import flax.nnx as nnx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
-from safetensors.numpy import load_file, save_file
+from safetensors import safe_open
+from safetensors.flax import save_file as save_flax_file
 
 from wedetect_jax.config import WeDetectConfig, XLMRobertaConfig
 from wedetect_jax.models.neck import BepC3, BiFusion, BottleRep, ConvBNAct, RepBlock
@@ -160,7 +163,6 @@ def populate_vision_from_pth(
     sd: dict[str, np.ndarray],
 ) -> None:
     """Populate a Flax NNX WeDetect vision or proposal tower from a raw mmdet state_dict."""
-    # --- 1. ConvNeXt Backbone ---
     bp = "backbone.image_model.model"
     _set_param(
         model.backbone.stem_conv.kernel, _pt_conv2d(sd[f"{bp}.downsample_layers.0.0.weight"])
@@ -200,7 +202,6 @@ def populate_vision_from_pth(
             _set_param(blk.pwconv2.bias, sd[f"{p}.pwconv2.bias"])
             _set_param(blk.gamma, sd[f"{p}.gamma"])
 
-    # --- 2. CSPRepBiFPANNeck ---
     nk = model.neck
     _assign_conv_bn(nk.reduce_layer0, sd, "neck.reduce_layer0", style="block")
     _assign_bifusion(nk.Bifusion0, sd, "neck.Bifusion0")
@@ -216,7 +217,6 @@ def populate_vision_from_pth(
     _assign_conv_bn(nk.downsample1, sd, "neck.downsample1", style="block")
     _assign_bepc3(nk.Rep_n4, sd, "neck.Rep_n4")
 
-    # --- 3. YOLOWorldHead ---
     hp = "bbox_head.head_module"
     head = model.bbox_head
     for lvl in range(head.num_levels):
@@ -237,8 +237,7 @@ def populate_vision_from_pth(
         _set_param(ch.bias, sd[f"{cp}.bias"].reshape(()))
         _set_param(ch.logit_scale, sd[f"{cp}.logit_scale"].reshape(()))
 
-    # --- 4. Proposal embeddings (WeDetect-Uni) ---
-    if isinstance(model, WeDetectProposalTower):
+    if isinstance(model, WeDetectProposalTower) and "embeddings" in sd:
         _set_param(model.embeddings, sd["embeddings"])
 
 
@@ -280,31 +279,60 @@ def populate_text_from_pth(model: XLMRobertaTextTower, sd: dict[str, np.ndarray]
 
 
 # --------------------------------------------------------------------------- #
-#  Flax NNX State <-> flat Safetensors serialization                          #
+#  Flax NNX State <-> flat Safetensors & Orbax v1 serialization               #
 # --------------------------------------------------------------------------- #
+def _read_safetensors_dict(safetensors_path: str | Path) -> dict[str, np.ndarray]:
+    """Read any ``.safetensors`` file (including BF16/FP16/FP8/INT8) into NumPy arrays."""
+    out: dict[str, np.ndarray] = {}
+    with safe_open(str(safetensors_path), framework="flax", device="cpu") as f:
+        for k in f.keys():  # noqa: SIM118
+            out[k] = np.asarray(f.get_tensor(k))
+    return out
+
+
+def load_safetensors_orbax_v1(safetensors_path: str | Path) -> dict[str, jax.Array]:
+    """Load a ``.safetensors`` file as a JAX PyTree via ``orbax.checkpoint.experimental.v1``."""
+    from orbax.checkpoint.experimental import v1 as ocp
+
+    ctx = ocp.Context()
+    ctx.checkpoint_layout = ocp.options.CheckpointLayout.SAFETENSORS
+    with ctx:
+        loaded = cast(dict[str, Any], ocp.load(str(safetensors_path)))
+    return {k: jnp.asarray(v) for k, v in loaded.items()}
+
+
 def _flatten_nnx_state(module: nnx.Module) -> dict[str, np.ndarray]:
     state = nnx.state(module)
     flat: dict[str, np.ndarray] = {}
     for path, leaf in nnx.to_flat_state(state):
         key = ".".join(str(p) for p in path)
-        arr = np.asarray(leaf)
+        arr = np.asarray(jnp.asarray(leaf))
         flat[key] = np.ascontiguousarray(arr)
     return flat
 
 
 def _load_flat_into_nnx(
-    module: nnx.Module, flat: dict[str, np.ndarray], dtype: DTypeLike | None = None
+    module: nnx.Module, flat: dict[str, Any], dtype: DTypeLike | None = None
 ) -> None:
     state = nnx.state(module)
     flat_items = list(nnx.to_flat_state(state))
     updated = []
-    for path, _leaf in flat_items:
+    for path, leaf in flat_items:
         key = ".".join(str(p) for p in path)
         if key not in flat:
             raise KeyError(f"Missing key {key!r} in safetensors file.")
         val = jnp.asarray(flat[key])
-        if dtype is not None and jnp.issubdtype(val.dtype, jnp.floating):
+        target_leaf_arr = jnp.asarray(leaf)
+        if (
+            dtype is not None
+            and jnp.issubdtype(val.dtype, jnp.floating)
+            and val.dtype != jnp.float8_e4m3fn
+        ):
             val = val.astype(dtype)
+        elif val.dtype != target_leaf_arr.dtype and jnp.issubdtype(
+            target_leaf_arr.dtype, jnp.floating
+        ):
+            val = val.astype(target_leaf_arr.dtype)
         updated.append((path, val))
     nnx.update(module, nnx.from_flat_state(updated))
 
@@ -312,16 +340,10 @@ def _load_flat_into_nnx(
 def fold_vision_weights_dict(flat: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Fold BatchNorm (neck + head + contrastive) and ConvNeXt LayerScale gamma in FP64.
 
-    Produces an exact inference-equivalent weight dict for ``WeDetectVisionTower(..., fused=True)``
-    or ``WeDetectProposalTower(..., fused=True)``:
-      1. Eliminates ~50 separate BatchNorm ops in CSPRepBiFPANNeck and YOLOWorldHead.
-      2. Eliminates 3 contrastive BatchNorms by folding into ``cls_preds.{lvl}.proj``.
-      3. Eliminates 18-36 ConvNeXt ``gamma`` multiplies by folding into ``pwconv2``.
-      4. Computes ``scale / sqrt(var + eps)`` in FP64 before casting to FP16/BF16,
-         preventing low-precision BN variance precision collapse.
+    Idempotent: if ``flat`` is already folded (no ``.bn.var``, ``.norm.var``, or ``.gamma``),
+    returns a shallow copy unchanged.
     """
-    # If already folded (no *.bn.var keys and no *.gamma keys), return a shallow copy.
-    if not any(k.endswith((".bn.var", ".gamma")) for k in flat):
+    if not any(k.endswith((".bn.var", ".norm.var", ".gamma")) for k in flat):
         return dict(flat)
 
     out: dict[str, np.ndarray] = dict(flat)
@@ -330,7 +352,7 @@ def fold_vision_weights_dict(flat: dict[str, np.ndarray]) -> dict[str, np.ndarra
     bn_prefixes = sorted(k[: -len(".bn.var")] for k in flat if k.endswith(".bn.var"))
     for pref in bn_prefixes:
         eps = 1e-3 if pref.startswith("bbox_head.") else 1e-5
-        w = out[f"{pref}.conv.kernel"].astype(np.float64)  # (kH, kW, I, O)
+        w = out[f"{pref}.conv.kernel"].astype(np.float64)
         b_key = f"{pref}.conv.bias"
         b = (
             out[b_key].astype(np.float64)
@@ -376,9 +398,9 @@ def fold_vision_weights_dict(flat: dict[str, np.ndarray]) -> dict[str, np.ndarra
     gamma_keys = sorted(k for k in list(out.keys()) if k.endswith(".gamma"))
     for gk in gamma_keys:
         pref = gk[: -len(".gamma")]
-        gamma = out.pop(gk).astype(np.float64)  # (C,)
-        w = out[f"{pref}.pwconv2.kernel"].astype(np.float64)  # (4C, C)
-        b = out[f"{pref}.pwconv2.bias"].astype(np.float64)  # (C,)
+        gamma = out.pop(gk).astype(np.float64)
+        w = out[f"{pref}.pwconv2.kernel"].astype(np.float64)
+        b = out[f"{pref}.pwconv2.bias"].astype(np.float64)
         out[f"{pref}.pwconv2.kernel"] = np.ascontiguousarray(
             (w * gamma[None, :]).astype(np.float32)
         )
@@ -387,11 +409,50 @@ def fold_vision_weights_dict(flat: dict[str, np.ndarray]) -> dict[str, np.ndarra
     return out
 
 
+def unfold_vision_weights_dict(
+    flat: dict[str, np.ndarray],
+    target_unfused_model: nnx.Module,
+) -> dict[str, np.ndarray]:
+    """Synthesize exact identity BN / LayerScale params when loading a fused file into ``fused=False``."""
+    if any(k.endswith(".bn.var") for k in flat):
+        return dict(flat)
+
+    out: dict[str, np.ndarray] = dict(flat)
+    target_flat = _flatten_nnx_state(target_unfused_model)
+
+    for key, template in target_flat.items():
+        if key in out:
+            continue
+        c = template.shape[0] if template.ndim >= 1 else 1
+        if key.endswith((".bn.scale", ".norm.scale", ".gamma")):
+            out[key] = np.ones(template.shape, dtype=np.float32)
+        elif key.endswith((".bn.mean", ".norm.mean", ".norm.bias")):
+            out[key] = np.zeros(template.shape, dtype=np.float32)
+        elif key.endswith(".bn.var"):
+            eps = 1e-3 if key.startswith("bbox_head.") else 1e-5
+            out[key] = np.full(template.shape, 1.0 - eps, dtype=np.float32)
+        elif key.endswith(".norm.var"):
+            out[key] = np.full(template.shape, 1.0 - 1e-3, dtype=np.float32)
+        elif key.endswith(".bn.bias"):
+            pref = key[: -len(".bn.bias")]
+            conv_bias_key = f"{pref}.conv.bias"
+            if conv_bias_key in out:
+                out[key] = out.pop(conv_bias_key).astype(np.float32)
+            else:
+                out[key] = np.zeros((c,), dtype=np.float32)
+
+    return out
+
+
 def save_nnx_safetensors(module: nnx.Module, out_path: str | Path) -> Path:
-    """Save an NNX module's complete parameter + batch-stat state to ``.safetensors``."""
+    """Save an NNX module's complete parameter + batch-stat state to ``.safetensors`` (supports BF16/FP8)."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_file(_flatten_nnx_state(module), str(out))
+    state = nnx.state(module)
+    tensors = {
+        ".".join(str(p) for p in path): jnp.asarray(leaf) for path, leaf in nnx.to_flat_state(state)
+    }
+    save_flax_file(tensors, str(out))
     return out
 
 
@@ -399,18 +460,17 @@ def load_vision_safetensors(
     variant: str,
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
-    fused: bool = False,
+    fused: bool = True,
 ) -> WeDetectVisionTower:
-    """Instantiate a ``WeDetectVisionTower`` and load JAX Safetensors weights.
+    """Instantiate ``WeDetectVisionTower`` and auto-load either unfused or fused Safetensors.
 
-    When ``fused=True``, folds all BatchNorm layers and ConvNeXt LayerScale ``gamma``
-    in FP64 before casting to ``dtype`` (optimal for Turing FP16, Blackwell BF16, and LiteRT).
+    Defaults to ``fused=True`` (optimal for GPU, PJRT, and LiteRT inference). Pass
+    ``fused=False`` for training/fine-tuning with live BatchNorm statistics.
     """
     cfg = WeDetectConfig.from_variant(variant)
     model = WeDetectVisionTower(cfg, dtype=dtype, param_dtype=dtype, fused=fused, rngs=nnx.Rngs(0))
-    flat = load_file(str(safetensors_path))
-    if fused:
-        flat = fold_vision_weights_dict(flat)
+    flat = _read_safetensors_dict(safetensors_path)
+    flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
     _load_flat_into_nnx(model, flat, dtype=dtype)
     return model
 
@@ -420,10 +480,10 @@ def load_text_safetensors(
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
 ) -> XLMRobertaTextTower:
-    """Instantiate an ``XLMRobertaTextTower`` and load JAX Safetensors weights."""
+    """Instantiate ``XLMRobertaTextTower`` and load JAX Safetensors weights."""
     cfg = XLMRobertaConfig.large() if lang_variant == "large" else XLMRobertaConfig.base()
     model = XLMRobertaTextTower(cfg, dtype=dtype, param_dtype=dtype, rngs=nnx.Rngs(0))
-    _load_flat_into_nnx(model, load_file(str(safetensors_path)), dtype=dtype)
+    _load_flat_into_nnx(model, _read_safetensors_dict(safetensors_path), dtype=dtype)
     return model
 
 
@@ -431,16 +491,41 @@ def load_proposal_safetensors(
     variant: str,
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
-    fused: bool = False,
+    fused: bool = True,
+    *,
+    use_mlp_adapter: bool = False,
+    num_prompts: int | None = None,
 ) -> WeDetectProposalTower:
-    """Instantiate a ``WeDetectProposalTower`` (Uni/Anything) and load JAX Safetensors."""
+    """Instantiate ``WeDetectProposalTower`` (Uni/Anything/Closed-Set) and auto-load Safetensors.
+
+    Automatically handles both unfused and fused ``*_fused_fp16.safetensors`` files, and allows
+    initializing from a ``WeDetectVisionTower`` checkpoint when ``embeddings`` is absent (e.g.,
+    when starting Closed-Set or WeDetect-Uni training from an Open-Vocabulary checkpoint).
+    """
     cfg = WeDetectConfig.from_variant(variant)
     model = WeDetectProposalTower(
-        cfg, dtype=dtype, param_dtype=dtype, fused=fused, rngs=nnx.Rngs(0)
+        cfg,
+        dtype=dtype,
+        param_dtype=dtype,
+        fused=fused,
+        use_mlp_adapter=use_mlp_adapter,
+        num_prompts=num_prompts,
+        rngs=nnx.Rngs(0),
     )
-    flat = load_file(str(safetensors_path))
-    if fused:
-        flat = fold_vision_weights_dict(flat)
+    flat = _read_safetensors_dict(safetensors_path)
+    flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
+
+    # Allow initializing ProposalTower from a VisionTower checkpoint (keep initialized embeddings/adapter).
+    current_flat = _flatten_nnx_state(model)
+    for opt_key, cur_val in current_flat.items():
+        if opt_key not in flat and (
+            opt_key == "embeddings" or opt_key.startswith(("adapter.", "mlp_adapter."))
+        ):
+            flat[opt_key] = cur_val
+    if "embeddings" in flat and flat["embeddings"].shape != current_flat["embeddings"].shape:
+        # Custom num_prompts override: preserve initialized embeddings of requested shape.
+        flat["embeddings"] = current_flat["embeddings"]
+
     _load_flat_into_nnx(model, flat, dtype=dtype)
     return model
 
@@ -451,11 +536,7 @@ def convert_wedetect_checkpoint(
     variant: str,
     is_uni: bool = False,
 ) -> tuple[Path, Path | None]:
-    """Convert one WeDetect / WeDetect-Uni ``.pth`` file into JAX ``.safetensors`` file(s).
-
-    Returns:
-        ``(vision_or_uni_path, text_path_or_none)``.
-    """
+    """Convert one WeDetect / WeDetect-Uni ``.pth`` file into JAX ``.safetensors`` file(s)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sd = load_pth_state_dict(pth_path)

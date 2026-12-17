@@ -5,15 +5,7 @@ import jax.numpy as jnp
 
 
 def _bilinear_interpolate_nhwc(feat: jax.Array, y: jax.Array, x: jax.Array) -> jax.Array:
-    """Exact torchvision C++ bilinear_interpolate semantics on an ``(H, W, C)`` map.
-
-    Args:
-        feat: ``(H, W, C)`` float32 feature map.
-        y, x: Broadcastable float32 coordinate arrays of arbitrary shape ``(...)``.
-
-    Returns:
-        Interpolated features of shape ``(..., C)``.
-    """
+    """Exact torchvision C++ bilinear_interpolate semantics on an ``(H, W, C)`` map."""
     h, w, _ = feat.shape
     h_f = jnp.asarray(h, dtype=jnp.float32)
     w_f = jnp.asarray(w, dtype=jnp.float32)
@@ -62,26 +54,14 @@ def roi_align_nhwc(
     spatial_scale: float = 1.0,
     sampling_ratio: int = -1,
     aligned: bool = False,
-    max_adaptive_grid: int = 16,
+    max_adaptive_grid: int = 32,
 ) -> jax.Array:
     """Static-shape pure JAX RoIAlign for a single image ``(H, W, C)``.
 
-    Reproduces ``torchvision.ops.roi_align`` (including adaptive ``sampling_ratio=-1``
-    and ``aligned=False``) using static shapes compatible with ``@jax.jit`` and
-    ``jax.export``.
-
-    Args:
-        feat: ``(H, W, C)`` feature map.
-        boxes: ``(R, 4)`` xyxy boxes in input pixel coordinates.
-        output_size: Pooled square spatial size (7 in WeDetect-Ref).
-        spatial_scale: Coordinate scale factor (e.g. ``1/8``, ``1/16``, ``1/32``).
-        sampling_ratio: Fixed samples per bin if ``> 0``, or adaptive ``ceil(size / out)``
-            when ``<= 0`` (capped at ``max_adaptive_grid``).
-        aligned: Subtract 0.5 pixel offset if True (False matches WeDetect-Ref).
-        max_adaptive_grid: Static upper bound on adaptive grid taps per axis.
-
-    Returns:
-        Pooled RoI features of shape ``(R, output_size, output_size, C)`` in float32.
+    Reproduces ``torchvision.ops.roi_align`` (both fixed ``sampling_ratio > 0`` via a
+    single vectorized gather+reduce, and adaptive ``sampling_ratio <= 0`` up to
+    ``max_adaptive_grid = 32`` covering ``>1792 px`` boxes on stride-8 maps without
+    clamping).
     """
     feat_f = feat.astype(jnp.float32)
     boxes_f = boxes.astype(jnp.float32)
@@ -101,6 +81,34 @@ def roi_align_nhwc(
 
     bin_size_h = roi_height / float(output_size)  # (R,)
     bin_size_w = roi_width / float(output_size)  # (R,)
+    ph = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
+    pw = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
+
+    if sampling_ratio > 0 and sampling_ratio <= 4:
+        # Fully vectorized single-kernel gather+mean for fixed sampling_ratio (e.g. 2 or 4).
+        sr = float(sampling_ratio)
+        iy = jnp.arange(sampling_ratio, dtype=jnp.float32)
+        ix = jnp.arange(sampling_ratio, dtype=jnp.float32)
+        y_coords = (
+            roi_start_h[:, None, None]
+            + ph[None, :, None] * bin_size_h[:, None, None]
+            + (iy[None, None, :] + 0.5) * (bin_size_h / sr)[:, None, None]
+        )  # (R, P, S)
+        x_coords = (
+            roi_start_w[:, None, None]
+            + pw[None, :, None] * bin_size_w[:, None, None]
+            + (ix[None, None, :] + 0.5) * (bin_size_w / sr)[:, None, None]
+        )  # (R, P, S)
+        yy = jnp.broadcast_to(
+            y_coords[:, :, :, None, None],
+            (boxes_f.shape[0], output_size, sampling_ratio, output_size, sampling_ratio),
+        )
+        xx = jnp.broadcast_to(
+            x_coords[:, None, None, :, :],
+            (boxes_f.shape[0], output_size, sampling_ratio, output_size, sampling_ratio),
+        )
+        sampled = _bilinear_interpolate_nhwc(feat_f, yy, xx)  # (R, P, S, P, S, C)
+        return jnp.mean(sampled, axis=(2, 4))
 
     if sampling_ratio > 0:
         grid_cap = sampling_ratio
@@ -111,13 +119,8 @@ def roi_align_nhwc(
         grid_h = jnp.clip(jnp.ceil(roi_height / float(output_size)), 1.0, float(grid_cap))
         grid_w = jnp.clip(jnp.ceil(roi_width / float(output_size)), 1.0, float(grid_cap))
 
-    ph = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
-    pw = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
-    iy = jnp.arange(grid_cap, dtype=jnp.float32)  # (G,)
-    ix = jnp.arange(grid_cap, dtype=jnp.float32)  # (G,)
-
-    # Shapes:
-    # y_coords: (R, P, G), x_coords: (R, P, G)
+    iy = jnp.arange(grid_cap, dtype=jnp.float32)
+    ix = jnp.arange(grid_cap, dtype=jnp.float32)
     y_coords = (
         roi_start_h[:, None, None]
         + ph[None, :, None] * bin_size_h[:, None, None]
@@ -129,21 +132,20 @@ def roi_align_nhwc(
         + (ix[None, None, :] + 0.5) * (bin_size_w / grid_w)[:, None, None]
     )
 
-    valid_y = iy[None, :] < grid_h[:, None]  # (R, G)
-    valid_x = ix[None, :] < grid_w[:, None]  # (R, G)
+    valid_y = iy[None, :] < grid_h[:, None]
+    valid_x = ix[None, :] < grid_w[:, None]
 
-    # Accumulate over (gy, gx) via jax.lax.fori_loop to avoid materializing (R, P, P, G, G, C).
     r_count = boxes_f.shape[0]
     c_dim = feat_f.shape[-1]
     init_acc = jnp.zeros((r_count, output_size, output_size, c_dim), dtype=jnp.float32)
 
     def _outer_y(gy, acc):
-        y_g = y_coords[:, :, gy][:, :, None]  # (R, P, 1)
-        vy = valid_y[:, gy]  # (R,)
+        y_g = y_coords[:, :, gy][:, :, None]
+        vy = valid_y[:, gy]
 
         def _inner_x(gx, acc_inner):
-            x_g = x_coords[:, :, gx][:, None, :]  # (R, 1, P)
-            vx = valid_x[:, gx]  # (R,)
+            x_g = x_coords[:, :, gx][:, None, :]
+            vx = valid_x[:, gx]
             mask = (vy & vx)[:, None, None, None].astype(jnp.float32)
             yy = jnp.broadcast_to(y_g, (r_count, output_size, output_size))
             xx = jnp.broadcast_to(x_g, (r_count, output_size, output_size))

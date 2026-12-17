@@ -1,5 +1,6 @@
 """Pure Flax NNX YOLO-World detection head, BNContrastiveHead, and DFL box decoding."""
 
+import math
 from collections.abc import Sequence
 
 import flax.nnx as nnx
@@ -9,6 +10,7 @@ from jax.typing import DTypeLike
 
 from wedetect_jax.config import WeDetectConfig
 from wedetect_jax.models.neck import ConvBNAct
+from wedetect_jax.types import DetectorTrainPreds
 
 
 def make_grid_priors(
@@ -68,13 +70,13 @@ class BNContrastiveHead(nnx.Module):
                 rngs=rngs,
             )
         )
-        self.bias = nnx.Param(jnp.zeros((), dtype=param_dtype))
+        self.bias = nnx.Param(jnp.full((), -math.log((1.0 - 0.01) / 0.01), dtype=param_dtype))
         self.logit_scale = nnx.Param(jnp.full((), -1.0, dtype=param_dtype))
 
-    def normalize_visual(self, x: jax.Array) -> jax.Array:
+    def normalize_visual(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
         if self.norm is None:
             return x
-        return self.norm(x)
+        return self.norm(x, use_running_average=use_running_average)
 
     def score_from_visual(
         self,
@@ -82,20 +84,11 @@ class BNContrastiveHead(nnx.Module):
         txt_feats: jax.Array,
         normalize_text: bool = True,
     ) -> jax.Array:
-        """Compute per-class logits from BN-normalized visual features.
-
-        Args:
-            vis_normed: ``(B, H, W, C)`` BN-normalized visual embeddings.
-            txt_feats: ``(K, C)`` or ``(B, K, C)`` text/prompt embeddings.
-            normalize_text: Whether to L2-normalize ``txt_feats`` along ``-1``.
-
-        Returns:
-            Logits of shape ``(B, H, W, K)``.
-        """
+        """Compute per-class logits from BN-normalized visual features."""
         if normalize_text:
             wf = txt_feats.astype(jnp.float32)
-            norm = jnp.linalg.norm(wf, axis=-1, keepdims=True)
-            w = (wf / jnp.maximum(norm, 1e-12)).astype(vis_normed.dtype)
+            inv_norm = jax.lax.rsqrt(jnp.sum(wf * wf, axis=-1, keepdims=True) + 1e-12)
+            w = (wf * inv_norm).astype(vis_normed.dtype)
         else:
             w = txt_feats.astype(vis_normed.dtype)
 
@@ -161,8 +154,10 @@ class HeadBranch(nnx.Module):
             rngs=rngs,
         )
 
-    def __call__(self, x: jax.Array) -> jax.Array:
-        return self.proj(self.conv1(self.conv0(x)))
+    def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
+        h = self.conv0(x, use_running_average=use_running_average)
+        h = self.conv1(h, use_running_average=use_running_average)
+        return self.proj(h)
 
 
 class YOLOWorldHead(nnx.Module):
@@ -234,22 +229,7 @@ class YOLOWorldHead(nnx.Module):
         normalize_text: bool = True,
         return_embeds: bool = False,
     ) -> tuple[jax.Array, ...]:
-        """Decode multi-level neck features into xyxy boxes and sigmoid scores.
-
-        Args:
-            neck_feats: List of 3 NHWC arrays from ``CSPRepBiFPANNeck``.
-            txt_feats: ``(K, C)`` or ``(B, K, C)`` class/prompt embeddings.
-            img_size: Square letterbox input resolution (e.g. 640 or 1280).
-            normalize_text: Whether to L2-normalize ``txt_feats`` inside the head.
-            return_embeds: Also return per-anchor BN-normalized visual embeddings
-                ``(B, N, C)`` (used by WeDetect-Uni / WeDetect-Anything).
-
-        Returns:
-            ``(bboxes, scores)`` or ``(bboxes, scores, embeds)`` where:
-            - ``bboxes``: ``(B, N, 4)`` float32 xyxy in letterbox pixel coordinates.
-            - ``scores``: ``(B, N, K)`` float32 sigmoid confidences.
-            - ``embeds``: ``(B, N, C)`` visual embeddings (if ``return_embeds=True``).
-        """
+        """Decode multi-level neck features into xyxy boxes and sigmoid scores."""
         proj = jnp.arange(self.reg_max, dtype=jnp.float32)
         cls_list = []
         dist_list = []
@@ -259,8 +239,8 @@ class YOLOWorldHead(nnx.Module):
             feat = neck_feats[i]
             b, h, w, _ = feat.shape
 
-            cls_raw = self.cls_preds[i](feat)
-            cls_embed = self.cls_contrasts[i].normalize_visual(cls_raw)
+            cls_raw = self.cls_preds[i](feat, use_running_average=True)
+            cls_embed = self.cls_contrasts[i].normalize_visual(cls_raw, use_running_average=True)
             cls_logit = self.cls_contrasts[i].score_from_visual(
                 cls_embed, txt_feats, normalize_text=normalize_text
             )
@@ -268,14 +248,13 @@ class YOLOWorldHead(nnx.Module):
             if return_embeds:
                 embed_list.append(cls_embed.reshape(b, h * w, self.embed_dims))
 
-            # DFL distribution decoding in float32 for geometric precision.
-            reg = self.reg_preds[i](feat).astype(jnp.float32)
-            reg = reg.reshape(b, h * w, 4, self.reg_max)
+            reg = self.reg_preds[i](feat, use_running_average=True).astype(jnp.float32)
+            reg = reg.reshape(b, h, w, 4, self.reg_max).reshape(b, h * w, 4, self.reg_max)
             reg_dist = jnp.einsum("bnfr,r->bnf", jax.nn.softmax(reg, axis=-1), proj)
             dist_list.append(reg_dist)
 
         scores = jax.nn.sigmoid(jnp.concatenate(cls_list, axis=1).astype(jnp.float32))
-        dist = jnp.concatenate(dist_list, axis=1)  # (B, N, 4)
+        dist = jnp.concatenate(dist_list, axis=1)
 
         points, strides = make_grid_priors(img_size, self.strides, dtype=jnp.float32)
         lt = dist[..., :2] * strides[None, :, :]
@@ -288,3 +267,55 @@ class YOLOWorldHead(nnx.Module):
             embeds = jnp.concatenate(embed_list, axis=1)
             return bboxes, scores, embeds
         return bboxes, scores
+
+    def forward_train(
+        self,
+        neck_feats: list[jax.Array],
+        txt_feats: jax.Array,
+        img_size: int,
+        *,
+        normalize_text: bool = True,
+        use_running_average: bool = False,
+    ) -> DetectorTrainPreds:
+        """Training forward pass returning raw logits, decoded xyxy boxes, and DFL logits."""
+        proj = jnp.arange(self.reg_max, dtype=jnp.float32)
+        cls_list = []
+        dist_list = []
+        dfl_list = []
+
+        for i in range(self.num_levels):
+            feat = neck_feats[i]
+            b, h, w, _ = feat.shape
+
+            cls_raw = self.cls_preds[i](feat, use_running_average=use_running_average)
+            cls_embed = self.cls_contrasts[i].normalize_visual(
+                cls_raw, use_running_average=use_running_average
+            )
+            cls_logit = self.cls_contrasts[i].score_from_visual(
+                cls_embed, txt_feats, normalize_text=normalize_text
+            )
+            cls_list.append(cls_logit.reshape(b, h * w, -1).astype(jnp.float32))
+
+            reg = self.reg_preds[i](feat, use_running_average=use_running_average).astype(
+                jnp.float32
+            )
+            reg = reg.reshape(b, h, w, 4, self.reg_max).reshape(b, h * w, 4, self.reg_max)
+            dfl_list.append(reg)
+            reg_dist = jnp.einsum("bnfr,r->bnf", jax.nn.softmax(reg, axis=-1), proj)
+            dist_list.append(reg_dist)
+
+        cls_logits = jnp.concatenate(cls_list, axis=1)
+        dist = jnp.concatenate(dist_list, axis=1)
+        dfl_logits = jnp.concatenate(dfl_list, axis=1)
+
+        points, strides = make_grid_priors(img_size, self.strides, dtype=jnp.float32)
+        lt = dist[..., :2] * strides[None, :, :]
+        rb = dist[..., 2:] * strides[None, :, :]
+        pred_bboxes = jnp.concatenate([points[None, :, :] - lt, points[None, :, :] + rb], axis=-1)
+        return DetectorTrainPreds(
+            cls_logits=cls_logits,
+            pred_bboxes=pred_bboxes,
+            dfl_logits=dfl_logits,
+            priors_xy=points,
+            strides=strides,
+        )

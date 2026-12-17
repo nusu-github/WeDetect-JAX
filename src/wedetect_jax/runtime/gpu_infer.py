@@ -1,8 +1,10 @@
 """Multi-generation NVIDIA GPU inference runtime (Turing SM 7.5 through Blackwell SM 12.0).
 
 Provides persistent XLA caching, GPU architecture auto-detection (selecting FP16 +
-Turing-chunked attention + W8A8 INT8 on SM 7.5 vs cuDNN FlashAttention + BF16/FP8 on
-SM 8.0+), Qwix FP8 PTQ (deterministic RTN), and calibrated benchmarking utilities.
+Turing-chunked attention + W8A8/W8A16 INT8 on SM 7.5 vs cuDNN FlashAttention + BF16/FP8 on
+SM 8.9+), unified profile quantization ``quantize_for_profile``, Qwix FP8 PTQ (deterministic
+RTN with classifier/norm/embedding exclusion and Qwix 0.1.10 FP16+INT8 bug guard), and
+calibrated benchmarking utilities.
 """
 
 import subprocess
@@ -17,6 +19,18 @@ import jax
 import jax.numpy as jnp
 import qwix
 from jax.typing import DTypeLike
+
+from wedetect_jax.runtime.quantize_int8 import (
+    DEFAULT_REF_QUANT_REGEX,
+    quantize_linears_fp8,
+    quantize_linears_int8,
+)
+
+# Qwix uses slash-or-dot module paths depending on NNX tree traversal; exclude out_proj, embed, norms, convs.
+SAFE_QWIX_PTQ_REGEX: str = (
+    r".*(layers|visual\.blocks|visual/blocks).*(q_proj|k_proj|v_proj|qkv_proj|o_proj|"
+    r"gate_proj|up_proj|gate_up_proj|down_proj|qkv|proj|mlp_fc1|mlp_fc2)$"
+)
 
 
 @dataclass(frozen=True)
@@ -33,14 +47,7 @@ class GPUInferenceProfile:
 
 
 def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
-    """Detect the host NVIDIA GPU Compute Capability and select the optimal runtime profile.
-
-    - **Turing (SM 7.5, e.g. Tesla T4, RTX 2080 Ti)**: No native BF16/FP8 Tensor Cores and no
-      cuDNN FMHA. Uses native FP16 Tensor Cores, fused Conv+BN detectors, pure-StableHLO
-      Q-chunked ViT attention (``turing_chunked``), and W8A8 INT8 Tensor Cores for Ref.
-    - **Ampere (SM 8.0/8.6)**: Native BF16/FP16 + cuDNN FlashAttention + W8A8 INT8.
-    - **Ada / Hopper / Blackwell (SM 8.9+)**: Native FP16/BF16 + cuDNN FlashAttention + FP8/W8A8.
-    """
+    """Detect the host NVIDIA GPU Compute Capability and select the optimal runtime profile."""
     if force_profile == "turing":
         return GPUInferenceProfile(
             name="turing_sm75",
@@ -51,20 +58,31 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
             ref_quant_mode="w8a8",
             allow_cudnn_fmha=False,
         )
+    if force_profile == "turing_w8a16":
+        return GPUInferenceProfile(
+            name="turing_sm75_w8a16",
+            compute_capability=(7, 5),
+            detector_dtype=jnp.float16,
+            ref_dtype=jnp.float16,
+            ref_attn_impl="turing_chunked",
+            ref_quant_mode="w8a16",
+            allow_cudnn_fmha=False,
+        )
     if force_profile == "ampere":
         return GPUInferenceProfile(
             name="ampere_sm80",
             compute_capability=(8, 0),
             detector_dtype=jnp.float16,
-            ref_dtype=jnp.float16,
+            ref_dtype=jnp.bfloat16,
             ref_attn_impl="cudnn",
             ref_quant_mode="w8a8",
             allow_cudnn_fmha=True,
         )
-    if force_profile == "blackwell":
+    if force_profile in ("hopper", "blackwell"):
+        cc_val = (9, 0) if force_profile == "hopper" else (12, 0)
         return GPUInferenceProfile(
-            name="blackwell_sm120",
-            compute_capability=(12, 0),
+            name=f"{force_profile}_sm{cc_val[0]}{cc_val[1]}",
+            compute_capability=cc_val,
             detector_dtype=jnp.float16,
             ref_dtype=jnp.bfloat16,
             ref_attn_impl="cudnn",
@@ -85,6 +103,16 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
     except Exception:
         pass
 
+    if cc == (0, 0) or jax.default_backend() == "cpu":
+        return GPUInferenceProfile(
+            name="cpu_fp32",
+            compute_capability=(0, 0),
+            detector_dtype=jnp.float32,
+            ref_dtype=jnp.float32,
+            ref_attn_impl="xla",
+            ref_quant_mode="none",
+            allow_cudnn_fmha=False,
+        )
     if cc < (8, 0):
         return GPUInferenceProfile(
             name=f"turing_sm{cc[0]}{cc[1]}",
@@ -100,7 +128,7 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
             name=f"ampere_sm{cc[0]}{cc[1]}",
             compute_capability=cc,
             detector_dtype=jnp.float16,
-            ref_dtype=jnp.float16,
+            ref_dtype=jnp.bfloat16,
             ref_attn_impl="cudnn",
             ref_quant_mode="w8a8",
             allow_cudnn_fmha=True,
@@ -116,7 +144,9 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
     )
 
 
-def enable_xla_persistent_cache(cache_dir: str | Path = "/content/wedetect-jax/.jax_cache") -> Path:
+def enable_xla_persistent_cache(
+    cache_dir: str | Path = "/content/wedetect-jax/.jax_cache",
+) -> Path:
     """Enable persistent XLA compilation caching for sub-second cold restarts."""
     path = Path(cache_dir)
     path.mkdir(parents=True, exist_ok=True)
@@ -126,19 +156,34 @@ def enable_xla_persistent_cache(cache_dir: str | Path = "/content/wedetect-jax/.
     return path
 
 
+def _has_float16_params(module: nnx.Module) -> bool:
+    for _, leaf in nnx.to_flat_state(nnx.state(module)):
+        arr = jnp.asarray(leaf)
+        if arr.dtype == jnp.float16:
+            return True
+    return False
+
+
 def apply_qwix_fp8_ptq(
     module: nnx.Module,
     sample_args: tuple[Any, ...],
     sample_kwargs: dict[str, Any] | None = None,
-    module_path_regex: str = ".*",
+    module_path_regex: str = SAFE_QWIX_PTQ_REGEX,
     weight_qtype: str = "float8_e4m3fn",
     act_qtype: str | None = "float8_e4m3fn",
 ) -> nnx.Module:
-    """Apply deterministic RTN FP8/INT8 PTQ to a Flax NNX module via Qwix.
+    """Apply deterministic RTN FP8 PTQ via Qwix, excluding ``out_proj``/norms/embeddings.
 
-    Follows late-2026 Qwix inference rules: always deterministic RTN (never Stochastic
-    Rounding) during inference.
+    Guards against Qwix 0.1.10's ``float16 + int8`` zeroing bug by automatically routing
+    ``int8`` requests on ``float16`` models to ``quantize_linears_int8``.
     """
+    if "int8" in weight_qtype and _has_float16_params(module):
+        mode = "w8a8" if act_qtype and "int8" in act_qtype else "w8a16"
+        quantize_linears_int8(
+            module, include_regex=DEFAULT_REF_QUANT_REGEX, mode=mode, out_dtype=jnp.float16
+        )
+        return module
+
     rules = [
         qwix.QuantizationRule(
             module_path=module_path_regex,
@@ -148,6 +193,41 @@ def apply_qwix_fp8_ptq(
     ]
     provider = qwix.PtqProvider(rules)
     return qwix.quantize_model(module, provider, *sample_args, **(sample_kwargs or {}))
+
+
+def quantize_for_profile(
+    module: nnx.Module,
+    profile: GPUInferenceProfile | str | None = None,
+    *,
+    quant_mode: str | None = None,
+    include_regex: str = DEFAULT_REF_QUANT_REGEX,
+) -> tuple[nnx.Module, int]:
+    """Deterministically quantize a ``WeDetectRefModel`` in-place for the target GPU profile.
+
+    Returns:
+        ``(module, num_quantized_layers)``.
+    """
+    prof = detect_gpu_profile(profile) if (profile is None or isinstance(profile, str)) else profile
+    mode = (quant_mode or prof.ref_quant_mode).lower()
+    if mode in ("none", "bf16", "fp16", "fp32", ""):
+        return module, 0
+    if mode in ("w8a8", "w8a16"):
+        n = quantize_linears_int8(
+            module, include_regex=include_regex, mode=mode, out_dtype=prof.ref_dtype
+        )
+        return module, n
+    if mode == "fp8":
+        if prof.compute_capability != (0, 0) and prof.compute_capability < (8, 9):
+            # Fallback to W8A8 INT8 Tensor Cores on < SM 8.9 where FP8 Tensor Cores don't exist.
+            n = quantize_linears_int8(
+                module, include_regex=include_regex, mode="w8a8", out_dtype=prof.ref_dtype
+            )
+            return module, n
+        n = quantize_linears_fp8(
+            module, include_regex=include_regex, out_dtype=prof.ref_dtype, act_fp8=True
+        )
+        return module, n
+    raise ValueError(f"Unsupported quant_mode: {mode!r}")
 
 
 def benchmark_jax_fn(

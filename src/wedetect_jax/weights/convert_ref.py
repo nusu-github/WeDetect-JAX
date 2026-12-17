@@ -1,17 +1,99 @@
-"""Convert HuggingFace WeDetect-Ref (Qwen3-VL 2B / 4B) Safetensors to JAX NNX Safetensors."""
+"""Convert and load WeDetect-Ref (Qwen3-VL 2B / 4B) checkpoints across all 4 Safetensors schemas.
+
+Supports direct zero-overhead loading of:
+  1. Unfused BF16/FP16/FP32 (``layers.*.q_proj.kernel``)
+  2. Fused QKV + GateUp FP16/BF16/FP32 (``layers.*.qkv_proj.kernel``)
+  3. INT8 W8A8 / W8A16 ``QuantizedLinear`` (``*.w_q`` + ``*.w_scale``)
+  4. Qwix / NNX FP8 ``FP8Linear`` (``*.kernel.array.qvalue`` + ``*.kernel.array.scale``)
+"""
 
 import json
+import struct
+from dataclasses import replace
 from pathlib import Path
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 from jax.typing import DTypeLike
 from safetensors import safe_open
 
 from wedetect_jax.config import Qwen3VLRefConfig
 from wedetect_jax.models.qwen3_vl_ref import AttnImpl, WeDetectRefModel
+from wedetect_jax.runtime.quantize_int8 import FP8Linear, QuantizedLinear
+
+_SAFETENSORS_DTYPE_MAP: dict[str, jnp.dtype] = {
+    "BF16": jnp.dtype(jnp.bfloat16),
+    "F16": jnp.dtype(jnp.float16),
+    "F32": jnp.dtype(jnp.float32),
+}
+
+_NP_VIEW_DTYPE_MAP: dict[str, np.dtype] = {
+    "F64": np.dtype("<f8"),
+    "F32": np.dtype("<f4"),
+    "F16": np.dtype("<f2"),
+    "BF16": np.dtype(ml_dtypes.bfloat16),
+    "F8_E4M3": np.dtype(ml_dtypes.float8_e4m3fn),
+    "F8_E5M2": np.dtype(ml_dtypes.float8_e5m2),
+    "I64": np.dtype("<i8"),
+    "I32": np.dtype("<i4"),
+    "I16": np.dtype("<i2"),
+    "I8": np.dtype("i1"),
+    "U8": np.dtype("u1"),
+    "BOOL": np.dtype("?"),
+}
+
+
+class _MmapSafetensors:
+    """Zero-copy mmap Safetensors reader supporting ``BF16`` and ``F8_E4M3`` via ``ml_dtypes``."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        with open(self.path, "rb") as fp:
+            hdr_bytes = fp.read(8)
+            if len(hdr_bytes) != 8:
+                raise ValueError(f"Truncated safetensors header in {self.path}")
+            (hdr_len,) = struct.unpack("<Q", hdr_bytes)
+            raw_hdr = json.loads(fp.read(hdr_len))
+        self.data_start = 8 + hdr_len
+        self.tensors_meta: dict[str, dict[str, list[int] | str]] = {
+            k: v for k, v in raw_hdr.items() if k != "__metadata__"
+        }
+        self._mm = np.memmap(self.path, dtype=np.uint8, mode="r")
+
+    def keys(self) -> set[str]:
+        return set(self.tensors_meta.keys())
+
+    def get_dtype_str(self, key: str) -> str:
+        return str(self.tensors_meta[key]["dtype"])
+
+    def get_tensor(self, key: str) -> jax.Array:
+        info = self.tensors_meta[key]
+        dt_str = str(info["dtype"])
+        if dt_str not in _NP_VIEW_DTYPE_MAP:
+            raise ValueError(f"Unsupported safetensors dtype {dt_str!r} for key {key!r}")
+        offsets = info["data_offsets"]
+        assert isinstance(offsets, list)
+        shape = info["shape"]
+        assert isinstance(shape, list)
+        b0, b1 = offsets[0], offsets[1]
+        view = self._mm[self.data_start + b0 : self.data_start + b1].view(
+            _NP_VIEW_DTYPE_MAP[dt_str]
+        )
+        return jnp.asarray(view.reshape(tuple(shape)))
+
+    def close(self) -> None:
+        mm_obj = getattr(self._mm, "_mmap", None)
+        if mm_obj is not None:
+            mm_obj.close()
+
+    def __enter__(self) -> "_MmapSafetensors":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def _load_sharded_hf_safetensors(model_dir: Path) -> dict[str, np.ndarray]:
@@ -27,7 +109,7 @@ def _load_sharded_hf_safetensors(model_dir: Path) -> dict[str, np.ndarray]:
 
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="flax", device="cpu") as f:
-            for k in f.keys():  # noqa: SIM118 - safe_open is not directly iterable
+            for k in f.keys():  # noqa: SIM118
                 tensors[k] = np.asarray(f.get_tensor(k))
     return tensors
 
@@ -43,15 +125,10 @@ def _ct2d(w: np.ndarray) -> np.ndarray:
 
 
 def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> dict[str, np.ndarray]:
-    """Directly map HuggingFace WeDetect-Ref weight keys to Flax NNX flat-state keys.
-
-    Mapping directly in NumPy avoids instantiating extra GPU memory during conversion
-    and preserves native ``bfloat16`` storage (~4.5 GB for 2B, ~8.8 GB for 4B).
-    """
+    """Directly map HuggingFace WeDetect-Ref weight keys to Flax NNX flat-state keys."""
     out: dict[str, np.ndarray] = {}
 
     # 1. Vision encoder
-    # patch_embed.proj.weight: (D, 3, 2, 16, 16) -> (1536, D)
     pe_w = hf["model.visual.patch_embed.proj.weight"]
     out["visual.patch_embed.kernel"] = np.ascontiguousarray(pe_w.reshape(pe_w.shape[0], -1).T)
     out["visual.patch_embed.bias"] = np.ascontiguousarray(hf["model.visual.patch_embed.proj.bias"])
@@ -73,8 +150,7 @@ def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> di
         out[f"{jp}.mlp_fc2.kernel"] = _lin(hf[f"{hp}.mlp.linear_fc2.weight"])
         out[f"{jp}.mlp_fc2.bias"] = np.ascontiguousarray(hf[f"{hp}.mlp.linear_fc2.bias"])
 
-    # Main vision merger + deepstack mergers
-    def _map_merger(hp: str, jp: str):
+    def _map_merger(hp: str, jp: str) -> None:
         out[f"{jp}.norm.scale"] = np.ascontiguousarray(hf[f"{hp}.norm.weight"])
         out[f"{jp}.norm.bias"] = np.ascontiguousarray(hf[f"{hp}.norm.bias"])
         out[f"{jp}.fc1.kernel"] = _lin(hf[f"{hp}.linear_fc1.weight"])
@@ -89,11 +165,14 @@ def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> di
             f"visual.deepstack_mergers.{idx}",
         )
 
-    # 2. Language decoder
-    out["embed_tokens.embedding"] = np.ascontiguousarray(
-        hf["model.language_model.embed_tokens.weight"]
-    )
+    # 2. Language decoder (+ optional untied lm_head)
+    emb_w = hf["model.language_model.embed_tokens.weight"]
+    out["embed_tokens.embedding"] = np.ascontiguousarray(emb_w)
     out["norm.weight"] = np.ascontiguousarray(hf["model.language_model.norm.weight"])
+    if "lm_head.weight" in hf and (
+        not cfg.text.tie_word_embeddings or not np.array_equal(hf["lm_head.weight"], emb_w)
+    ):
+        out["lm_head.kernel"] = _lin(hf["lm_head.weight"])
 
     for i in range(cfg.text.num_hidden_layers):
         hp = f"model.language_model.layers.{i}"
@@ -135,7 +214,6 @@ def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> di
 
     out["out_proj.kernel"] = _lin(hf["out_proj.weight"])
     out["out_proj.bias"] = np.ascontiguousarray(hf["out_proj.bias"])
-
     return out
 
 
@@ -146,7 +224,6 @@ def convert_ref_checkpoint(hf_dir: str | Path, out_path: str | Path, variant: st
     jax_weights = _to_jax_dict_from_hf(hf, cfg)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    # safetensors.flax natively supports ml_dtypes.bfloat16!
     from safetensors.flax import save_file as save_flax_file
 
     save_flax_file(
@@ -156,62 +233,210 @@ def convert_ref_checkpoint(hf_dir: str | Path, out_path: str | Path, variant: st
     return out
 
 
+def _install_quantized_placeholders(
+    module: nnx.Module,
+    int8_prefixes: set[str],
+    fp8_prefixes: dict[str, jnp.dtype],
+    out_dtype: jnp.dtype,
+    int8_mode: str,
+) -> None:
+    """Replace abstract ``nnx.Linear`` submodules matching quantized checkpoint keys."""
+    if not int8_prefixes and not fp8_prefixes:
+        return
+
+    def _walk(obj: nnx.Module | nnx.List, prefix: str) -> None:
+        if isinstance(obj, nnx.List):
+            for idx in range(len(obj)):
+                child = obj[idx]
+                cpath = f"{prefix}.{idx}" if prefix else str(idx)
+                if isinstance(child, nnx.Linear) and cpath in int8_prefixes:
+                    in_f, out_f = child.kernel[...].shape
+                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
+                    obj[idx] = QuantizedLinear(
+                        w_q=jnp.zeros((in_f, out_f), dtype=jnp.int8),
+                        w_scale=jnp.ones((1, out_f), dtype=jnp.float32),
+                        bias=b,
+                        mode=int8_mode,
+                        out_dtype=out_dtype,
+                    )
+                elif isinstance(child, nnx.Linear) and cpath in fp8_prefixes:
+                    in_f, out_f = child.kernel[...].shape
+                    sc_dt = fp8_prefixes[cpath]
+                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
+                    obj[idx] = FP8Linear(
+                        qvalue=jnp.zeros((in_f, out_f), dtype=jnp.float8_e4m3fn),
+                        scale=jnp.ones((1, out_f), dtype=sc_dt),
+                        bias=b,
+                        out_dtype=out_dtype,
+                    )
+                elif isinstance(child, (nnx.Module, nnx.List)):
+                    _walk(child, cpath)
+            return
+
+        if isinstance(obj, nnx.Module):
+            for attr, child in list(vars(obj).items()):
+                if attr.startswith("_"):
+                    continue
+                cpath = f"{prefix}.{attr}" if prefix else attr
+                if isinstance(child, nnx.Linear) and cpath in int8_prefixes:
+                    in_f, out_f = child.kernel[...].shape
+                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
+                    setattr(
+                        obj,
+                        attr,
+                        QuantizedLinear(
+                            w_q=jnp.zeros((in_f, out_f), dtype=jnp.int8),
+                            w_scale=jnp.ones((1, out_f), dtype=jnp.float32),
+                            bias=b,
+                            mode=int8_mode,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif isinstance(child, nnx.Linear) and cpath in fp8_prefixes:
+                    in_f, out_f = child.kernel[...].shape
+                    sc_dt = fp8_prefixes[cpath]
+                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
+                    setattr(
+                        obj,
+                        attr,
+                        FP8Linear(
+                            qvalue=jnp.zeros((in_f, out_f), dtype=jnp.float8_e4m3fn),
+                            scale=jnp.ones((1, out_f), dtype=sc_dt),
+                            bias=b,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif isinstance(child, (nnx.Module, nnx.List)):
+                    _walk(child, cpath)
+
+    _walk(module, "")
+
+
 def load_ref_safetensors(
-    variant: str,
+    variant: str | Qwen3VLRefConfig,
     safetensors_path: str | Path,
-    dtype: DTypeLike = jnp.bfloat16,
+    dtype: DTypeLike | None = None,
     attn_impl: AttnImpl = "cudnn",
-    fused_proj: bool = False,
+    fused_proj: bool | None = None,
     prune_last_layer: bool = True,
-    roi_sampling_ratio: int = 2,
+    roi_sampling_ratio: int = 4,
+    use_scan: bool = False,
+    int8_mode: str = "w8a8",
 ) -> WeDetectRefModel:
-    """Instantiate ``WeDetectRefModel`` abstractly and populate directly from JAX safetensors.
+    """Instantiate ``WeDetectRefModel`` and auto-load any of the 4 Safetensors formats.
 
-    When ``fused_proj=True``, automatically concatenates unfused ``q_proj/k_proj/v_proj``
-    -> ``qkv_proj`` and ``gate_proj/up_proj`` -> ``gate_up_proj`` if the checkpoint is unfused,
-    or loads fused keys directly if present.
+    Auto-detects:
+      - Unfused vs fused QKV / Gate+Up projections (and fuses or splits on the fly if
+        ``fused_proj`` is explicitly specified for float checkpoints).
+      - ``QuantizedLinear`` INT8 (``*.w_q`` / ``*.w_scale``) and ``FP8Linear`` FP8
+        (``*.kernel.array.qvalue`` / ``*.kernel.array.scale``) weights.
+      - Untied ``lm_head.kernel`` if present in the checkpoint.
     """
-    cfg = Qwen3VLRefConfig.from_variant(variant)
-    # Use nnx.eval_shape to avoid allocating random weights before loading (saves ~9GB peak!).
-    abs_model = nnx.eval_shape(
-        lambda: WeDetectRefModel(
-            cfg,
-            dtype=dtype,
-            param_dtype=dtype,
-            attn_impl=attn_impl,
-            roi_sampling_ratio=roi_sampling_ratio,
-            fused_proj=fused_proj,
-            prune_last_layer=prune_last_layer,
-            rngs=nnx.Rngs(0),
-        )
+    cfg = (
+        variant if isinstance(variant, Qwen3VLRefConfig) else Qwen3VLRefConfig.from_variant(variant)
     )
-    graphdef, abs_state = nnx.split(abs_model)
-    flat_abs = list(nnx.to_flat_state(abs_state))
 
-    loaded_items = []
-    with safe_open(str(safetensors_path), framework="flax", device="cpu") as f:
-        avail_keys = set(f.keys())
+    with _MmapSafetensors(safetensors_path) as f:
+        avail_keys = f.keys()
+
+        if "lm_head.kernel" in avail_keys and cfg.text.tie_word_embeddings:
+            cfg = replace(cfg, text=replace(cfg.text, tie_word_embeddings=False))
+
+        ckpt_is_fused = any(".qkv_proj." in k for k in avail_keys)
+        int8_prefixes = {k[: -len(".w_q")] for k in avail_keys if k.endswith(".w_q")}
+        fp8_prefixes: dict[str, jnp.dtype] = {}
+        for k in avail_keys:
+            if k.endswith(".kernel.array.qvalue"):
+                pref = k[: -len(".kernel.array.qvalue")]
+                sc_key = f"{pref}.kernel.array.scale"
+                sc_st_dt = f.get_dtype_str(sc_key)
+                fp8_prefixes[pref] = _SAFETENSORS_DTYPE_MAP.get(sc_st_dt, jnp.dtype(jnp.bfloat16))
+
+        is_quantized = bool(int8_prefixes or fp8_prefixes)
+        if fused_proj is None or (is_quantized and fused_proj != ckpt_is_fused):
+            resolved_fused = ckpt_is_fused
+        else:
+            resolved_fused = fused_proj
+
+        if dtype is None:
+            st_dt = f.get_dtype_str("norm.weight")
+            resolved_dtype = _SAFETENSORS_DTYPE_MAP.get(st_dt, jnp.dtype(jnp.bfloat16))
+        else:
+            resolved_dtype = jnp.dtype(dtype)
+
+        def _build_abstract() -> WeDetectRefModel:
+            m = WeDetectRefModel(
+                cfg,
+                dtype=resolved_dtype,
+                param_dtype=resolved_dtype,
+                attn_impl=attn_impl,
+                roi_sampling_ratio=roi_sampling_ratio,
+                fused_proj=resolved_fused,
+                prune_last_layer=prune_last_layer,
+                use_scan=use_scan,
+                rngs=nnx.Rngs(0),
+            )
+            _install_quantized_placeholders(
+                m,
+                int8_prefixes=int8_prefixes,
+                fp8_prefixes=fp8_prefixes,
+                out_dtype=resolved_dtype,
+                int8_mode=int8_mode,
+            )
+            return m
+
+        abs_model = nnx.eval_shape(_build_abstract)
+        graphdef, abs_state = nnx.split(abs_model)
+        flat_abs = list(nnx.to_flat_state(abs_state))
+
+        q_dim = cfg.text.num_attention_heads * cfg.text.head_dim
+        kv_dim = cfg.text.num_key_value_heads * cfg.text.head_dim
+        inter_dim = cfg.text.intermediate_size
+
+        loaded_items = []
         for path, leaf in flat_abs:
             key = ".".join(str(p) for p in path)
             if key in avail_keys:
                 val = jax.device_put(f.get_tensor(key))
-            elif fused_proj and key.endswith(".qkv_proj.kernel"):
+            elif resolved_fused and key.endswith(".qkv_proj.kernel"):
                 pref = key[: -len(".qkv_proj.kernel")]
                 q = f.get_tensor(f"{pref}.q_proj.kernel")
                 k = f.get_tensor(f"{pref}.k_proj.kernel")
                 v = f.get_tensor(f"{pref}.v_proj.kernel")
                 val = jax.device_put(jnp.concatenate([q, k, v], axis=-1))
-            elif fused_proj and key.endswith(".gate_up_proj.kernel"):
+            elif resolved_fused and key.endswith(".gate_up_proj.kernel"):
                 pref = key[: -len(".gate_up_proj.kernel")]
                 g = f.get_tensor(f"{pref}.gate_proj.kernel")
                 u = f.get_tensor(f"{pref}.up_proj.kernel")
                 val = jax.device_put(jnp.concatenate([g, u], axis=-1))
+            elif not resolved_fused and key.endswith(
+                (".q_proj.kernel", ".k_proj.kernel", ".v_proj.kernel")
+            ):
+                pref, proj_name, _ = key.rsplit(".", 2)
+                qkv = f.get_tensor(f"{pref}.qkv_proj.kernel")
+                if proj_name == "q_proj":
+                    sl = qkv[..., :q_dim]
+                elif proj_name == "k_proj":
+                    sl = qkv[..., q_dim : q_dim + kv_dim]
+                else:
+                    sl = qkv[..., q_dim + kv_dim :]
+                val = jax.device_put(sl)
+            elif not resolved_fused and key.endswith((".gate_proj.kernel", ".up_proj.kernel")):
+                pref, proj_name, _ = key.rsplit(".", 2)
+                gu = f.get_tensor(f"{pref}.gate_up_proj.kernel")
+                sl = gu[..., :inter_dim] if proj_name == "gate_proj" else gu[..., inter_dim:]
+                val = jax.device_put(sl)
             else:
                 raise KeyError(f"Missing key {key!r} in {safetensors_path}")
 
-            if val.dtype != dtype:
-                val = val.astype(dtype)
-            assert val.shape == leaf.shape, f"Shape mismatch for {key}: {val.shape} vs {leaf.shape}"
+            if (
+                jnp.issubdtype(leaf.dtype, jnp.floating)
+                and leaf.dtype != jnp.float8_e4m3fn
+                and val.dtype != leaf.dtype
+            ):
+                val = val.astype(leaf.dtype)
+            if val.shape != leaf.shape:
+                raise ValueError(f"Shape mismatch for {key}: {val.shape} vs {leaf.shape}")
             loaded_items.append((path, val))
 
     state = nnx.from_flat_state(loaded_items)

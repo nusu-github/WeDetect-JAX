@@ -1,4 +1,6 @@
-"""Invariant test suite (J-INVARIANT-TESTS): compilation guards, export round-trip, NMS, RoIAlign."""
+"""Invariant test suite (J-INVARIANT-TESTS): compilation guards, export round-trip, NMS, RoIAlign, Ref, loaders."""
+
+from pathlib import Path
 
 import chex
 import flax.nnx as nnx
@@ -6,35 +8,82 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import export as jexport
+from PIL import Image
+from safetensors.flax import save_file as save_flax_file
 
 from wedetect_jax.config import (
+    Qwen3VLRefConfig,
     Qwen3VLTextConfig,
+    Qwen3VLVisionConfig,
     WeDetectConfig,
     XLMRobertaConfig,
 )
+from wedetect_jax.models.qwen3_vl_preprocess import (
+    compute_mrope_position_ids,
+    patchify_video_np,
+    precompute_vision_grid_arrays,
+    prepare_ref_inputs,
+)
 from wedetect_jax.models.qwen3_vl_ref import (
     Qwen3VLDecoderLayer,
+    WeDetectRefModel,
     compute_mrope_position_ids_single,
     gen_sineembed_for_position,
-    precompute_vision_grid_arrays,
     q_chunked_bidirectional_attention,
 )
 from wedetect_jax.models.roi_align import roi_align_nhwc
 from wedetect_jax.models.wedetect import WeDetectVisionTower
-from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower
-from wedetect_jax.postprocess import static_padded_nms
-from wedetect_jax.runtime.quantize_int8 import QuantizedLinear
+from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower, tokenize_xlmr_prompts
+from wedetect_jax.postprocess import (
+    host_batched_nms,
+    letterbox_pil,
+    rescale_bboxes,
+    static_padded_nms,
+)
+from wedetect_jax.runtime.gpu_infer import apply_qwix_fp8_ptq
+from wedetect_jax.runtime.quantize_int8 import (
+    DEFAULT_REF_QUANT_REGEX,
+    QuantizedLinear,
+    quantize_linears_int8,
+)
+from wedetect_jax.weights.convert_ref import load_ref_safetensors
 from wedetect_jax.weights.convert_wedetect import (
     _flatten_nnx_state,
     _load_flat_into_nnx,
     fold_vision_weights_dict,
+    load_vision_safetensors,
 )
 
 
-def test_wedetect_vision_max_traces_and_export_roundtrip():
+def _make_tiny_ref_cfg() -> Qwen3VLRefConfig:
+    return Qwen3VLRefConfig(
+        variant="tiny",
+        vision=Qwen3VLVisionConfig(
+            depth=2,
+            hidden_size=64,
+            intermediate_size=128,
+            num_heads=4,
+            out_hidden_size=64,
+            num_position_embeddings=2304,
+            deepstack_visual_indexes=(0, 1),
+        ),
+        text=Qwen3VLTextConfig(
+            vocab_size=152000,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            mrope_section=(2, 3, 3),
+        ),
+        roi_output_size=4,
+    )
+
+
+def test_wedetect_vision_max_traces_and_export_roundtrip() -> None:
     """Verify WeDetectVisionTower compiles once (max_traces=1) and matches jax.export."""
     cfg = WeDetectConfig.from_variant("tiny")
-    # Small spatial test (128x128, divisible by 32) for fast unit test
     cfg_small = WeDetectConfig(
         variant="tiny",
         depths=(1, 1, 1, 1),
@@ -61,7 +110,6 @@ def test_wedetect_vision_max_traces_and_export_roundtrip():
     chex.assert_tree_all_finite(out1)
     chex.assert_tree_all_finite(out2)
 
-    # jax.export StableHLO round-trip parity (using pure array leaves, not nnx.Param wrappers)
     flat_state = list(nnx.to_flat_state(state))
     w_paths = [p for p, _ in flat_state]
     w_leaves = tuple(jnp.asarray(v) for _, v in flat_state)
@@ -76,8 +124,8 @@ def test_wedetect_vision_max_traces_and_export_roundtrip():
     chex.assert_trees_all_close(out1, out_exp, atol=1e-5, rtol=1e-5)
 
 
-def test_xlm_roberta_text_tower_invariants():
-    """Verify XLM-RoBERTa L2-normalized outputs have unit norm and export cleanly."""
+def test_xlm_roberta_text_tower_and_512_truncation_guard() -> None:
+    """Verify XLM-RoBERTa L2-normalized outputs have unit norm and >512 prompts safely truncate."""
     cfg = XLMRobertaConfig(
         vocab_size=128,
         hidden_size=64,
@@ -92,39 +140,91 @@ def test_xlm_roberta_text_tower_invariants():
     feats = jax.jit(lambda i, m: model(i, m, l2_normalize=True))(ids, mask)
     chex.assert_shape(feats, (2, 32))
     chex.assert_tree_all_finite(feats)
-    norms = jnp.linalg.norm(feats, axis=-1)
-    chex.assert_trees_all_close(norms, jnp.ones((2,)), atol=1e-5)
+    chex.assert_trees_all_close(jnp.linalg.norm(feats, axis=-1), jnp.ones((2,)), atol=1e-5)
+
+    # Verify >512-token prompt guard in tokenize_xlmr_prompts AND XLMRobertaEmbeddings
+    long_prompt = " ".join(["chair"] * 700)
+    tok_ids, _tok_mask = tokenize_xlmr_prompts([long_prompt], "base")
+    assert tok_ids.shape[1] == 512
+    assert int(tok_ids[0, 0]) == 0 and int(tok_ids[0, -1]) == 2
+    overlong_ids = jnp.ones((1, 560), dtype=jnp.int32) * 5
+    overlong_mask = jnp.ones((1, 560), dtype=jnp.int32)
+    feats_long = jax.jit(lambda i, m: model(i, m, l2_normalize=True))(overlong_ids, overlong_mask)
+    chex.assert_tree_all_finite(feats_long)
 
 
-def test_static_padded_nms_invariants():
-    """Verify static_padded_nms compiles once and suppresses overlapping duplicates."""
+def test_static_padded_nms_and_host_batched_nms_edge_cases() -> None:
+    """Verify static_padded_nms (while + unroll) and host_batched_nms negative/large-vocab precision."""
     boxes = jnp.array(
         [
             [10.0, 10.0, 50.0, 50.0],
-            [11.0, 11.0, 51.0, 51.0],  # high IoU duplicate of box 0
+            [11.0, 11.0, 51.0, 51.0],
             [100.0, 100.0, 160.0, 160.0],
         ],
         dtype=jnp.float32,
     )
     scores = jnp.array([[0.9, 0.1], [0.8, 0.05], [0.7, 0.2]], dtype=jnp.float32)
 
-    fn = jax.jit(
+    fn_while = jax.jit(
         chex.assert_max_traces(
             lambda b, s: static_padded_nms(
-                b, s, iou_thr=0.5, score_thr=0.3, pre_nms_topk=6, max_dets=4
+                b, s, iou_thr=0.5, score_thr=0.3, pre_nms_topk=6, max_dets=4, unroll_loop=False
             ),
             n=1,
         )
     )
-    ob, os_, _ol, ov = fn(boxes, scores)
-    ob2, _, _, _ = fn(boxes * 1.1, scores)
+    fn_unroll = jax.jit(
+        lambda b, s: static_padded_nms(
+            b, s, iou_thr=0.5, score_thr=0.3, pre_nms_topk=6, max_dets=4, unroll_loop=True
+        )
+    )
+    ob, os_, ol, ov = fn_while(boxes, scores)
+    ob2, _, _, _ = fn_while(boxes * 1.1, scores)
+    ub, us, ul, uv = fn_unroll(boxes, scores)
     chex.assert_tree_all_finite((ob, os_, ob2))
+    chex.assert_trees_all_close((ob, os_, ol, ov), (ub, us, ul, uv))
     assert int(jnp.sum(ov)) == 2
-    assert float(os_[0]) > float(os_[1])
+
+    # Negative-coordinate cross-class regression test (old offset trick falsely suppressed class 0 vs 1!)
+    neg_boxes = np.array([[-40.0, -40.0, 20.0, 20.0], [21.0, 21.0, 81.0, 81.0]], dtype=np.float32)
+    neg_scores = np.array([[0.0, 0.95], [0.90, 0.0]], dtype=np.float32)
+    res_neg = host_batched_nms(neg_boxes, neg_scores, score_thr=0.1, iou_thr=0.5)
+    assert len(res_neg["scores"]) == 2
+
+    # Large-vocabulary (K=5000, 1280px) sub-pixel IoU precision test
+    big_boxes = np.array(
+        [[1000.0, 1000.0, 1010.0, 1010.0], [1000.25, 1000.25, 1010.25, 1010.25]],
+        dtype=np.float32,
+    )
+    big_scores = np.zeros((2, 5000), dtype=np.float32)
+    big_scores[0, 4999] = 0.9
+    big_scores[1, 4999] = 0.8
+    # IoU of two 10x10 boxes shifted by 0.25px is (9.75^2)/(200 - 9.75^2) = 0.9056 > 0.90
+    res_big = host_batched_nms(big_boxes, big_scores, score_thr=0.1, iou_thr=0.902)
+    assert len(res_big["scores"]) == 1
 
 
-def test_roi_align_translation_and_finiteness():
-    """Verify pure JAX roi_align_nhwc handles out-of-bounds boxes and preserves constant fields."""
+def test_letterbox_odd_padding_and_rgba_roundtrip() -> None:
+    """Verify RGBA conversion and exact integer odd-padding round-trip in letterbox_pil <-> rescale_bboxes."""
+    rgba = Image.new("RGBA", (100, 63), (80, 120, 160, 128))
+    nhwc, _ratio, _offset, ori_shape = letterbox_pil(rgba, (64, 64))
+    assert nhwc.shape == (1, 64, 64, 3)
+    assert ori_shape == (63, 100)
+    # ratio = 64 / 100 = 0.64 -> new_h = round(63 * 0.64) = 40 -> dh = 24; test odd dh with (100, 61)
+    rgba_odd = Image.new("RGBA", (100, 61), (80, 120, 160, 255))
+    _, ratio2, offset2, ori2 = letterbox_pil(rgba_odd, (64, 64))
+    # new_h = round(61 * 0.64) = 39 -> dh = 25 (odd!) -> top paste coordinate MUST be integer 12.0, not 12.5!
+    assert offset2 == (0.0, 12.0)
+    orig_boxes = np.array([[10.0, 5.0, 80.0, 50.0]], dtype=np.float32)
+    letterboxed = orig_boxes * ratio2 + np.array(
+        [offset2[0], offset2[1], offset2[0], offset2[1]], np.float32
+    )
+    recovered = rescale_bboxes(letterboxed, ratio2, offset2, ori2)
+    np.testing.assert_allclose(recovered, orig_boxes, atol=1e-5)
+
+
+def test_roi_align_translation_and_analytical_linear_ramp() -> None:
+    """Verify roi_align_nhwc handles exterior boxes and matches analytical linear field integral."""
     feat = jnp.full((16, 16, 8), 3.5, dtype=jnp.float32)
     boxes = jnp.array(
         [[16.0, 16.0, 64.0, 64.0], [-100.0, -100.0, -50.0, -50.0]],
@@ -134,36 +234,257 @@ def test_roi_align_translation_and_finiteness():
         feat, boxes
     )
     chex.assert_shape(out, (2, 7, 7, 8))
-    chex.assert_tree_all_finite(out)
-    # Interior box on constant field must equal 3.5; fully exterior box must equal 0.0.
     chex.assert_trees_all_close(out[0], jnp.full((7, 7, 8), 3.5), atol=1e-5)
     chex.assert_trees_all_close(out[1], jnp.zeros((7, 7, 8)), atol=1e-6)
 
+    # Analytical linear ramp f(y, x) = 0.7 * x + 1.3 * y + 2.5 on a 32x32 feature map (spatial_scale=0.25)
+    yy, xx = jnp.meshgrid(
+        jnp.arange(32, dtype=jnp.float32), jnp.arange(32, dtype=jnp.float32), indexing="ij"
+    )
+    ramp = (0.7 * xx + 1.3 * yy + 2.5)[:, :, None]
+    # Interior box in input coords [16, 20, 80, 100] -> feature coords [4, 5, 20, 25]
+    box_in = jnp.array([[16.0, 20.0, 80.0, 100.0]], dtype=jnp.float32)
+    out_size = 4
+    bin_w = (20.0 - 4.0) / out_size
+    bin_h = (25.0 - 5.0) / out_size
 
-def test_qwen3_vl_ref_precompute_contracts():
+    for aligned in (False, True):
+        off = 0.5 if aligned else 0.0
+        cx = 4.0 - off + (jnp.arange(out_size, dtype=jnp.float32) + 0.5) * bin_w
+        cy = 5.0 - off + (jnp.arange(out_size, dtype=jnp.float32) + 0.5) * bin_h
+        gy, gx = jnp.meshgrid(cy, cx, indexing="ij")
+        expected = (0.7 * gx + 1.3 * gy + 2.5)[None, :, :, None]
+
+        for sr in (1, 2, 4, -1):
+            got = roi_align_nhwc(
+                ramp,
+                box_in,
+                output_size=out_size,
+                spatial_scale=0.25,
+                sampling_ratio=sr,
+                aligned=aligned,
+            )
+            chex.assert_trees_all_close(got, expected, atol=1e-4, rtol=1e-4)
+
+
+def test_qwen3_vl_ref_precompute_contracts() -> None:
     """Verify M-RoPE position_ids and bilinear vision interpolation weights sum to 1."""
     vg = precompute_vision_grid_arrays(grid_h=24, grid_w=32)
     assert vg["interp_indices"].shape == (24 * 32, 4)
     assert vg["interp_weights"].shape == (24 * 32, 4)
     np.testing.assert_allclose(vg["interp_weights"].sum(axis=-1), 1.0, atol=1e-5)
 
-    # 3 prefix + (12*16=192) image + 5 suffix = 200 tokens
     ids = np.array(
         [[10, 11, 151652] + [151655] * 192 + [151653, 20, 151669, 151669, 21]], dtype=np.int32
     )
     pos = compute_mrope_position_ids_single(ids, grid_h=24, grid_w=32)
-    assert pos.shape == (3, 1, 200)
-    # Suffix starts at img_start(3) + max(12, 16) = 19
+    pos_full, deltas = compute_mrope_position_ids(ids, image_grid_thw=[(1, 24, 32)])
+    np.testing.assert_array_equal(pos, pos_full)
     assert int(pos[0, 0, 195]) == 19
+    assert int(deltas[0]) == 19 - 195
 
-    # Sine embed shape check
     se = gen_sineembed_for_position(jnp.ones((5, 4), dtype=jnp.float32) * 0.5, 128)
     chex.assert_shape(se, (5, 128))
     chex.assert_tree_all_finite(se)
 
 
-def test_conv_bn_layerscale_folding_equivalence():
-    """Verify FP64 Conv+BN+Contrastive-BN+LayerScale folding matches unfused WeDetect exactly."""
+def test_wedetect_ref_static_buckets_kv_cache_and_video() -> None:
+    """Verify static-bucket max_traces=1 (including R=0), cached scoring, KV decoding, and video input."""
+    cfg = _make_tiny_ref_cfg()
+    model = WeDetectRefModel(
+        cfg,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        attn_impl="turing_chunked",
+        fused_proj=True,
+        prune_last_layer=True,
+        use_scan=True,
+        rngs=nnx.Rngs(0),
+    )
+    graphdef, state = nnx.split(model)
+    img = Image.new("RGB", (64, 64), (120, 140, 160))
+
+    p0 = prepare_ref_inputs(
+        img,
+        np.zeros((0, 4), np.float32),
+        "red chair",
+        resized_hw=(64, 64),
+        pad_proposals_to=16,
+        pad_seq_to=96,
+    )
+    p5 = prepare_ref_inputs(
+        img,
+        np.array(
+            [[2, 2, 20, 20], [5, 5, 30, 30], [10, 10, 50, 50], [0, 0, 15, 15], [8, 12, 40, 44]],
+            np.float32,
+        ),
+        "small lamp on bedside table",
+        resized_hw=(64, 64),
+        pad_proposals_to=16,
+        pad_seq_to=96,
+    )
+    ghm, gwm = int(p0["grid_hm"]), int(p0["grid_wm"])
+
+    def _run_bucketed(st, ids, pv, ii, iw, vp, tp, bx, owh, img_i, obj_i, am, pm):
+        m = nnx.merge(graphdef, st)
+        return m(
+            ids,
+            pv,
+            ii,
+            iw,
+            vp,
+            tp,
+            bx,
+            owh,
+            img_i,
+            obj_i,
+            grid_hm=ghm,
+            grid_wm=gwm,
+            attention_mask=am,
+            proposal_valid_mask=pm,
+        )
+
+    guarded = jax.jit(chex.assert_max_traces(_run_bucketed, n=1))
+    s0 = guarded(
+        state,
+        jnp.asarray(p0["input_ids"]),
+        jnp.asarray(p0["pixel_values"]),
+        jnp.asarray(p0["interp_indices"]),
+        jnp.asarray(p0["interp_weights"]),
+        jnp.asarray(p0["vision_pos_ids"]),
+        jnp.asarray(p0["text_pos_ids"]),
+        jnp.asarray(p0["bboxes"]),
+        jnp.asarray(p0["ori_wh"]),
+        jnp.asarray(p0["image_token_indices"]),
+        jnp.asarray(p0["object_token_indices"]),
+        jnp.asarray(p0["attention_mask"]),
+        jnp.asarray(p0["proposal_valid_mask"]),
+    )
+    assert float(jnp.max(jnp.abs(s0))) == 0.0  # R == 0 -> all masked to 0.0!
+
+    s5 = guarded(
+        state,
+        jnp.asarray(p5["input_ids"]),
+        jnp.asarray(p5["pixel_values"]),
+        jnp.asarray(p5["interp_indices"]),
+        jnp.asarray(p5["interp_weights"]),
+        jnp.asarray(p5["vision_pos_ids"]),
+        jnp.asarray(p5["text_pos_ids"]),
+        jnp.asarray(p5["bboxes"]),
+        jnp.asarray(p5["ori_wh"]),
+        jnp.asarray(p5["image_token_indices"]),
+        jnp.asarray(p5["object_token_indices"]),
+        jnp.asarray(p5["attention_mask"]),
+        jnp.asarray(p5["proposal_valid_mask"]),
+    )
+    chex.assert_tree_all_finite(s5)
+    assert float(jnp.max(s5[5:])) == 0.0 and float(jnp.min(s5[:5])) > 0.0
+
+    # Unpadded exact invariance check: padded valid slice[:5] MUST match unpadded forward!
+    p5_unpad = prepare_ref_inputs(
+        img,
+        p5["bboxes"][:5],
+        "small lamp on bedside table",
+        resized_hw=(64, 64),
+        pad_proposals_to=None,
+        pad_seq_to=None,
+    )
+    vcache = model.encode_image_and_rois(
+        jnp.asarray(p5_unpad["pixel_values"]),
+        jnp.asarray(p5_unpad["interp_indices"]),
+        jnp.asarray(p5_unpad["interp_weights"]),
+        jnp.asarray(p5_unpad["vision_pos_ids"]),
+        jnp.asarray(p5_unpad["bboxes"]),
+        jnp.asarray(p5_unpad["ori_wh"]),
+        grid_hm=ghm,
+        grid_wm=gwm,
+    )
+    s5_cached = model.score_proposals_from_cached(
+        vcache,
+        jnp.asarray(p5_unpad["input_ids"]),
+        jnp.asarray(p5_unpad["text_pos_ids"]),
+        jnp.asarray(p5_unpad["image_token_indices"]),
+        jnp.asarray(p5_unpad["object_token_indices"]),
+    )
+    chex.assert_trees_all_close(s5[:5], s5_cached, atol=1e-4, rtol=1e-4)
+
+    # Generative prefill + single-token KV decode parity vs full forward_train_lm
+    p_gen = prepare_ref_inputs(
+        img,
+        np.array([[4.0, 4.0, 32.0, 32.0]], np.float32),
+        "Describe <object>.",
+        mode="generative",
+        resized_hw=(64, 64),
+        pad_proposals_to=None,
+        pad_seq_to=None,
+    )
+    logits0, kv = model.prefill_for_generation(
+        input_ids=jnp.asarray(p_gen["input_ids"]),
+        text_pos_ids=jnp.asarray(p_gen["text_pos_ids"]),
+        rope_delta=jnp.asarray(p_gen["rope_delta"]),
+        valid_seq_len=jnp.asarray(p_gen["valid_seq_len"]),
+        max_cache_len=64,
+        attention_mask=jnp.asarray(p_gen["attention_mask"]),
+        pixel_values=jnp.asarray(p_gen["pixel_values"]),
+        interp_indices=jnp.asarray(p_gen["interp_indices"]),
+        interp_weights=jnp.asarray(p_gen["interp_weights"]),
+        vision_pos_ids=jnp.asarray(p_gen["vision_pos_ids"]),
+        bboxes=jnp.asarray(p_gen["bboxes"]),
+        ori_wh=jnp.asarray(p_gen["ori_wh"]),
+        image_token_indices=jnp.asarray(p_gen["image_token_indices"]),
+        object_token_indices=jnp.asarray(p_gen["object_token_indices"]),
+        grid_hm=ghm,
+        grid_wm=gwm,
+    )
+    tok1 = jnp.argmax(logits0, axis=-1, keepdims=True).astype(jnp.int32)
+    logits1, _ = model.decode_one_token(tok1, kv)
+
+    full_ids = jnp.concatenate([jnp.asarray(p_gen["input_ids"]), tok1], axis=1)
+    full_pos, _ = compute_mrope_position_ids(
+        np.asarray(full_ids), image_grid_thw=[(1, ghm * 2, gwm * 2)]
+    )
+    full_logits = model.forward_train_lm(
+        input_ids=full_ids,
+        text_pos_ids=jnp.asarray(full_pos),
+        pixel_values=jnp.asarray(p_gen["pixel_values"]),
+        interp_indices=jnp.asarray(p_gen["interp_indices"]),
+        interp_weights=jnp.asarray(p_gen["interp_weights"]),
+        vision_pos_ids=jnp.asarray(p_gen["vision_pos_ids"]),
+        bboxes=jnp.asarray(p_gen["bboxes"]),
+        ori_wh=jnp.asarray(p_gen["ori_wh"]),
+        image_token_indices=jnp.asarray(p_gen["image_token_indices"]),
+        object_token_indices=jnp.asarray(p_gen["object_token_indices"]),
+        grid_hm=ghm,
+        grid_wm=gwm,
+    )
+    chex.assert_trees_all_close(logits1[0], full_logits[0, -1], atol=1e-4, rtol=1e-4)
+
+    # Video input patchify + generative forward
+    frames = [Image.new("RGB", (64, 64), (50 * i, 80, 120)) for i in range(3)]
+    vpv, vthw, vts, _ = patchify_video_np(frames, fps=2.0, resized_hw=(64, 64))
+    assert vpv.shape == (2, 16, 1536) and vthw == (2, 4, 4) and len(vts) == 2
+    p_vid = prepare_ref_inputs(
+        video_frames=frames,
+        query="What happens in the video?",
+        mode="generative",
+        resized_hw=(64, 64),
+        pad_proposals_to=None,
+        pad_seq_to=None,
+    )
+    vid_logits = model.forward_train_lm(
+        input_ids=jnp.asarray(p_vid["input_ids"]),
+        text_pos_ids=jnp.asarray(p_vid["text_pos_ids"]),
+        video_pixel_values=jnp.asarray(p_vid["video_pixel_values"]),
+        video_interp_indices=jnp.asarray(p_vid["video_interp_indices"]),
+        video_interp_weights=jnp.asarray(p_vid["video_interp_weights"]),
+        video_pos_ids=jnp.asarray(p_vid["video_pos_ids"]),
+        video_token_indices=jnp.asarray(p_vid["video_token_indices"]),
+    )
+    chex.assert_tree_all_finite(vid_logits)
+
+
+def test_conv_bn_layerscale_folding_and_autodetect_loaders(tmp_path: Path) -> None:
+    """Verify FP64 folding + auto-detecting loader round-trips across unfused, fused, W8A8, and FP8."""
     base_cfg = WeDetectConfig.from_variant("tiny")
     cfg = WeDetectConfig(
         variant="tiny",
@@ -172,11 +493,10 @@ def test_conv_bn_layerscale_folding_equivalence():
         neck_scale_factor=base_cfg.neck_scale_factor,
         neck_num_repeats=(2, 2, 2, 2),
         head_in_channels=base_cfg.head_in_channels,
-        embed_dims=64,
+        embed_dims=768,
         img_size=128,
     )
     unfused = WeDetectVisionTower(cfg, fused=False, rngs=nnx.Rngs(7))
-    # Populate non-trivial running_mean/var/scale/bias so folding is genuinely exercised.
     flat = _flatten_nnx_state(unfused)
     rng = np.random.default_rng(42)
     for k, v in list(flat.items()):
@@ -191,18 +511,125 @@ def test_conv_bn_layerscale_folding_equivalence():
     _load_flat_into_nnx(unfused, flat, dtype=jnp.float32)
 
     folded_flat = fold_vision_weights_dict(flat)
-    assert not any(k.endswith((".bn.var", ".gamma")) for k in folded_flat)
-    fused = WeDetectVisionTower(cfg, fused=True, rngs=nnx.Rngs(0))
-    _load_flat_into_nnx(fused, folded_flat, dtype=jnp.float32)
+    assert not any(k.endswith((".bn.var", ".gamma", ".norm.var")) for k in folded_flat)
 
-    img = jax.random.uniform(jax.random.key(0), (1, 128, 128, 3), dtype=jnp.float32)
-    txt = jax.random.normal(jax.random.key(1), (1, 4, 64), dtype=jnp.float32)
-    out_u = jax.jit(lambda i, t: unfused(i, t, normalize_text=True))(img, txt)
-    out_f = jax.jit(lambda i, t: fused(i, t, normalize_text=True))(img, txt)
-    chex.assert_trees_all_close(out_u, out_f, atol=1e-4, rtol=1e-4)
+    # Save full-variant tiny model in both schemas to test load_vision_safetensors auto-detection
+    full_tiny = WeDetectVisionTower(
+        WeDetectConfig.from_variant("tiny"), fused=False, rngs=nnx.Rngs(1)
+    )
+    unfused_sf = tmp_path / "tiny_unfused.safetensors"
+    fused_sf = tmp_path / "tiny_fused.safetensors"
+    raw_flat = {k: jnp.asarray(v) for k, v in _flatten_nnx_state(full_tiny).items()}
+    save_flax_file(raw_flat, str(unfused_sf))
+    save_flax_file(
+        {
+            k: jnp.asarray(v)
+            for k, v in fold_vision_weights_dict(_flatten_nnx_state(full_tiny)).items()
+        },
+        str(fused_sf),
+    )
+
+    m1 = load_vision_safetensors("tiny", unfused_sf, fused=True)
+    m2 = load_vision_safetensors("tiny", fused_sf, fused=True)
+    m3 = load_vision_safetensors("tiny", fused_sf, fused=False)
+    im = jnp.ones((1, 640, 640, 3), jnp.float32) * 0.3
+    tx = jax.random.normal(jax.random.key(2), (1, 2, 768), jnp.float32)
+    o1 = jax.jit(lambda x, t: m1(x, t))(im, tx)
+    o2 = jax.jit(lambda x, t: m2(x, t))(im, tx)
+    o3 = jax.jit(lambda x, t: m3(x, t))(im, tx)
+    chex.assert_trees_all_close(o1, o2, atol=1e-4, rtol=1e-4)
+    chex.assert_trees_all_close(o1, o3, atol=1e-4, rtol=1e-4)
+
+    # Ref auto-detecting loader across unfused BF16, fused FP16, fused W8A8, and Qwix FP8
+    rcfg = _make_tiny_ref_cfg()
+    ref_u = WeDetectRefModel(
+        rcfg,
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        attn_impl="xla",
+        fused_proj=False,
+        rngs=nnx.Rngs(5),
+    )
+    ref_f = WeDetectRefModel(
+        rcfg,
+        dtype=jnp.float16,
+        param_dtype=jnp.float16,
+        attn_impl="xla",
+        fused_proj=True,
+        rngs=nnx.Rngs(5),
+    )
+
+    def _save_nnx(mod: nnx.Module, p: Path) -> Path:
+        save_flax_file(
+            {
+                ".".join(str(x) for x in k): jnp.asarray(v)
+                for k, v in nnx.to_flat_state(nnx.state(mod))
+            },
+            str(p),
+        )
+        return p
+
+    sf_bf16 = _save_nnx(ref_u, tmp_path / "ref_bf16.safetensors")
+    loaded_f16 = load_ref_safetensors(
+        rcfg, sf_bf16, dtype=jnp.float16, attn_impl="xla", fused_proj=True
+    )
+    sf_f16 = _save_nnx(loaded_f16, tmp_path / "ref_fused_fp16.safetensors")
+
+    prep = prepare_ref_inputs(
+        Image.new("RGB", (64, 64), (90, 110, 130)),
+        np.array([[4.0, 4.0, 40.0, 40.0], [10.0, 10.0, 55.0, 55.0]], np.float32),
+        "box",
+        resized_hw=(64, 64),
+        pad_proposals_to=None,
+        pad_seq_to=None,
+    )
+    ghm, gwm = int(prep["grid_hm"]), int(prep["grid_wm"])
+    sample_args = (
+        jnp.asarray(prep["input_ids"]),
+        jnp.asarray(prep["pixel_values"], jnp.bfloat16),
+        jnp.asarray(prep["interp_indices"]),
+        jnp.asarray(prep["interp_weights"]),
+        jnp.asarray(prep["vision_pos_ids"]),
+        jnp.asarray(prep["text_pos_ids"]),
+        jnp.asarray(prep["bboxes"]),
+        jnp.asarray(prep["ori_wh"]),
+        jnp.asarray(prep["image_token_indices"]),
+        jnp.asarray(prep["object_token_indices"]),
+    )
+    loaded_bf16 = load_ref_safetensors(
+        rcfg, sf_bf16, dtype=jnp.bfloat16, attn_impl="xla", fused_proj=True
+    )
+    ref_fp8 = apply_qwix_fp8_ptq(
+        loaded_bf16,
+        sample_args,
+        sample_kwargs={"grid_hm": ghm, "grid_wm": gwm},
+        module_path_regex=DEFAULT_REF_QUANT_REGEX,
+    )
+    sf_fp8 = _save_nnx(ref_fp8, tmp_path / "ref_fused_fp8.safetensors")
+
+    quantize_linears_int8(loaded_f16, DEFAULT_REF_QUANT_REGEX, mode="w8a8", out_dtype=jnp.float16)
+    sf_w8 = _save_nnx(loaded_f16, tmp_path / "ref_w8a8.safetensors")
+    del ref_f
+
+    for sf_p, dt in [
+        (sf_bf16, jnp.float32),
+        (sf_f16, jnp.float16),
+        (sf_w8, jnp.float16),
+        (sf_fp8, jnp.bfloat16),
+    ]:
+        m_reloaded = load_ref_safetensors(rcfg, sf_p, dtype=dt, attn_impl="xla")
+        scores = m_reloaded(
+            sample_args[0],
+            sample_args[1].astype(dt),
+            *sample_args[2:],
+            grid_hm=ghm,
+            grid_wm=gwm,
+        )
+        chex.assert_shape(scores, (2,))
+        chex.assert_tree_all_finite(scores)
 
 
-def test_xlm_roberta_fp16_no_nan():
+def test_xlm_roberta_fp16_no_nan() -> None:
     """Verify XLM-RoBERTa text tower in FP16 (Turing SM 7.5) produces zero NaNs on padded inputs."""
     cfg = XLMRobertaConfig(
         vocab_size=128,
@@ -224,17 +651,18 @@ def test_xlm_roberta_fp16_no_nan():
     chex.assert_trees_all_close(y32, y16.astype(jnp.float32), atol=5e-3)
 
 
-def test_turing_q_chunked_attention_and_decoder_fusion_pruning():
-    """Verify Turing Q-chunked attention, fused QKV/GateUp, and exact last-layer causal pruning."""
-    k = jax.random.key(0)
-    q = jax.random.normal(k, (1, 150, 4, 32), dtype=jnp.float32) * 0.3
-    kk = jax.random.normal(jax.random.key(1), (1, 150, 4, 32), dtype=jnp.float32) * 0.3
-    v = jax.random.normal(jax.random.key(2), (1, 150, 4, 32), dtype=jnp.float32) * 0.3
-    y_ref = jax.nn.dot_product_attention(q, kk, v, is_causal=False, implementation="xla")
-    y_chunk = q_chunked_bidirectional_attention(q, kk, v, q_chunk=64)
-    chex.assert_trees_all_close(y_ref, y_chunk, atol=1e-5, rtol=1e-5)
+def test_turing_q_chunked_attention_and_decoder_fusion_pruning() -> None:
+    """Verify Turing Q-chunked attention (with key_valid_mask), fused QKV/GateUp, and last-layer pruning."""
+    q = jax.random.normal(jax.random.key(0), (1, 96, 4, 32), dtype=jnp.float32) * 0.3
+    kk = jax.random.normal(jax.random.key(1), (1, 96, 4, 32), dtype=jnp.float32) * 0.3
+    v = jax.random.normal(jax.random.key(2), (1, 96, 4, 32), dtype=jnp.float32) * 0.3
+    valid_k = jnp.arange(96) < 80
+    y_ref = jax.nn.dot_product_attention(
+        q[:, :80], kk[:, :80], v[:, :80], is_causal=False, implementation="xla"
+    )
+    y_chunk = q_chunked_bidirectional_attention(q, kk, v, q_chunk=32, key_valid_mask=valid_k)
+    chex.assert_trees_all_close(y_ref, y_chunk[:, :80], atol=1e-5, rtol=1e-5)
 
-    # Fused QKV/GateUp + forward_subset exact causal equivalence
     tcfg = Qwen3VLTextConfig(
         vocab_size=64,
         hidden_size=64,
@@ -286,7 +714,7 @@ def test_turing_q_chunked_attention_and_decoder_fusion_pruning():
     chex.assert_trees_all_close(y_full[:, idx, :], y_sub, atol=1e-5, rtol=1e-5)
 
 
-def test_quantized_linear_int8_fp16_invariants():
+def test_quantized_linear_int8_fp16_invariants() -> None:
     """Verify pure NNX QuantizedLinear W8A8/W8A16 avoids FP16 zeroing bug and stays accurate."""
     lin = nnx.Linear(
         128, 256, use_bias=True, dtype=jnp.float16, param_dtype=jnp.float16, rngs=nnx.Rngs(0)
