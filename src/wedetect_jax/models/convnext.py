@@ -1,10 +1,9 @@
 """Pure Flax NNX ConvNeXt backbone operating natively in NHWC layout."""
 
-from typing import Tuple
-
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import WeDetectConfig
 
@@ -16,8 +15,9 @@ class ConvNeXtBlock(nnx.Module):
         self,
         dim: int,
         layer_scale_init_value: float = 1e-6,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_gamma: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -40,14 +40,13 @@ class ConvNeXtBlock(nnx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
-        self.pwconv1 = nnx.Linear(
-            dim, 4 * dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.pwconv2 = nnx.Linear(
-            4 * dim, dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.gamma = nnx.Param(
-            jnp.full((dim,), layer_scale_init_value, dtype=param_dtype)
+        self.pwconv1 = nnx.Linear(dim, 4 * dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.pwconv2 = nnx.Linear(4 * dim, dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
+        self.fused_gamma = fused_gamma
+        self.gamma = (
+            None
+            if fused_gamma
+            else nnx.Param(jnp.full((dim,), layer_scale_init_value, dtype=param_dtype))
         )
 
     def __call__(self, x: jax.Array) -> jax.Array:
@@ -57,7 +56,8 @@ class ConvNeXtBlock(nnx.Module):
         x = self.pwconv1(x)
         x = jax.nn.gelu(x, approximate=False)
         x = self.pwconv2(x)
-        x = x * self.gamma[...].astype(x.dtype)
+        if self.gamma is not None:
+            x = x * self.gamma[...].astype(x.dtype)
         return identity + x
 
 
@@ -67,8 +67,9 @@ class ConvNeXtBackbone(nnx.Module):
     def __init__(
         self,
         cfg: WeDetectConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_gamma: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -129,6 +130,7 @@ class ConvNeXtBackbone(nnx.Module):
                     [
                         ConvNeXtBlock(
                             dim=dims[i],
+                            fused_gamma=fused_gamma,
                             dtype=dtype,
                             param_dtype=param_dtype,
                             rngs=rngs,
@@ -140,9 +142,7 @@ class ConvNeXtBackbone(nnx.Module):
             ]
         )
 
-    def __call__(
-        self, x: jax.Array
-    ) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def __call__(self, x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         """Forward pass.
 
         Args:

@@ -1,10 +1,11 @@
 """Pure Flax NNX YOLO-World detection head, BNContrastiveHead, and DFL box decoding."""
 
-from typing import List, Sequence, Tuple
+from collections.abc import Sequence
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import WeDetectConfig
 from wedetect_jax.models.neck import ConvBNAct
@@ -14,8 +15,8 @@ def make_grid_priors(
     img_size: int,
     strides: Sequence[int] = (8, 16, 32),
     offset: float = 0.5,
-    dtype: jnp.dtype = jnp.float32,
-) -> Tuple[jax.Array, jax.Array]:
+    dtype: DTypeLike = jnp.float32,
+) -> tuple[jax.Array, jax.Array]:
     """Generate concatenated anchor center points ``(N, 2)`` and strides ``(N, 1)``.
 
     Matches ``MlvlPointGenerator.grid_priors`` in ``deploy/test_coco_pytorch.py``.
@@ -47,24 +48,32 @@ class BNContrastiveHead(nnx.Module):
     def __init__(
         self,
         embed_dims: int,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
-        self.norm = nnx.BatchNorm(
-            num_features=embed_dims,
-            use_running_average=True,
-            momentum=0.97,
-            epsilon=1e-3,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+        self.fused_bn = fused_bn
+        self.norm = (
+            None
+            if fused_bn
+            else nnx.BatchNorm(
+                num_features=embed_dims,
+                use_running_average=True,
+                momentum=0.97,
+                epsilon=1e-3,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
         )
         self.bias = nnx.Param(jnp.zeros((), dtype=param_dtype))
         self.logit_scale = nnx.Param(jnp.full((), -1.0, dtype=param_dtype))
 
     def normalize_visual(self, x: jax.Array) -> jax.Array:
+        if self.norm is None:
+            return x
         return self.norm(x)
 
     def score_from_visual(
@@ -83,17 +92,19 @@ class BNContrastiveHead(nnx.Module):
         Returns:
             Logits of shape ``(B, H, W, K)``.
         """
-        w = txt_feats.astype(vis_normed.dtype)
         if normalize_text:
-            norm = jnp.linalg.norm(w, axis=-1, keepdims=True)
-            w = w / jnp.maximum(norm, jnp.asarray(1e-12, dtype=w.dtype))
+            wf = txt_feats.astype(jnp.float32)
+            norm = jnp.linalg.norm(wf, axis=-1, keepdims=True)
+            w = (wf / jnp.maximum(norm, 1e-12)).astype(vis_normed.dtype)
+        else:
+            w = txt_feats.astype(vis_normed.dtype)
 
         if w.ndim == 2:
             logits = jnp.einsum("bhwc,kc->bhwk", vis_normed, w)
         else:
             logits = jnp.einsum("bhwc,bkc->bhwk", vis_normed, w)
 
-        scale = jnp.exp(self.logit_scale[...].astype(logits.dtype))
+        scale = jnp.exp(self.logit_scale[...].astype(jnp.float32)).astype(logits.dtype)
         bias = self.bias[...].astype(logits.dtype)
         return logits * scale + bias
 
@@ -106,8 +117,9 @@ class HeadBranch(nnx.Module):
         in_channels: int,
         hidden_channels: int,
         out_channels: int,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -119,6 +131,7 @@ class HeadBranch(nnx.Module):
             activation_type="silu",
             bn_eps=1e-3,
             bn_momentum=0.97,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -131,6 +144,7 @@ class HeadBranch(nnx.Module):
             activation_type="silu",
             bn_eps=1e-3,
             bn_momentum=0.97,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -157,8 +171,9 @@ class YOLOWorldHead(nnx.Module):
     def __init__(
         self,
         cfg: WeDetectConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -176,6 +191,7 @@ class YOLOWorldHead(nnx.Module):
                     in_ch,
                     reg_out_channels,
                     4 * cfg.reg_max,
+                    fused_bn=fused_bn,
                     dtype=dtype,
                     param_dtype=param_dtype,
                     rngs=rngs,
@@ -189,6 +205,7 @@ class YOLOWorldHead(nnx.Module):
                     in_ch,
                     cls_out_channels,
                     cfg.embed_dims,
+                    fused_bn=fused_bn,
                     dtype=dtype,
                     param_dtype=param_dtype,
                     rngs=rngs,
@@ -200,6 +217,7 @@ class YOLOWorldHead(nnx.Module):
             [
                 BNContrastiveHead(
                     cfg.embed_dims,
+                    fused_bn=fused_bn,
                     dtype=dtype,
                     param_dtype=param_dtype,
                     rngs=rngs,
@@ -210,12 +228,12 @@ class YOLOWorldHead(nnx.Module):
 
     def __call__(
         self,
-        neck_feats: List[jax.Array],
+        neck_feats: list[jax.Array],
         txt_feats: jax.Array,
         img_size: int,
         normalize_text: bool = True,
         return_embeds: bool = False,
-    ) -> Tuple[jax.Array, ...]:
+    ) -> tuple[jax.Array, ...]:
         """Decode multi-level neck features into xyxy boxes and sigmoid scores.
 
         Args:

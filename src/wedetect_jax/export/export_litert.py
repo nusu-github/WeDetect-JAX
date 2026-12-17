@@ -10,15 +10,13 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Dict, Sequence, Tuple
+from typing import Any, cast
 
 import jax
-from jax import export as jexport
-import jax.numpy as jnp
 import numpy as np
-
+from jax import export as jexport
 
 _CONVERT_SUBPROC_CODE = r"""
 import sys
@@ -108,7 +106,7 @@ print(json.dumps(stats))
 
 def export_jax_fn_to_litert(
     fn: Callable[..., Any],
-    input_specs: Sequence[Tuple[str, jax.ShapeDtypeStruct]],
+    input_specs: Sequence[tuple[str, jax.ShapeDtypeStruct]],
     output_names: Sequence[str],
     out_tflite_path: str | Path,
     signature_name: str = "serving_default",
@@ -186,16 +184,16 @@ def quantize_litert_model(
 
 def benchmark_litert_model(
     tflite_path: str | Path,
-    inputs: Dict[str, np.ndarray],
+    inputs: dict[str, np.ndarray],
     warmup: int = 3,
     iters: int = 10,
     num_threads: int = 8,
-) -> Tuple[Dict[str, Any], list[np.ndarray]]:
+) -> tuple[dict[str, Any], list[np.ndarray]]:
     """Run and benchmark a ``.tflite`` model via ``ai_edge_litert`` XNNPACK runtime."""
     with tempfile.TemporaryDirectory() as td:
         in_npz = Path(td) / "in.npz"
         out_npz = Path(td) / "out.npz"
-        np.savez(in_npz, **inputs)
+        np.savez(in_npz, **cast(dict[str, Any], inputs))
         proc = subprocess.run(
             [
                 sys.executable,

@@ -4,6 +4,7 @@ __pycache__/
 *.o
 build/
 .pytest_cache/
+.ruff_cache/
 checkpoints_src/
 checkpoints_jax/
 exports/

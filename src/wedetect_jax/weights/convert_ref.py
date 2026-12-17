@@ -2,26 +2,24 @@
 
 import json
 from pathlib import Path
-from typing import Dict, Optional
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
-import ml_dtypes
 import numpy as np
+from jax.typing import DTypeLike
 from safetensors import safe_open
-from safetensors.numpy import load_file, save_file
 
 from wedetect_jax.config import Qwen3VLRefConfig
-from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
+from wedetect_jax.models.qwen3_vl_ref import AttnImpl, WeDetectRefModel
 
 
-def _load_sharded_hf_safetensors(model_dir: Path) -> Dict[str, np.ndarray]:
+def _load_sharded_hf_safetensors(model_dir: Path) -> dict[str, np.ndarray]:
     """Load sharded HuggingFace safetensors preserving bfloat16 (via ml_dtypes)."""
     idx_file = model_dir / "model.safetensors.index.json"
-    tensors: Dict[str, np.ndarray] = {}
+    tensors: dict[str, np.ndarray] = {}
     if idx_file.exists():
-        with open(idx_file, "r", encoding="utf-8") as f:
+        with open(idx_file, encoding="utf-8") as f:
             weight_map = json.load(f)["weight_map"]
         shard_files = sorted(set(weight_map.values()))
     else:
@@ -29,7 +27,7 @@ def _load_sharded_hf_safetensors(model_dir: Path) -> Dict[str, np.ndarray]:
 
     for sf in shard_files:
         with safe_open(str(model_dir / sf), framework="flax", device="cpu") as f:
-            for k in f.keys():
+            for k in f.keys():  # noqa: SIM118 - safe_open is not directly iterable
                 tensors[k] = np.asarray(f.get_tensor(k))
     return tensors
 
@@ -44,28 +42,20 @@ def _ct2d(w: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.transpose(w, (2, 3, 1, 0)))
 
 
-def _to_jax_dict_from_hf(
-    hf: Dict[str, np.ndarray], cfg: Qwen3VLRefConfig
-) -> Dict[str, np.ndarray]:
+def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> dict[str, np.ndarray]:
     """Directly map HuggingFace WeDetect-Ref weight keys to Flax NNX flat-state keys.
 
     Mapping directly in NumPy avoids instantiating extra GPU memory during conversion
     and preserves native ``bfloat16`` storage (~4.5 GB for 2B, ~8.8 GB for 4B).
     """
-    out: Dict[str, np.ndarray] = {}
+    out: dict[str, np.ndarray] = {}
 
     # 1. Vision encoder
     # patch_embed.proj.weight: (D, 3, 2, 16, 16) -> (1536, D)
     pe_w = hf["model.visual.patch_embed.proj.weight"]
-    out["visual.patch_embed.kernel"] = np.ascontiguousarray(
-        pe_w.reshape(pe_w.shape[0], -1).T
-    )
-    out["visual.patch_embed.bias"] = np.ascontiguousarray(
-        hf["model.visual.patch_embed.proj.bias"]
-    )
-    out["visual.pos_embed.embedding"] = np.ascontiguousarray(
-        hf["model.visual.pos_embed.weight"]
-    )
+    out["visual.patch_embed.kernel"] = np.ascontiguousarray(pe_w.reshape(pe_w.shape[0], -1).T)
+    out["visual.patch_embed.bias"] = np.ascontiguousarray(hf["model.visual.patch_embed.proj.bias"])
+    out["visual.pos_embed.embedding"] = np.ascontiguousarray(hf["model.visual.pos_embed.weight"])
 
     for i in range(cfg.vision.depth):
         hp = f"model.visual.blocks.{i}"
@@ -149,9 +139,7 @@ def _to_jax_dict_from_hf(
     return out
 
 
-def convert_ref_checkpoint(
-    hf_dir: str | Path, out_path: str | Path, variant: str
-) -> Path:
+def convert_ref_checkpoint(hf_dir: str | Path, out_path: str | Path, variant: str) -> Path:
     """Convert HF WeDetect-Ref-2B or 4B directory into a single JAX bfloat16 safetensors file."""
     cfg = Qwen3VLRefConfig.from_variant(variant)
     hf = _load_sharded_hf_safetensors(Path(hf_dir))
@@ -171,22 +159,56 @@ def convert_ref_checkpoint(
 def load_ref_safetensors(
     variant: str,
     safetensors_path: str | Path,
-    dtype: jnp.dtype = jnp.bfloat16,
+    dtype: DTypeLike = jnp.bfloat16,
+    attn_impl: AttnImpl = "cudnn",
+    fused_proj: bool = False,
+    prune_last_layer: bool = True,
+    roi_sampling_ratio: int = 2,
 ) -> WeDetectRefModel:
-    """Instantiate ``WeDetectRefModel`` abstractly and populate directly from JAX safetensors."""
+    """Instantiate ``WeDetectRefModel`` abstractly and populate directly from JAX safetensors.
+
+    When ``fused_proj=True``, automatically concatenates unfused ``q_proj/k_proj/v_proj``
+    -> ``qkv_proj`` and ``gate_proj/up_proj`` -> ``gate_up_proj`` if the checkpoint is unfused,
+    or loads fused keys directly if present.
+    """
     cfg = Qwen3VLRefConfig.from_variant(variant)
     # Use nnx.eval_shape to avoid allocating random weights before loading (saves ~9GB peak!).
     abs_model = nnx.eval_shape(
-        lambda: WeDetectRefModel(cfg, dtype=dtype, param_dtype=dtype, rngs=nnx.Rngs(0))
+        lambda: WeDetectRefModel(
+            cfg,
+            dtype=dtype,
+            param_dtype=dtype,
+            attn_impl=attn_impl,
+            roi_sampling_ratio=roi_sampling_ratio,
+            fused_proj=fused_proj,
+            prune_last_layer=prune_last_layer,
+            rngs=nnx.Rngs(0),
+        )
     )
     graphdef, abs_state = nnx.split(abs_model)
     flat_abs = list(nnx.to_flat_state(abs_state))
 
     loaded_items = []
     with safe_open(str(safetensors_path), framework="flax", device="cpu") as f:
+        avail_keys = set(f.keys())
         for path, leaf in flat_abs:
             key = ".".join(str(p) for p in path)
-            val = jax.device_put(f.get_tensor(key))
+            if key in avail_keys:
+                val = jax.device_put(f.get_tensor(key))
+            elif fused_proj and key.endswith(".qkv_proj.kernel"):
+                pref = key[: -len(".qkv_proj.kernel")]
+                q = f.get_tensor(f"{pref}.q_proj.kernel")
+                k = f.get_tensor(f"{pref}.k_proj.kernel")
+                v = f.get_tensor(f"{pref}.v_proj.kernel")
+                val = jax.device_put(jnp.concatenate([q, k, v], axis=-1))
+            elif fused_proj and key.endswith(".gate_up_proj.kernel"):
+                pref = key[: -len(".gate_up_proj.kernel")]
+                g = f.get_tensor(f"{pref}.gate_proj.kernel")
+                u = f.get_tensor(f"{pref}.up_proj.kernel")
+                val = jax.device_put(jnp.concatenate([g, u], axis=-1))
+            else:
+                raise KeyError(f"Missing key {key!r} in {safetensors_path}")
+
             if val.dtype != dtype:
                 val = val.astype(dtype)
             assert val.shape == leaf.shape, f"Shape mismatch for {key}: {val.shape} vs {leaf.shape}"

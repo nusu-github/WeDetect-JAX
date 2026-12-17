@@ -12,10 +12,10 @@ from wedetect_jax.weights.convert_wedetect import (
 )
 
 __all__ = [
-    "convert_wedetect_checkpoint",
-    "load_vision_safetensors",
-    "load_text_safetensors",
-    "load_proposal_safetensors",
     "convert_ref_checkpoint",
+    "convert_wedetect_checkpoint",
+    "load_proposal_safetensors",
     "load_ref_safetensors",
+    "load_text_safetensors",
+    "load_vision_safetensors",
 ]

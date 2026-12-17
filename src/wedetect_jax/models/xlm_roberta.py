@@ -3,13 +3,12 @@
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import XLMRobertaConfig
 
 
-def create_roberta_position_ids(
-    input_ids: jax.Array, pad_token_id: int = 1
-) -> jax.Array:
+def create_roberta_position_ids(input_ids: jax.Array, pad_token_id: int = 1) -> jax.Array:
     """Compute RoBERTa position IDs matching HF ``create_position_ids_from_input_ids``."""
     mask = (input_ids != pad_token_id).astype(jnp.int32)
     incremental_indices = jnp.cumsum(mask, axis=1) * mask
@@ -22,8 +21,8 @@ class XLMRobertaEmbeddings(nnx.Module):
     def __init__(
         self,
         cfg: XLMRobertaConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -74,8 +73,8 @@ class XLMRobertaLayer(nnx.Module):
     def __init__(
         self,
         cfg: XLMRobertaConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -130,10 +129,12 @@ class XLMRobertaLayer(nnx.Module):
         k = self.key(x).reshape(b, s, self.num_heads, self.head_dim)
         v = self.value(x).reshape(b, s, self.num_heads, self.head_dim)
 
-        scale = self.head_dim ** -0.5
-        attn_weights = jnp.einsum("bshd,bthd->bhst", q, k) * scale
+        scale = self.head_dim**-0.5
+        attn_weights = (
+            jnp.einsum("bshd,bthd->bhst", q, k, preferred_element_type=jnp.float32) * scale
+        )
         attn_weights = attn_weights + attention_bias
-        attn_probs = jax.nn.softmax(attn_weights.astype(jnp.float32), axis=-1).astype(x.dtype)
+        attn_probs = jax.nn.softmax(attn_weights, axis=-1).astype(x.dtype)
         context = jnp.einsum("bhst,bthd->bshd", attn_probs, v).reshape(b, s, d)
 
         hidden = self.attn_ln(self.attn_out(context) + x)
@@ -147,15 +148,13 @@ class XLMRobertaTextTower(nnx.Module):
     def __init__(
         self,
         cfg: XLMRobertaConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
-        self.embeddings = XLMRobertaEmbeddings(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
+        self.embeddings = XLMRobertaEmbeddings(cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
         self.layers = nnx.List(
             [
                 XLMRobertaLayer(cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
@@ -185,8 +184,8 @@ class XLMRobertaTextTower(nnx.Module):
             l2_normalize: Whether to L2-normalize the output embeddings.
         """
         x = self.embeddings(input_ids)
-        # Additive mask: 0 for kept tokens, -1e9 for masked tokens.
-        mask_f = (1.0 - attention_mask.astype(x.dtype)) * jnp.asarray(-1e9, dtype=x.dtype)
+        # Float32 additive mask avoids FP16 underflow/overflow (0.0 * -inf -> NaN in FP16).
+        mask_f = jnp.where(attention_mask.astype(jnp.bool_), 0.0, -1e9).astype(jnp.float32)
         attn_bias = mask_f[:, None, None, :]  # (K, 1, 1, L)
 
         for layer in self.layers:

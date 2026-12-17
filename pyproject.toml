@@ -30,8 +30,37 @@ edge = [
 dev = [
     "chex>=0.1.92",
     "pytest>=8.0",
+    "pyrefly>=1.5.0",
+    "ruff>=0.17.0",
     "transformers>=5.0",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["assets", "checkpoints_src", "checkpoints_jax", "exports", ".jax_cache", "cpp_pjrt"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
+ignore = [
+    "E501",    # Line length enforced by ruff format
+    "RUF002",  # Allow Unicode math symbols (e.g. ×) in docstrings
+    "RUF003",  # Allow Unicode math symbols in comments
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wedetect_jax"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+docstring-code-format = true
+
+[tool.pyrefly]
+project-includes = ["src", "tests", "scripts"]
+project-excludes = ["checkpoints_src", "checkpoints_jax", "exports", ".jax_cache", "cpp_pjrt"]
+search-path = ["src", "assets"]
+python-version = "3.13"

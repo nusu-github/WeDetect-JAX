@@ -11,9 +11,9 @@ from wedetect_jax.export.export_pjrt import (
 )
 
 __all__ = [
-    "export_nnx_module_for_pjrt",
-    "run_pjrt_cpp_binary",
-    "export_jax_fn_to_litert",
-    "quantize_litert_model",
     "benchmark_litert_model",
+    "export_jax_fn_to_litert",
+    "export_nnx_module_for_pjrt",
+    "quantize_litert_model",
+    "run_pjrt_cpp_binary",
 ]

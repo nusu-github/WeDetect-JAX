@@ -7,7 +7,7 @@ from wedetect_jax.runtime.gpu_infer import (
 )
 
 __all__ = [
-    "enable_xla_persistent_cache",
     "apply_qwix_fp8_ptq",
     "benchmark_jax_fn",
+    "enable_xla_persistent_cache",
 ]

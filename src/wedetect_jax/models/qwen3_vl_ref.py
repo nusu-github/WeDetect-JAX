@@ -10,23 +10,24 @@ compiled JAX graph is 100% static-shape with zero dynamic boolean indexing or re
 """
 
 import math
-from typing import Dict, Tuple
+from typing import Literal
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import Qwen3VLRefConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 from wedetect_jax.models.roi_align import roi_align_nhwc
+
+AttnImpl = Literal["cudnn", "xla", "turing_chunked"] | None
 
 
 # --------------------------------------------------------------------------- #
 #  Host-side static-shape input preparation (J-SANS-IO-STEP)                  #
 # --------------------------------------------------------------------------- #
-def _interp_axis_taps_np(
-    index: np.ndarray, size: int, side: int
-) -> Tuple[np.ndarray, np.ndarray]:
+def _interp_axis_taps_np(index: np.ndarray, size: int, side: int) -> tuple[np.ndarray, np.ndarray]:
     """NumPy equivalent of HF bilinear align_corners=True axis taps."""
     src = index.astype(np.float32) * (side - 1) / max(size - 1, 1)
     floor = np.floor(src)
@@ -42,9 +43,9 @@ def precompute_vision_grid_arrays(
     grid_w: int,
     num_position_embeddings: int = 2304,
     spatial_merge_size: int = 2,
-) -> Dict[str, np.ndarray]:
+) -> dict[str, np.ndarray]:
     """Precompute bilinear pos-embed gather tables and 2D RoPE coords for a single image."""
-    side = int(round(math.sqrt(num_position_embeddings)))
+    side = round(math.sqrt(num_position_embeddings))
     merge = spatial_merge_size
     n_patches = grid_h * grid_w
     within = np.arange(n_patches, dtype=np.int32)
@@ -59,7 +60,9 @@ def precompute_vision_grid_arrays(
 
     h_taps, h_w = _interp_axis_taps_np(row, grid_h, side)
     w_taps, w_w = _interp_axis_taps_np(col, grid_w, side)
-    interp_indices = (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4).astype(np.int32)
+    interp_indices = (
+        (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, 4).astype(np.int32)
+    )
     interp_weights = (h_w[:, :, None] * w_w[:, None, :]).reshape(-1, 4).astype(np.float32)
     vision_pos_ids = np.stack([row, col], axis=-1).astype(np.int32)
     return {
@@ -92,7 +95,7 @@ def compute_mrope_position_ids_single(
 
     img_start = int(img_locs[0])
     img_end = img_start + n_img
-    assert int(img_locs.size) == n_img, f"Expected {n_img} image tokens, got {img_locs.size}"
+    assert img_locs.size == n_img, f"Expected {n_img} image tokens, got {img_locs.size}"
 
     # Prefix text tokens: 0 .. img_start - 1
     prefix = np.arange(img_start, dtype=np.int32)
@@ -159,7 +162,7 @@ class Qwen3RMSNorm(nnx.Module):
         self,
         hidden_size: int,
         eps: float = 1e-6,
-        param_dtype: jnp.dtype = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
     ):
         self.eps = eps
         self.weight = nnx.Param(jnp.ones((hidden_size,), dtype=param_dtype))
@@ -173,6 +176,56 @@ class Qwen3RMSNorm(nnx.Module):
 
 
 # --------------------------------------------------------------------------- #
+#  Turing-portable Q-chunked attention (SM 7.5+, zero cuDNN FMHA custom call) #
+# --------------------------------------------------------------------------- #
+def _choose_q_chunk(seq_len: int) -> int:
+    """Choose a static Q chunk size <= 384 minimizing padding for ViT bidirectional attention.
+
+    On Turing (SM 7.5), cuDNN FMHA is unsupported and naive XLA materializes a full
+    (H, N, N) FP32 softmax buffer (~867 MB for N=3680). Chunking Q to ~256-368 tokens
+    keeps intermediate logits in L2 cache (14x lower VRAM, 2.3-2.7x faster than XLA).
+    """
+    for cand in (368, 256, 230, 192, 128):
+        if seq_len >= cand and seq_len % cand == 0:
+            return cand
+    return min(256, seq_len)
+
+
+def q_chunked_bidirectional_attention(
+    q: jax.Array, k: jax.Array, v: jax.Array, q_chunk: int | None = None
+) -> jax.Array:
+    """Memory-efficient pure-StableHLO bidirectional attention for ViT (Turing SM 7.5+).
+
+    Args:
+        q, k, v: ``(B, T, H, D)`` in ``float16`` / ``bfloat16`` / ``float32``.
+    """
+    b, t, h, d = q.shape
+    chunk = _choose_q_chunk(t) if q_chunk is None else q_chunk
+    pad = (-t) % chunk
+    if pad:
+        q = jnp.pad(q, ((0, 0), (0, pad), (0, 0), (0, 0)))
+    nq = q.shape[1] // chunk
+
+    # FP16-accumulate Tensor Core HMMA runs at 2x throughput on Turing SM 7.5;
+    # softmax always runs in float32 to guarantee zero exp/sum overflow.
+    acc_dtype = jnp.float16 if q.dtype == jnp.float16 else jnp.float32
+    scale = jnp.asarray(1.0 / math.sqrt(d), dtype=q.dtype)
+    q_blks = (q * scale).reshape(b, nq, chunk, h, d)
+
+    def _body(carry, q_blk):
+        logits = jnp.einsum("bqhd,bkhd->bhqk", q_blk, k, preferred_element_type=acc_dtype)
+        probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(q.dtype)
+        out = jnp.einsum("bhqk,bkhd->bqhd", probs, v, preferred_element_type=acc_dtype).astype(
+            q.dtype
+        )
+        return carry, out
+
+    _, outs = jax.lax.scan(_body, None, jnp.swapaxes(q_blks, 0, 1))
+    outs = jnp.swapaxes(outs, 0, 1).reshape(b, nq * chunk, h, d)
+    return outs[:, :t, :, :]
+
+
+# --------------------------------------------------------------------------- #
 #  Qwen3-VL Vision Encoder                                                    #
 # --------------------------------------------------------------------------- #
 class Qwen3VLVisionBlock(nnx.Module):
@@ -181,9 +234,9 @@ class Qwen3VLVisionBlock(nnx.Module):
     def __init__(
         self,
         cfg: Qwen3VLVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        attn_impl: str | None = "cudnn",
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
+        attn_impl: AttnImpl = "cudnn",
         *,
         rngs: nnx.Rngs,
     ):
@@ -191,42 +244,76 @@ class Qwen3VLVisionBlock(nnx.Module):
         self.head_dim = cfg.hidden_size // cfg.num_heads
         self.attn_impl = attn_impl
         self.norm1 = nnx.LayerNorm(
-            cfg.hidden_size, epsilon=cfg.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.hidden_size,
+            epsilon=cfg.layer_norm_eps,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.norm2 = nnx.LayerNorm(
-            cfg.hidden_size, epsilon=cfg.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.hidden_size,
+            epsilon=cfg.layer_norm_eps,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.qkv = nnx.Linear(
-            cfg.hidden_size, cfg.hidden_size * 3, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.hidden_size,
+            cfg.hidden_size * 3,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.proj = nnx.Linear(
-            cfg.hidden_size, cfg.hidden_size, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.hidden_size,
+            cfg.hidden_size,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.mlp_fc1 = nnx.Linear(
-            cfg.hidden_size, cfg.intermediate_size, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.mlp_fc2 = nnx.Linear(
-            cfg.intermediate_size, cfg.hidden_size, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.intermediate_size,
+            cfg.hidden_size,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
 
-    def __call__(
-        self, x: jax.Array, cos: jax.Array, sin: jax.Array
-    ) -> jax.Array:
-        # x: (N_patches, D), cos/sin: (N_patches, 1, head_dim)
+    def __call__(self, x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
+        # x: (N_patches, D), cos/sin: (N_patches, 1, head_dim) in x.dtype
         h = self.norm1(x)
         n = h.shape[0]
         qkv = self.qkv(h).reshape(n, 3, self.num_heads, self.head_dim)
         q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
 
-        qf = q.astype(jnp.float32)
-        kf = k.astype(jnp.float32)
-        q = ((qf * cos) + (_rotate_half(qf) * sin)).astype(h.dtype)
-        k = ((kf * cos) + (_rotate_half(kf) * sin)).astype(h.dtype)
+        q = ((q * cos) + (_rotate_half(q) * sin)).astype(h.dtype)
+        k = ((k * cos) + (_rotate_half(k) * sin)).astype(h.dtype)
 
-        # Single-image bidirectional attention via cuDNN FlashAttention on GPU.
-        attn_out = jax.nn.dot_product_attention(
-            q[None, ...], k[None, ...], v[None, ...], is_causal=False, implementation=self.attn_impl
-        )[0].reshape(n, -1)
+        if self.attn_impl == "turing_chunked":
+            attn_out = q_chunked_bidirectional_attention(q[None, ...], k[None, ...], v[None, ...])[
+                0
+            ].reshape(n, -1)
+        else:
+            # Single-image bidirectional attention via cuDNN FlashAttention (SM80+) or XLA.
+            dpa_impl: Literal["cudnn", "xla"] | None = self.attn_impl
+            attn_out = jax.nn.dot_product_attention(
+                q[None, ...],
+                k[None, ...],
+                v[None, ...],
+                is_causal=False,
+                implementation=dpa_impl,
+            )[0].reshape(n, -1)
         x = x + self.proj(attn_out)
 
         m = self.norm2(x)
@@ -241,22 +328,32 @@ class Qwen3VLVisionMerger(nnx.Module):
         self,
         cfg: Qwen3VLVisionConfig,
         use_postshuffle_norm: bool = False,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
         *,
         rngs: nnx.Rngs,
     ):
-        self.merged_dim = cfg.hidden_size * (cfg.spatial_merge_size ** 2)
+        self.merged_dim = cfg.hidden_size * (cfg.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
         norm_dim = self.merged_dim if use_postshuffle_norm else cfg.hidden_size
         self.norm = nnx.LayerNorm(
             norm_dim, epsilon=cfg.layer_norm_eps, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.fc1 = nnx.Linear(
-            self.merged_dim, self.merged_dim, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            self.merged_dim,
+            self.merged_dim,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.fc2 = nnx.Linear(
-            self.merged_dim, cfg.out_hidden_size, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            self.merged_dim,
+            cfg.out_hidden_size,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
 
     def __call__(self, x: jax.Array) -> jax.Array:
@@ -273,23 +370,34 @@ class Qwen3VLVisionEncoder(nnx.Module):
     def __init__(
         self,
         cfg: Qwen3VLVisionConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        attn_impl: str | None = "cudnn",
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
+        attn_impl: AttnImpl = "cudnn",
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
         patch_in = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size
         self.patch_embed = nnx.Linear(
-            patch_in, cfg.hidden_size, use_bias=True, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            patch_in,
+            cfg.hidden_size,
+            use_bias=True,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.pos_embed = nnx.Embed(
-            cfg.num_position_embeddings, cfg.hidden_size, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.num_position_embeddings,
+            cfg.hidden_size,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.blocks = nnx.List(
             [
-                Qwen3VLVisionBlock(cfg, dtype=dtype, param_dtype=param_dtype, attn_impl=attn_impl, rngs=rngs)
+                Qwen3VLVisionBlock(
+                    cfg, dtype=dtype, param_dtype=param_dtype, attn_impl=attn_impl, rngs=rngs
+                )
                 for _ in range(cfg.depth)
             ]
         )
@@ -305,7 +413,9 @@ class Qwen3VLVisionEncoder(nnx.Module):
             ]
         )
 
-    def _compute_2d_rope(self, vision_pos_ids: jax.Array) -> Tuple[jax.Array, jax.Array]:
+    def _compute_2d_rope(
+        self, vision_pos_ids: jax.Array, dtype: jnp.dtype
+    ) -> tuple[jax.Array, jax.Array]:
         head_dim = self.cfg.hidden_size // self.cfg.num_heads
         spatial_dim = head_dim // 2
         inv_freq = 1.0 / (
@@ -314,7 +424,7 @@ class Qwen3VLVisionEncoder(nnx.Module):
         freqs = vision_pos_ids.astype(jnp.float32)[..., None] * inv_freq[None, None, :]
         freq_hw = jnp.concatenate([freqs[:, 0, :], freqs[:, 1, :]], axis=-1)
         emb = jnp.concatenate([freq_hw, freq_hw], axis=-1)
-        return jnp.cos(emb)[:, None, :], jnp.sin(emb)[:, None, :]
+        return jnp.cos(emb)[:, None, :].astype(dtype), jnp.sin(emb)[:, None, :].astype(dtype)
 
     def __call__(
         self,
@@ -322,7 +432,7 @@ class Qwen3VLVisionEncoder(nnx.Module):
         interp_indices: jax.Array,
         interp_weights: jax.Array,
         vision_pos_ids: jax.Array,
-    ) -> Tuple[jax.Array, Tuple[jax.Array, ...]]:
+    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
         x = self.patch_embed(pixel_values)
         pos = jnp.sum(
             self.pos_embed(interp_indices).astype(jnp.float32)
@@ -330,7 +440,7 @@ class Qwen3VLVisionEncoder(nnx.Module):
             axis=1,
         ).astype(x.dtype)
         x = x + pos
-        cos, sin = self._compute_2d_rope(vision_pos_ids)
+        cos, sin = self._compute_2d_rope(vision_pos_ids, x.dtype)
 
         ds_map = {idx: i for i, idx in enumerate(self.cfg.deepstack_visual_indexes)}
         deepstack_feats = []
@@ -347,49 +457,132 @@ class Qwen3VLVisionEncoder(nnx.Module):
 #  Qwen3-VL Text Decoder (GQA + QK-RMSNorm + Interleaved M-RoPE + DeepStack)  #
 # --------------------------------------------------------------------------- #
 class Qwen3VLDecoderLayer(nnx.Module):
-    """Qwen3-VL Transformer decoder layer."""
+    """Qwen3-VL Transformer decoder layer with optional fused QKV & Gate+Up projections."""
 
     def __init__(
         self,
         cfg: Qwen3VLTextConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        attn_impl: str | None = "cudnn",
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
+        attn_impl: AttnImpl = "cudnn",
+        fused_proj: bool = False,
         *,
         rngs: nnx.Rngs,
     ):
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
+        self.intermediate_size = cfg.intermediate_size
         self.attn_impl = attn_impl
+        self.fused_proj = fused_proj
 
-        self.input_layernorm = Qwen3RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, param_dtype=param_dtype)
-        self.post_attention_layernorm = Qwen3RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, param_dtype=param_dtype)
+        self.input_layernorm = Qwen3RMSNorm(
+            cfg.hidden_size, cfg.rms_norm_eps, param_dtype=param_dtype
+        )
+        self.post_attention_layernorm = Qwen3RMSNorm(
+            cfg.hidden_size, cfg.rms_norm_eps, param_dtype=param_dtype
+        )
 
-        self.q_proj = nnx.Linear(
-            cfg.hidden_size, self.num_heads * self.head_dim, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.k_proj = nnx.Linear(
-            cfg.hidden_size, self.num_kv_heads * self.head_dim, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.v_proj = nnx.Linear(
-            cfg.hidden_size, self.num_kv_heads * self.head_dim, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
+        q_dim = self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+        if fused_proj:
+            self.qkv_proj = nnx.Linear(
+                cfg.hidden_size,
+                q_dim + 2 * kv_dim,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+            self.gate_up_proj = nnx.Linear(
+                cfg.hidden_size,
+                cfg.intermediate_size * 2,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+        else:
+            self.q_proj = nnx.Linear(
+                cfg.hidden_size,
+                q_dim,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+            self.k_proj = nnx.Linear(
+                cfg.hidden_size,
+                kv_dim,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+            self.v_proj = nnx.Linear(
+                cfg.hidden_size,
+                kv_dim,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+            self.gate_proj = nnx.Linear(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+            self.up_proj = nnx.Linear(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                use_bias=False,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+
         self.o_proj = nnx.Linear(
-            self.num_heads * self.head_dim, cfg.hidden_size, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            q_dim, cfg.hidden_size, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.q_norm = Qwen3RMSNorm(self.head_dim, cfg.rms_norm_eps, param_dtype=param_dtype)
         self.k_norm = Qwen3RMSNorm(self.head_dim, cfg.rms_norm_eps, param_dtype=param_dtype)
-
-        self.gate_proj = nnx.Linear(
-            cfg.hidden_size, cfg.intermediate_size, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
-        self.up_proj = nnx.Linear(
-            cfg.hidden_size, cfg.intermediate_size, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
-        )
         self.down_proj = nnx.Linear(
-            cfg.intermediate_size, cfg.hidden_size, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.intermediate_size,
+            cfg.hidden_size,
+            use_bias=False,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
+
+    def _project_qkv(self, h: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        b, s, _ = h.shape
+        q_dim = self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+        if self.fused_proj:
+            qkv = self.qkv_proj(h)
+            q_raw = qkv[..., :q_dim]
+            k_raw = qkv[..., q_dim : q_dim + kv_dim]
+            v_raw = qkv[..., q_dim + kv_dim :]
+        else:
+            q_raw = self.q_proj(h)
+            k_raw = self.k_proj(h)
+            v_raw = self.v_proj(h)
+        q = self.q_norm(q_raw.reshape(b, s, self.num_heads, self.head_dim))
+        k = self.k_norm(k_raw.reshape(b, s, self.num_kv_heads, self.head_dim))
+        v = v_raw.reshape(b, s, self.num_kv_heads, self.head_dim)
+        return q, k, v
+
+    def _mlp(self, m: jax.Array) -> jax.Array:
+        if self.fused_proj:
+            gu = self.gate_up_proj(m)
+            gate = gu[..., : self.intermediate_size]
+            up = gu[..., self.intermediate_size :]
+            return self.down_proj(jax.nn.silu(gate) * up)
+        return self.down_proj(jax.nn.silu(self.gate_proj(m)) * self.up_proj(m))
 
     def __call__(
         self,
@@ -399,23 +592,64 @@ class Qwen3VLDecoderLayer(nnx.Module):
     ) -> jax.Array:
         b, s, _ = x.shape
         h = self.input_layernorm(x)
-
-        q = self.q_norm(self.q_proj(h).reshape(b, s, self.num_heads, self.head_dim))
-        k = self.k_norm(self.k_proj(h).reshape(b, s, self.num_kv_heads, self.head_dim))
-        v = self.v_proj(h).reshape(b, s, self.num_kv_heads, self.head_dim)
+        q, k, v = self._project_qkv(h)
 
         # cos, sin: (B, S, 1, head_dim)
         q = (q * cos + _rotate_half(q) * sin).astype(h.dtype)
         k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
 
-        # jax.nn.dot_product_attention natively supports GQA + cuDNN FlashAttention on Blackwell.
-        attn_out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=self.attn_impl)
+        # For Turing SM 7.5 ('turing_chunked'), XLA native GQA on S<=1024 is fast (~4ms/28L) and 100% portable.
+        llm_impl: Literal["cudnn", "xla"] | None = (
+            "xla" if self.attn_impl == "turing_chunked" else self.attn_impl
+        )
+        attn_out = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation=llm_impl)
         attn_out = self.o_proj(attn_out.reshape(b, s, self.num_heads * self.head_dim))
         x = x + attn_out
 
         m = self.post_attention_layernorm(x)
-        m = self.down_proj(jax.nn.silu(self.gate_proj(m)) * self.up_proj(m))
-        return x + m
+        return x + self._mlp(m)
+
+    def forward_subset(
+        self,
+        x: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        query_indices: jax.Array,
+    ) -> jax.Array:
+        """Exact causal decoder forward returning only ``output[:, query_indices, :]``.
+
+        In WeDetect-Ref's final decoder layer, only the ``R`` ``<object>`` tokens are read
+        by ``norm -> out_proj``. Skipping attention, ``o_proj``, and SwiGLU MLP on the
+        other ``S - R`` tokens (~96%) is mathematically identical and saves ~1 full layer.
+        """
+        b, s, _ = x.shape
+        r = query_indices.shape[0]
+        h = self.input_layernorm(x)
+        q_all, k, v = self._project_qkv(h)
+
+        # Slice Q to the R target positions before RoPE and attention.
+        q = q_all[:, query_indices, :, :]  # (B, R, Hq, D)
+        cos_q = cos[:, query_indices, :, :]
+        sin_q = sin[:, query_indices, :, :]
+        q = (q * cos_q + _rotate_half(q) * sin_q).astype(h.dtype)
+        k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
+
+        # Exact GQA causal attention: query at query_indices[i] attends to key j <= query_indices[i].
+        g = self.num_heads // self.num_kv_heads
+        q_g = q.reshape(b, r, self.num_kv_heads, g, self.head_dim)
+        scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
+        logits = jnp.einsum("brhgd,bshd->bhgrs", q_g, k, preferred_element_type=jnp.float32) * scale
+        causal_mask = jnp.arange(s, dtype=jnp.int32)[None, :] <= query_indices[:, None]  # (R, S)
+        logits = jnp.where(causal_mask[None, None, None, :, :], logits, -1e9)
+        probs = jax.nn.softmax(logits, axis=-1).astype(h.dtype)
+        ctx = jnp.einsum("bhgrs,bshd->brhgd", probs, v, preferred_element_type=jnp.float32).astype(
+            h.dtype
+        )
+        attn_out = self.o_proj(ctx.reshape(b, r, self.num_heads * self.head_dim))
+
+        x_sub = x[:, query_indices, :] + attn_out
+        m_sub = self.post_attention_layernorm(x_sub)
+        return x_sub + self._mlp(m_sub)
 
 
 class MLP2xGELU(nnx.Module):
@@ -425,8 +659,8 @@ class MLP2xGELU(nnx.Module):
         self,
         in_dim: int,
         out_dim: int,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
         *,
         rngs: nnx.Rngs,
     ):
@@ -454,15 +688,19 @@ class WeDetectRefModel(nnx.Module):
     def __init__(
         self,
         cfg: Qwen3VLRefConfig,
-        dtype: jnp.dtype = jnp.bfloat16,
-        param_dtype: jnp.dtype = jnp.bfloat16,
-        attn_impl: str | None = "cudnn",
+        dtype: DTypeLike = jnp.bfloat16,
+        param_dtype: DTypeLike = jnp.bfloat16,
+        attn_impl: AttnImpl = "cudnn",
         roi_sampling_ratio: int = 2,
+        fused_proj: bool = False,
+        prune_last_layer: bool = True,
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
         self.roi_sampling_ratio = roi_sampling_ratio
+        self.fused_proj = fused_proj
+        self.prune_last_layer = prune_last_layer
         d = cfg.text.hidden_size
 
         self.visual = Qwen3VLVisionEncoder(
@@ -473,7 +711,14 @@ class WeDetectRefModel(nnx.Module):
         )
         self.layers = nnx.List(
             [
-                Qwen3VLDecoderLayer(cfg.text, dtype=dtype, param_dtype=param_dtype, attn_impl=attn_impl, rngs=rngs)
+                Qwen3VLDecoderLayer(
+                    cfg.text,
+                    dtype=dtype,
+                    param_dtype=param_dtype,
+                    attn_impl=attn_impl,
+                    fused_proj=fused_proj,
+                    rngs=rngs,
+                )
                 for _ in range(cfg.text.num_hidden_layers)
             ]
         )
@@ -537,7 +782,7 @@ class WeDetectRefModel(nnx.Module):
 
     def _compute_text_mrope(
         self, position_ids: jax.Array, dtype: jnp.dtype
-    ) -> Tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array]:
         """Interleaved 3D M-RoPE matching ``Qwen3VLTextRotaryEmbedding``."""
         head_dim = self.cfg.text.head_dim
         inv_freq = 1.0 / (
@@ -628,9 +873,27 @@ class WeDetectRefModel(nnx.Module):
         )
         gt_bbox = bboxes.astype(jnp.float32) * scale_xy[None, :]
 
-        roi1 = roi_align_nhwc(scale1[0], gt_bbox, self.cfg.roi_output_size, 1.0 / 8.0, sampling_ratio=self.roi_sampling_ratio).astype(model_dtype)
-        roi2 = roi_align_nhwc(scale2[0], gt_bbox, self.cfg.roi_output_size, 1.0 / 16.0, sampling_ratio=self.roi_sampling_ratio).astype(model_dtype)
-        roi3 = roi_align_nhwc(scale3[0], gt_bbox, self.cfg.roi_output_size, 1.0 / 32.0, sampling_ratio=self.roi_sampling_ratio).astype(model_dtype)
+        roi1 = roi_align_nhwc(
+            scale1[0],
+            gt_bbox,
+            self.cfg.roi_output_size,
+            1.0 / 8.0,
+            sampling_ratio=self.roi_sampling_ratio,
+        ).astype(model_dtype)
+        roi2 = roi_align_nhwc(
+            scale2[0],
+            gt_bbox,
+            self.cfg.roi_output_size,
+            1.0 / 16.0,
+            sampling_ratio=self.roi_sampling_ratio,
+        ).astype(model_dtype)
+        roi3 = roi_align_nhwc(
+            scale3[0],
+            gt_bbox,
+            self.cfg.roi_output_size,
+            1.0 / 32.0,
+            sampling_ratio=self.roi_sampling_ratio,
+        ).astype(model_dtype)
 
         # Image 2D sine positional embedding (matches generate_coordinate + 0.5 in PyTorch)
         x_range = jnp.linspace(0.0, float(grid_wm - 1), grid_wm, dtype=jnp.float32) / float(grid_wm)
@@ -656,14 +919,28 @@ class WeDetectRefModel(nnx.Module):
 
         cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
         hidden = inputs_embeds
-        for layer_idx, layer in enumerate(self.layers):
-            hidden = layer(hidden, cos, sin)
-            if layer_idx < len(deepstack_embeds):
-                hidden = hidden.at[0, image_token_indices, :].add(
-                    deepstack_embeds[layer_idx].astype(hidden.dtype)
-                )
+        num_layers = len(self.layers)
+        if self.prune_last_layer and num_layers > len(deepstack_embeds):
+            for layer_idx in range(num_layers - 1):
+                hidden = self.layers[layer_idx](hidden, cos, sin)
+                if layer_idx < len(deepstack_embeds):
+                    hidden = hidden.at[0, image_token_indices, :].add(
+                        deepstack_embeds[layer_idx].astype(hidden.dtype)
+                    )
+            # Final layer: exact causal pruning to only the R <object> tokens.
+            obj_hidden = self.layers[num_layers - 1].forward_subset(
+                hidden, cos, sin, object_token_indices
+            )
+            obj_hidden = self.norm(obj_hidden)[0]  # (R, D)
+        else:
+            for layer_idx, layer in enumerate(self.layers):
+                hidden = layer(hidden, cos, sin)
+                if layer_idx < len(deepstack_embeds):
+                    hidden = hidden.at[0, image_token_indices, :].add(
+                        deepstack_embeds[layer_idx].astype(hidden.dtype)
+                    )
+            hidden = self.norm(hidden)
+            obj_hidden = hidden[0, object_token_indices, :]  # (R, D)
 
-        hidden = self.norm(hidden)
-        obj_hidden = hidden[0, object_token_indices, :]  # (R, D)
         logits = self.out_proj(obj_hidden).squeeze(-1).astype(jnp.float32)
         return jax.nn.sigmoid(logits)

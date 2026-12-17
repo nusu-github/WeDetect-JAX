@@ -12,12 +12,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -252,13 +256,47 @@ Manifest load_manifest(const std::string& path) {
   return m;
 }
 
-PJRT_Buffer* upload_buffer(
+// RAII POSIX mmap wrapper for zero-copy pipelined Safetensors -> GPU DMA upload.
+struct MappedFile {
+  void* ptr = MAP_FAILED;
+  size_t size = 0;
+  int fd = -1;
+
+  explicit MappedFile(const std::string& path) {
+    fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("open() failed: " + path);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+      ::close(fd);
+      throw std::runtime_error("fstat() failed: " + path);
+    }
+    size = static_cast<size_t>(st.st_size);
+    if (size > 0) {
+      ptr = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (ptr == MAP_FAILED) {
+        ::close(fd);
+        throw std::runtime_error("mmap() failed: " + path);
+      }
+      // Hint sequential prefetch to kernel page cache for large 2B/4B Safetensors weights.
+      ::madvise(ptr, size, MADV_SEQUENTIAL);
+    }
+  }
+  ~MappedFile() {
+    if (ptr != MAP_FAILED && size > 0) ::munmap(ptr, size);
+    if (fd >= 0) ::close(fd);
+  }
+  MappedFile(const MappedFile&) = delete;
+  MappedFile& operator=(const MappedFile&) = delete;
+};
+
+PJRT_Buffer* upload_buffer_async(
     const PJRT_Api* api,
     PJRT_Client* client,
     PJRT_Device* device,
     const void* data,
     PJRT_Buffer_Type dtype,
-    const std::vector<int64_t>& dims) {
+    const std::vector<int64_t>& dims,
+    PJRT_Event** out_done_event) {
   PJRT_Client_BufferFromHostBuffer_Args args{};
   args.struct_size = PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
   args.client = client;
@@ -266,11 +304,25 @@ PJRT_Buffer* upload_buffer(
   args.type = dtype;
   args.dims = dims.empty() ? nullptr : dims.data();
   args.num_dims = dims.size();
-  args.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+  // Keep host mmap alive until all queued async DMA events finish.
+  args.host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableUntilTransferCompletes;
   args.device = device;
   check_pjrt(api, api->PJRT_Client_BufferFromHostBuffer(&args), "BufferFromHostBuffer");
-  await_and_destroy_event(api, args.done_with_host_buffer, "BufferFromHostBuffer.await");
+  *out_done_event = args.done_with_host_buffer;
   return args.buffer;
+}
+
+PJRT_Buffer* upload_buffer(
+    const PJRT_Api* api,
+    PJRT_Client* client,
+    PJRT_Device* device,
+    const void* data,
+    PJRT_Buffer_Type dtype,
+    const std::vector<int64_t>& dims) {
+  PJRT_Event* ev = nullptr;
+  PJRT_Buffer* buf = upload_buffer_async(api, client, device, data, dtype, dims, &ev);
+  await_and_destroy_event(api, ev, "BufferFromHostBuffer.await");
+  return buf;
 }
 
 void destroy_buffer(const PJRT_Api* api, PJRT_Buffer* buf) {
@@ -419,19 +471,24 @@ int main(int argc, char** argv) {
     auto t_w0 = std::chrono::steady_clock::now();
     if (!manifest.weights.empty()) {
       SafeTensorsFile st = SafeTensorsFile::open(manifest.weights_safetensors);
-      std::ifstream wfs(st.path, std::ios::binary);
-      std::vector<char> scratch;
+      MappedFile mf(st.path);
+      const char* base = static_cast<const char*>(mf.ptr);
+      std::vector<PJRT_Event*> pending_events;
+      pending_events.reserve(manifest.weights.size());
       for (const auto& w : manifest.weights) {
         auto it = st.entries.find(w.name);
         if (it == st.entries.end()) {
           throw std::runtime_error("Weight key not found in safetensors: " + w.name);
         }
         const auto& e = it->second;
-        size_t nbytes = static_cast<size_t>(e.end - e.begin);
-        scratch.resize(nbytes);
-        wfs.seekg(static_cast<std::streamoff>(st.data_offset + e.begin), std::ios::beg);
-        wfs.read(scratch.data(), static_cast<std::streamsize>(nbytes));
-        arg_buffers.push_back(upload_buffer(api, client, device, scratch.data(), w.dtype, w.dims));
+        const void* tensor_ptr = base + st.data_offset + e.begin;
+        PJRT_Event* ev = nullptr;
+        arg_buffers.push_back(upload_buffer_async(api, client, device, tensor_ptr, w.dtype, w.dims, &ev));
+        if (ev) pending_events.push_back(ev);
+      }
+      // Await all pipelined H2D DMA transfers before unmapping the Safetensors file.
+      for (PJRT_Event* ev : pending_events) {
+        await_and_destroy_event(api, ev, "WeightUpload.await");
       }
     }
     auto t_w1 = std::chrono::steady_clock::now();

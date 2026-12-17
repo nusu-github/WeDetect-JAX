@@ -1,7 +1,6 @@
 """Typed configuration dataclasses for WeDetect, WeDetect-Uni, XLM-RoBERTa, and WeDetect-Ref."""
 
 from dataclasses import dataclass
-from typing import Tuple
 
 
 @dataclass(frozen=True)
@@ -39,14 +38,14 @@ class WeDetectConfig:
     """Configuration for WeDetect / WeDetect-Uni vision tower variants."""
 
     variant: str
-    depths: Tuple[int, int, int, int]
-    dims: Tuple[int, int, int, int]
+    depths: tuple[int, int, int, int]
+    dims: tuple[int, int, int, int]
     neck_scale_factor: float
-    neck_num_repeats: Tuple[int, int, int, int]
-    head_in_channels: Tuple[int, int, int]
+    neck_num_repeats: tuple[int, int, int, int]
+    head_in_channels: tuple[int, int, int]
     embed_dims: int = 768
     reg_max: int = 16
-    strides: Tuple[int, int, int] = (8, 16, 32)
+    strides: tuple[int, int, int] = (8, 16, 32)
     img_size: int = 640
     num_prompts: int = 256
     language_variant: str = "base"
@@ -103,7 +102,7 @@ class Qwen3VLVisionConfig:
     spatial_merge_size: int = 2
     num_position_embeddings: int = 2304
     out_hidden_size: int = 2048
-    deepstack_visual_indexes: Tuple[int, ...] = (5, 11, 17)
+    deepstack_visual_indexes: tuple[int, ...] = (5, 11, 17)
     layer_norm_eps: float = 1e-6
 
 
@@ -120,7 +119,7 @@ class Qwen3VLTextConfig:
     head_dim: int = 128
     rms_norm_eps: float = 1e-6
     rope_theta: float = 5_000_000.0
-    mrope_section: Tuple[int, int, int] = (24, 20, 20)
+    mrope_section: tuple[int, int, int] = (24, 20, 20)
     mrope_interleaved: bool = True
     tie_word_embeddings: bool = True
 

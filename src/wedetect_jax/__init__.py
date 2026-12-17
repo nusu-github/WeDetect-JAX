@@ -7,7 +7,7 @@ from wedetect_jax.config import (
 )
 
 __all__ = [
+    "Qwen3VLRefConfig",
     "WeDetectConfig",
     "XLMRobertaConfig",
-    "Qwen3VLRefConfig",
 ]

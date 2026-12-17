@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -44,11 +45,15 @@ def main():
     if args.mode == "wedetect":
         prompts = [p.strip() for p in args.text.split(",") if p.strip()]
         lang_var = "large" if args.variant == "large" else "base"
-        tok = AutoTokenizer.from_pretrained(str(ROOT / f"assets/tokenizers/xlm-roberta-{lang_var}"))
+        tok = cast(
+            Any,
+            AutoTokenizer.from_pretrained(str(ROOT / f"assets/tokenizers/xlm-roberta-{lang_var}")),
+        )
         enc = tok(text=prompts, return_tensors="np", padding=True)
 
         txt_model = load_text_safetensors(
-            lang_var, ROOT / f"checkpoints_jax/wedetect/wedetect_{args.variant}_text_jax.safetensors"
+            lang_var,
+            ROOT / f"checkpoints_jax/wedetect/wedetect_{args.variant}_text_jax.safetensors",
         )
         txt_feats = jax.jit(lambda ids, m: txt_model(ids, m, l2_normalize=True))(
             jnp.asarray(enc["input_ids"], dtype=jnp.int32),
@@ -63,10 +68,14 @@ def main():
         boxes, scores = jax.jit(lambda im, t: vis_model(im, t, normalize_text=False))(
             jnp.asarray(img_nhwc, dtype=dtype), txt_feats.astype(dtype)
         )
-        nms = host_batched_nms(np.asarray(boxes[0]), np.asarray(scores[0]), score_thr=args.score_thr)
+        nms = host_batched_nms(
+            np.asarray(boxes[0]), np.asarray(scores[0]), score_thr=args.score_thr
+        )
         rescaled = rescale_bboxes(nms["bboxes"], ratio, offset, ori_shape)
-        for box, sc, lb in zip(rescaled, nms["scores"], nms["labels"]):
-            print(f"  {prompts[int(lb)]:8s} | score={float(sc):.3f} | xyxy={np.round(box, 1).tolist()}")
+        for box, sc, lb in zip(rescaled, nms["scores"], nms["labels"], strict=True):
+            print(
+                f"  {prompts[int(lb)]:8s} | score={float(sc):.3f} | xyxy={np.round(box, 1).tolist()}"
+            )
     else:
         import sys
 
@@ -93,8 +102,10 @@ def main():
             match_thr=args.score_thr,
         )
         rescaled = rescale_bboxes(res["bboxes"], ratio, offset, ori_shape)
-        for box, sc, lb in zip(rescaled[:15], res["scores"][:15], res["labels"][:15]):
-            print(f"  {prompt_free_name[int(lb)]:10s} | score={float(sc):.3f} | xyxy={np.round(box, 1).tolist()}")
+        for box, sc, lb in zip(rescaled[:15], res["scores"][:15], res["labels"][:15], strict=True):
+            print(
+                f"  {prompt_free_name[int(lb)]:10s} | score={float(sc):.3f} | xyxy={np.round(box, 1).tolist()}"
+            )
 
 
 if __name__ == "__main__":

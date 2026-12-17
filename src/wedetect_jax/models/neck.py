@@ -1,15 +1,14 @@
 """Pure Flax NNX CSPRepBiFPANNeck operating natively in NHWC layout."""
 
-from typing import List, Optional, Tuple
-
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import WeDetectConfig
 
 
-def _apply_activation(x: jax.Array, activation_type: Optional[str]) -> jax.Array:
+def _apply_activation(x: jax.Array, activation_type: str | None) -> jax.Array:
     if activation_type is None:
         return x
     if activation_type == "relu":
@@ -34,19 +33,21 @@ class ConvBNAct(nnx.Module):
         out_channels: int,
         kernel_size: int = 3,
         stride: int = 1,
-        activation_type: Optional[str] = "relu",
-        padding: Optional[int] = None,
+        activation_type: str | None = "relu",
+        padding: int | None = None,
         groups: int = 1,
         use_bias: bool = False,
         bn_eps: float = 1e-5,
         bn_momentum: float = 0.9,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
         pad = kernel_size // 2 if padding is None else padding
         self.activation_type = activation_type
+        self.fused_bn = fused_bn
         self.conv = nnx.Conv(
             in_features=in_channels,
             out_features=out_channels,
@@ -54,23 +55,30 @@ class ConvBNAct(nnx.Module):
             strides=(stride, stride),
             padding=((pad, pad), (pad, pad)),
             feature_group_count=groups,
-            use_bias=use_bias,
+            use_bias=(True if fused_bn else use_bias),
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
-        self.bn = nnx.BatchNorm(
-            num_features=out_channels,
-            use_running_average=True,
-            momentum=bn_momentum,
-            epsilon=bn_eps,
-            dtype=dtype,
-            param_dtype=param_dtype,
-            rngs=rngs,
+        self.bn = (
+            None
+            if fused_bn
+            else nnx.BatchNorm(
+                num_features=out_channels,
+                use_running_average=True,
+                momentum=bn_momentum,
+                epsilon=bn_eps,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
         )
 
     def __call__(self, x: jax.Array) -> jax.Array:
-        return _apply_activation(self.bn(self.conv(x)), self.activation_type)
+        x = self.conv(x)
+        if self.bn is not None:
+            x = self.bn(x)
+        return _apply_activation(x, self.activation_type)
 
 
 class BottleRep(nnx.Module):
@@ -82,8 +90,9 @@ class BottleRep(nnx.Module):
         out_channels: int,
         activation_type: str = "silu",
         use_alpha: bool = True,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -93,6 +102,7 @@ class BottleRep(nnx.Module):
             kernel_size=3,
             stride=1,
             activation_type=activation_type,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -103,6 +113,7 @@ class BottleRep(nnx.Module):
             kernel_size=3,
             stride=1,
             activation_type=activation_type,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -129,8 +140,9 @@ class RepBlock(nnx.Module):
         out_channels: int,
         n: int = 1,
         activation_type: str = "silu",
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -139,6 +151,7 @@ class RepBlock(nnx.Module):
             out_channels,
             activation_type=activation_type,
             use_alpha=True,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -151,6 +164,7 @@ class RepBlock(nnx.Module):
                     out_channels,
                     activation_type=activation_type,
                     use_alpha=True,
+                    fused_bn=fused_bn,
                     dtype=dtype,
                     param_dtype=param_dtype,
                     rngs=rngs,
@@ -175,17 +189,34 @@ class BepC3(nnx.Module):
         out_channels: int,
         n: int = 1,
         e: float = 0.5,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
         c_ = int(out_channels * e)
         self.cv1 = ConvBNAct(
-            in_channels, c_, 1, 1, "silu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            in_channels,
+            c_,
+            1,
+            1,
+            "silu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.cv2 = ConvBNAct(
-            in_channels, c_, 1, 1, "silu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            in_channels,
+            c_,
+            1,
+            1,
+            "silu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.cv3 = ConvBNAct(
             2 * c_,
@@ -193,12 +224,20 @@ class BepC3(nnx.Module):
             1,
             1,
             "silu",
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
         self.m = RepBlock(
-            c_, c_, n=n, activation_type="silu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c_,
+            c_,
+            n=n,
+            activation_type="silu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
 
     def __call__(self, x: jax.Array) -> jax.Array:
@@ -212,10 +251,11 @@ class BiFusion(nnx.Module):
 
     def __init__(
         self,
-        in_channels: Tuple[int, int],
+        in_channels: tuple[int, int],
         out_channels: int,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -225,6 +265,7 @@ class BiFusion(nnx.Module):
             1,
             1,
             "relu",
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -235,6 +276,7 @@ class BiFusion(nnx.Module):
             1,
             1,
             "relu",
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -245,6 +287,7 @@ class BiFusion(nnx.Module):
             1,
             1,
             "relu",
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
@@ -270,14 +313,13 @@ class BiFusion(nnx.Module):
             kernel_size=3,
             stride=2,
             activation_type="relu",
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
 
-    def __call__(
-        self, x0: jax.Array, x1: jax.Array, x2: jax.Array
-    ) -> jax.Array:
+    def __call__(self, x0: jax.Array, x1: jax.Array, x2: jax.Array) -> jax.Array:
         u = self.upsample(x0)
         m = self.cv1(x1)
         d = self.downsample(self.cv2(x2))
@@ -292,8 +334,9 @@ class CSPRepBiFPANNeck(nnx.Module):
     def __init__(
         self,
         cfg: WeDetectConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        fused_bn: bool = False,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
@@ -304,54 +347,102 @@ class CSPRepBiFPANNeck(nnx.Module):
             return int(self._BASE_CHANNELS[idx] * sf)
 
         self.reduce_layer0 = ConvBNAct(
-            c(4), c(5), 1, 1, "relu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(4),
+            c(5),
+            1,
+            1,
+            "relu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.Bifusion0 = BiFusion(
-            (c(3), c(2)), c(5), dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            (c(3), c(2)), c(5), fused_bn=fused_bn, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.Rep_p4 = BepC3(
-            c(5), c(5), n=r5, e=0.5, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(5),
+            c(5),
+            n=r5,
+            e=0.5,
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
 
         self.reduce_layer1 = ConvBNAct(
-            c(5), c(6), 1, 1, "relu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(5),
+            c(6),
+            1,
+            1,
+            "relu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.Bifusion1 = BiFusion(
-            (c(2), c(1)), c(6), dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            (c(2), c(1)), c(6), fused_bn=fused_bn, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.Rep_p3 = BepC3(
-            c(6), c(6), n=r6, e=0.5, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(6),
+            c(6),
+            n=r6,
+            e=0.5,
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
 
         self.downsample2 = ConvBNAct(
-            c(6), c(7), 3, 2, "relu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(6),
+            c(7),
+            3,
+            2,
+            "relu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.Rep_n3 = BepC3(
             c(6) + c(7),
             c(8),
             n=r7,
             e=0.5,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
 
         self.downsample1 = ConvBNAct(
-            c(8), c(9), 3, 2, "relu", dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            c(8),
+            c(9),
+            3,
+            2,
+            "relu",
+            fused_bn=fused_bn,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.Rep_n4 = BepC3(
             c(5) + c(9),
             c(10),
             n=r8,
             e=0.5,
+            fused_bn=fused_bn,
             dtype=dtype,
             param_dtype=param_dtype,
             rngs=rngs,
         )
 
     def __call__(
-        self, inputs: Tuple[jax.Array, jax.Array, jax.Array, jax.Array]
-    ) -> List[jax.Array]:
+        self, inputs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    ) -> list[jax.Array]:
         x3, x2, x1, x0 = inputs
 
         fpn_out0 = self.reduce_layer0(x0)

@@ -1,6 +1,6 @@
 """Image pre-processing, static-shape JAX NMS, host NMS, and WeDetect-Anything matching."""
 
-from typing import Dict, Tuple
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -10,10 +10,10 @@ from PIL import Image
 
 def letterbox_pil(
     img: Image.Image,
-    new_shape: Tuple[int, int] = (640, 640),
-    color: Tuple[int, int, int] = (114, 114, 114),
+    new_shape: tuple[int, int] = (640, 640),
+    color: tuple[int, int, int] = (114, 114, 114),
     scale_up: bool = True,
-) -> Tuple[np.ndarray, float, Tuple[float, float], Tuple[int, int]]:
+) -> tuple[np.ndarray, float, tuple[float, float], tuple[int, int]]:
     """Resize a PIL RGB image preserving aspect ratio with constant padding.
 
     Returns:
@@ -27,7 +27,7 @@ def letterbox_pil(
     if not scale_up:
         r = min(r, 1.0)
 
-    new_unpad = (int(round(ori_w * r)), int(round(ori_h * r)))
+    new_unpad = (round(ori_w * r), round(ori_h * r))
     img_resized = img.resize(new_unpad, Image.Resampling.BILINEAR)
 
     dw, dh = target_w - new_unpad[0], target_h - new_unpad[1]
@@ -42,8 +42,8 @@ def letterbox_pil(
 def rescale_bboxes(
     bboxes: np.ndarray,
     ratio: float,
-    offset: Tuple[float, float],
-    ori_shape: Tuple[int, int],
+    offset: tuple[float, float],
+    ori_shape: tuple[int, int],
 ) -> np.ndarray:
     """Undo letterbox padding and scaling, clipping xyxy boxes to ``(ori_h, ori_w)``."""
     out = bboxes.astype(np.float32).copy()
@@ -79,7 +79,7 @@ def static_padded_nms(
     pre_nms_topk: int = 300,
     max_dets: int = 100,
     class_aware: bool = True,
-) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Static-shape, JIT- and ``jax.export``-compatible greedy NMS.
 
     Suitable for single-graph XSE / Direct PJRT / LiteRT deployment where dynamic
@@ -132,15 +132,9 @@ def static_padded_nms(
         best_score = eff_scores[best]
         is_valid = best_score > score_thr
 
-        ob = jax.lax.cond(
-            is_valid, lambda x: x.at[step].set(cand_boxes[best]), lambda x: x, ob
-        )
-        os_ = jax.lax.cond(
-            is_valid, lambda x: x.at[step].set(best_score), lambda x: x, os_
-        )
-        ol = jax.lax.cond(
-            is_valid, lambda x: x.at[step].set(cand_labels[best]), lambda x: x, ol
-        )
+        ob = jax.lax.cond(is_valid, lambda x: x.at[step].set(cand_boxes[best]), lambda x: x, ob)
+        os_ = jax.lax.cond(is_valid, lambda x: x.at[step].set(best_score), lambda x: x, os_)
+        ol = jax.lax.cond(is_valid, lambda x: x.at[step].set(cand_labels[best]), lambda x: x, ol)
         ov = ov.at[step].set(is_valid)
 
         # Suppress best and all overlapping candidates of same class.
@@ -161,7 +155,7 @@ def host_batched_nms(
     iou_thr: float = 0.7,
     pre_nms_topk: int = 30000,
     max_dets: int = 300,
-) -> Dict[str, np.ndarray]:
+) -> dict[str, np.ndarray]:
     """NumPy host-side class-aware NMS mirroring ``deploy/eval_onnx.py``."""
     bboxes = np.asarray(bboxes, dtype=np.float32)
     scores = np.asarray(scores, dtype=np.float32)
@@ -219,19 +213,17 @@ def proposal_nms_and_vocab_match(
     bboxes: np.ndarray,
     embeds: np.ndarray,
     text_bank: np.ndarray,
-    grid_sizes: Tuple[int, int, int],
-    level_scales: Tuple[float, float, float],
-    level_biases: Tuple[float, float, float],
+    grid_sizes: Sequence[int],
+    level_scales: Sequence[float],
+    level_biases: Sequence[float],
     obj_thr: float = 0.1,
     iou_thr: float = 0.7,
     keep_top_k: int = 100,
     match_thr: float = 0.4,
-) -> Dict[str, np.ndarray]:
+) -> dict[str, np.ndarray]:
     """WeDetect-Anything post-processing: objectness NMS -> vocabulary cosine match."""
     obj = scores.max(axis=1, keepdims=True)  # (N, 1)
-    nms_res = host_batched_nms(
-        bboxes, obj, score_thr=obj_thr, iou_thr=iou_thr, max_dets=keep_top_k
-    )
+    nms_res = host_batched_nms(bboxes, obj, score_thr=obj_thr, iou_thr=iou_thr, max_dets=keep_top_k)
     anchor_idx = nms_res["anchor_indices"]
     if anchor_idx.size == 0:
         return {
@@ -242,14 +234,16 @@ def proposal_nms_and_vocab_match(
         }
 
     box_scales = np.concatenate(
-        [np.full(g, s, dtype=np.float32) for g, s in zip(grid_sizes, level_scales)]
+        [np.full(g, s, dtype=np.float32) for g, s in zip(grid_sizes, level_scales, strict=True)]
     )
     box_biases = np.concatenate(
-        [np.full(g, b, dtype=np.float32) for g, b in zip(grid_sizes, level_biases)]
+        [np.full(g, b, dtype=np.float32) for g, b in zip(grid_sizes, level_biases, strict=True)]
     )
 
     kept_embeds = embeds[anchor_idx].astype(np.float32)  # (M, C)
-    logits = (kept_embeds @ text_bank.astype(np.float32).T) * box_scales[anchor_idx, None] + box_biases[anchor_idx, None]
+    logits = (kept_embeds @ text_bank.astype(np.float32).T) * box_scales[
+        anchor_idx, None
+    ] + box_biases[anchor_idx, None]
     probs = 1.0 / (1.0 + np.exp(-logits))
     best_cls = np.argmax(probs, axis=-1).astype(np.int32)
     best_conf = probs[np.arange(len(anchor_idx)), best_cls]

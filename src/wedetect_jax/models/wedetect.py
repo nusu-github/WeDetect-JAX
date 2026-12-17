@@ -1,10 +1,9 @@
 """Top-level Flax NNX WeDetect, WeDetect-Uni, and WeDetect-Anything detectors."""
 
-from typing import Tuple
-
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 
 from wedetect_jax.config import WeDetectConfig
 from wedetect_jax.models.convnext import ConvNeXtBackbone
@@ -26,20 +25,22 @@ class WeDetectVisionTower(nnx.Module):
     def __init__(
         self,
         cfg: WeDetectConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
+        fused: bool = False,
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
+        self.fused = fused
         self.backbone = ConvNeXtBackbone(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_gamma=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.neck = CSPRepBiFPANNeck(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_bn=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.bbox_head = YOLOWorldHead(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_bn=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
 
     def __call__(
@@ -47,7 +48,7 @@ class WeDetectVisionTower(nnx.Module):
         image: jax.Array,
         txt_feats: jax.Array,
         normalize_text: bool = True,
-    ) -> Tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array]:
         img_feats = self.backbone(image)
         neck_feats = self.neck(img_feats)
         bboxes, scores = self.bbox_head(
@@ -77,26 +78,26 @@ class WeDetectProposalTower(nnx.Module):
     def __init__(
         self,
         cfg: WeDetectConfig,
-        dtype: jnp.dtype = jnp.float32,
-        param_dtype: jnp.dtype = jnp.float32,
+        dtype: DTypeLike = jnp.float32,
+        param_dtype: DTypeLike = jnp.float32,
+        fused: bool = False,
         *,
         rngs: nnx.Rngs,
     ):
         self.cfg = cfg
+        self.fused = fused
         self.backbone = ConvNeXtBackbone(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_gamma=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.neck = CSPRepBiFPANNeck(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_bn=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.bbox_head = YOLOWorldHead(
-            cfg, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg, fused_bn=fused, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        self.embeddings = nnx.Param(
-            jnp.zeros((cfg.num_prompts, cfg.embed_dims), dtype=param_dtype)
-        )
+        self.embeddings = nnx.Param(jnp.zeros((cfg.num_prompts, cfg.embed_dims), dtype=param_dtype))
 
-    def __call__(self, image: jax.Array) -> Tuple[jax.Array, jax.Array, jax.Array]:
+    def __call__(self, image: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         img_feats = self.backbone(image)
         neck_feats = self.neck(img_feats)
         # Note: upstream VisionProposalDeployModel uses raw self.embeddings without extra L2 norm
@@ -110,13 +111,10 @@ class WeDetectProposalTower(nnx.Module):
         )
         return scores, bboxes, embeds
 
-    def get_level_scale_bias(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    def get_level_scale_bias(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """Return per-level ``(exp(logit_scale), bias)`` for WeDetect-Anything matching."""
         scales = tuple(
-            float(jnp.exp(c.logit_scale[...]).reshape(()))
-            for c in self.bbox_head.cls_contrasts
+            float(jnp.exp(c.logit_scale[...]).reshape(())) for c in self.bbox_head.cls_contrasts
         )
-        biases = tuple(
-            float(c.bias[...].reshape(())) for c in self.bbox_head.cls_contrasts
-        )
+        biases = tuple(float(c.bias[...].reshape(())) for c in self.bbox_head.cls_contrasts)
         return scales, biases

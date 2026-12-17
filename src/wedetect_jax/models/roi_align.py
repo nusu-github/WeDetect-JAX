@@ -4,9 +4,7 @@ import jax
 import jax.numpy as jnp
 
 
-def _bilinear_interpolate_nhwc(
-    feat: jax.Array, y: jax.Array, x: jax.Array
-) -> jax.Array:
+def _bilinear_interpolate_nhwc(feat: jax.Array, y: jax.Array, x: jax.Array) -> jax.Array:
     """Exact torchvision C++ bilinear_interpolate semantics on an ``(H, W, C)`` map.
 
     Args:
@@ -102,7 +100,7 @@ def roi_align_nhwc(
         roi_height = jnp.maximum(roi_end_h - roi_start_h, 1.0)
 
     bin_size_h = roi_height / float(output_size)  # (R,)
-    bin_size_w = roi_width / float(output_size)   # (R,)
+    bin_size_w = roi_width / float(output_size)  # (R,)
 
     if sampling_ratio > 0:
         grid_cap = sampling_ratio
@@ -115,8 +113,8 @@ def roi_align_nhwc(
 
     ph = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
     pw = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
-    iy = jnp.arange(grid_cap, dtype=jnp.float32)     # (G,)
-    ix = jnp.arange(grid_cap, dtype=jnp.float32)     # (G,)
+    iy = jnp.arange(grid_cap, dtype=jnp.float32)  # (G,)
+    ix = jnp.arange(grid_cap, dtype=jnp.float32)  # (G,)
 
     # Shapes:
     # y_coords: (R, P, G), x_coords: (R, P, G)

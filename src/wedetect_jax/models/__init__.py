@@ -13,16 +13,16 @@ from wedetect_jax.models.wedetect import WeDetectProposalTower, WeDetectVisionTo
 from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower
 
 __all__ = [
-    "ConvNeXtBackbone",
-    "CSPRepBiFPANNeck",
     "BNContrastiveHead",
-    "YOLOWorldHead",
-    "make_grid_priors",
-    "XLMRobertaTextTower",
-    "WeDetectVisionTower",
+    "CSPRepBiFPANNeck",
+    "ConvNeXtBackbone",
     "WeDetectProposalTower",
-    "roi_align_nhwc",
     "WeDetectRefModel",
-    "precompute_vision_grid_arrays",
+    "WeDetectVisionTower",
+    "XLMRobertaTextTower",
+    "YOLOWorldHead",
     "compute_mrope_position_ids_single",
+    "make_grid_priors",
+    "precompute_vision_grid_arrays",
+    "roi_align_nhwc",
 ]
