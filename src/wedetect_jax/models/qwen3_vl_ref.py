@@ -30,6 +30,33 @@ from wedetect_jax.models.roi_align import roi_align_nhwc
 from wedetect_jax.types import RefKVCache, RefVisualCache
 
 AttnImpl = Literal["cudnn", "xla", "turing_chunked"] | None
+KVQuantMode = Literal["none", "fp8", "int8"]
+
+
+def _quantize_kv(x: jax.Array, mode: KVQuantMode) -> tuple[jax.Array, jax.Array | None]:
+    """Optionally quantize K/V tensors per token-head to ``float8_e4m3fn`` or ``int8`` (2× smaller)."""
+    if mode == "none":
+        return x, None
+    xf = x.astype(jnp.float32)
+    if mode == "fp8":
+        scale = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), 1e-8) / 448.0
+        q = jnp.clip(xf / scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+        return q, scale.astype(x.dtype)
+    if mode == "int8":
+        scale = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), 1e-8) / 127.0
+        q = jnp.clip(jnp.round(xf / scale), -127.0, 127.0).astype(jnp.int8)
+        return q, scale.astype(x.dtype)
+    raise ValueError(f"Unsupported kv_quant mode: {mode!r} (expected 'none', 'fp8', or 'int8')")
+
+
+def _infer_kv_quant_mode(kv_cache: RefKVCache) -> KVQuantMode:
+    if kv_cache.k_scale is None or kv_cache.v_scale is None:
+        return "none"
+    if kv_cache.k.dtype == jnp.float8_e4m3fn:
+        return "fp8"
+    if kv_cache.k.dtype == jnp.int8:
+        return "int8"
+    raise ValueError(f"Unsupported quantized KV cache dtype: {kv_cache.k.dtype}")
 
 
 def _resolve_dpa_impl(attn_impl: AttnImpl) -> Literal["cudnn", "xla"] | None:
@@ -697,6 +724,83 @@ class Qwen3VLDecoderLayer(nnx.Module):
         out, _, _ = self.forward_prefill_with_kv(x, cos, sin, attention_mask=attention_mask)
         return out
 
+    def _decode_prepare_qkv(
+        self,
+        x_step: jax.Array,
+        cos_step: jax.Array,
+        sin_step: jax.Array,
+        kv_quant: KVQuantMode = "none",
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array | None, Any]:
+        h = self.input_layernorm(x_step)
+        q, k, v = self._project_qkv(h)  # (B, 1, H, D)
+        q = (q * cos_step + _rotate_half(q) * sin_step).astype(h.dtype)
+        k = (k * cos_step + _rotate_half(k) * sin_step).astype(h.dtype)
+        k_q, k_sc = _quantize_kv(k, kv_quant)
+        v_q, v_sc = _quantize_kv(v, kv_quant)
+        return q, k_q, v_q, k_sc, v_sc, h.dtype
+
+    def _decode_attn_and_mlp(
+        self,
+        x_step: jax.Array,
+        q: jax.Array,
+        layer_k_cache: jax.Array,
+        layer_v_cache: jax.Array,
+        cache_pos: jax.Array,
+        h_dtype: Any,
+        layer_k_scale: jax.Array | None = None,
+        layer_v_scale: jax.Array | None = None,
+    ) -> jax.Array:
+        b = x_step.shape[0]
+        g = self.num_heads // self.num_kv_heads
+        q_g = q.reshape(b, 1, self.num_kv_heads, g, self.head_dim)
+        scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
+
+        if layer_k_scale is not None:
+            k_eff = layer_k_cache.astype(h_dtype)
+            logits = (
+                jnp.einsum("bqhgd,bshd->bhgqs", q_g, k_eff, preferred_element_type=jnp.float32)
+                * scale
+            )
+            k_sc = jnp.swapaxes(layer_k_scale[..., 0], 1, 2)[:, :, None, None, :].astype(
+                jnp.float32
+            )
+            logits = logits * k_sc
+        else:
+            logits = (
+                jnp.einsum(
+                    "bqhgd,bshd->bhgqs", q_g, layer_k_cache, preferred_element_type=jnp.float32
+                )
+                * scale
+            )
+
+        valid_kv = jnp.arange(layer_k_cache.shape[1], dtype=jnp.int32) <= cache_pos
+        logits = jnp.where(valid_kv[None, None, None, None, :], logits, -1e9)
+        probs = jax.nn.softmax(logits, axis=-1)
+
+        if layer_v_scale is not None:
+            v_sc = jnp.swapaxes(layer_v_scale[..., 0], 1, 2)[:, :, None, None, :].astype(
+                jnp.float32
+            )
+            probs_v = (probs * v_sc).astype(h_dtype)
+            ctx = jnp.einsum(
+                "bhgqs,bshd->bqhgd",
+                probs_v,
+                layer_v_cache.astype(h_dtype),
+                preferred_element_type=jnp.float32,
+            ).astype(h_dtype)
+        else:
+            ctx = jnp.einsum(
+                "bhgqs,bshd->bqhgd",
+                probs.astype(h_dtype),
+                layer_v_cache,
+                preferred_element_type=jnp.float32,
+            ).astype(h_dtype)
+
+        attn_out = self.o_proj(ctx.reshape(b, 1, self.num_heads * self.head_dim))
+        y = x_step + attn_out
+        m = self.post_attention_layernorm(y)
+        return y + self._mlp(m)
+
     def forward_decode_one(
         self,
         x_step: jax.Array,
@@ -707,37 +811,15 @@ class Qwen3VLDecoderLayer(nnx.Module):
         cache_pos: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Single-token autoregressive step updating static ``(B, max_len, kv_heads, head_dim)`` KV cache."""
-        b = x_step.shape[0]
-        h = self.input_layernorm(x_step)
-        q, k, v = self._project_qkv(h)  # (B, 1, H, D)
-
-        q = (q * cos_step + _rotate_half(q) * sin_step).astype(h.dtype)
-        k = (k * cos_step + _rotate_half(k) * sin_step).astype(h.dtype)
-
+        q, k, v, _, _, h_dtype = self._decode_prepare_qkv(x_step, cos_step, sin_step, "none")
         new_k = jax.lax.dynamic_update_slice(
             layer_k_cache, k.astype(layer_k_cache.dtype), (0, cache_pos, 0, 0)
         )
         new_v = jax.lax.dynamic_update_slice(
             layer_v_cache, v.astype(layer_v_cache.dtype), (0, cache_pos, 0, 0)
         )
-
-        g = self.num_heads // self.num_kv_heads
-        q_g = q.reshape(b, 1, self.num_kv_heads, g, self.head_dim)
-        scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
-        logits = (
-            jnp.einsum("bqhgd,bshd->bhgqs", q_g, new_k, preferred_element_type=jnp.float32) * scale
-        )
-        valid_kv = jnp.arange(new_k.shape[1], dtype=jnp.int32) <= cache_pos
-        logits = jnp.where(valid_kv[None, None, None, None, :], logits, -1e9)
-        probs = jax.nn.softmax(logits, axis=-1).astype(h.dtype)
-        ctx = jnp.einsum(
-            "bhgqs,bshd->bqhgd", probs, new_v, preferred_element_type=jnp.float32
-        ).astype(h.dtype)
-        attn_out = self.o_proj(ctx.reshape(b, 1, self.num_heads * self.head_dim))
-
-        y = x_step + attn_out
-        m = self.post_attention_layernorm(y)
-        return y + self._mlp(m), new_k, new_v
+        out = self._decode_attn_and_mlp(x_step, q, new_k, new_v, cache_pos, h_dtype)
+        return out, new_k, new_v
 
     def forward_subset(
         self,
@@ -1423,9 +1505,18 @@ class WeDetectRefModel(nnx.Module):
         batch_size: int = 1,
         max_cache_len: int = 2048,
         dtype: DTypeLike | None = None,
+        kv_quant: KVQuantMode = "none",
     ) -> RefKVCache:
-        """Allocate a static-shape ``RefKVCache`` for JIT-compiled token generation."""
-        cache_dtype = self.norm.weight[...].dtype if dtype is None else dtype
+        """Allocate a static-shape ``RefKVCache`` (BF16/FP16 or 2× smaller FP8/INT8)."""
+        scale_dtype = self.norm.weight[...].dtype if dtype is None else dtype
+        if kv_quant == "fp8":
+            cache_dtype: DTypeLike = jnp.float8_e4m3fn
+        elif kv_quant == "int8":
+            cache_dtype = jnp.int8
+        elif kv_quant == "none":
+            cache_dtype = scale_dtype
+        else:
+            raise ValueError(f"Unsupported kv_quant mode: {kv_quant!r}")
         shape = (
             len(self.layers),
             batch_size,
@@ -1433,11 +1524,26 @@ class WeDetectRefModel(nnx.Module):
             self.cfg.text.num_key_value_heads,
             self.cfg.text.head_dim,
         )
+        if kv_quant != "none":
+            sc_shape = (
+                len(self.layers),
+                batch_size,
+                max_cache_len,
+                self.cfg.text.num_key_value_heads,
+                1,
+            )
+            k_scale: jax.Array | None = jnp.ones(sc_shape, dtype=scale_dtype)
+            v_scale: jax.Array | None = jnp.ones(sc_shape, dtype=scale_dtype)
+        else:
+            k_scale = None
+            v_scale = None
         return RefKVCache(
             k=jnp.zeros(shape, dtype=cache_dtype),
             v=jnp.zeros(shape, dtype=cache_dtype),
             cache_pos=jnp.asarray(0, dtype=jnp.int32),
             rope_delta=jnp.asarray(0, dtype=jnp.int32),
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     def prefill_for_generation(
@@ -1449,6 +1555,7 @@ class WeDetectRefModel(nnx.Module):
         *,
         attention_mask: jax.Array | None = None,
         max_cache_len: int = 2048,
+        kv_quant: KVQuantMode = "none",
         pixel_values: jax.Array | None = None,
         interp_indices: jax.Array | None = None,
         interp_weights: jax.Array | None = None,
@@ -1497,15 +1604,29 @@ class WeDetectRefModel(nnx.Module):
         pad_len = max_cache_len - s_pad
         k_layers: list[jax.Array] = []
         v_layers: list[jax.Array] = []
+        ks_layers: list[jax.Array] = []
+        vs_layers: list[jax.Array] = []
         for layer_idx, layer in enumerate(self.layers):
             hidden, k_rot, v_cur = layer.forward_prefill_with_kv(
                 hidden, cos, sin, attention_mask=attention_mask
             )
+            k_q, k_sc = _quantize_kv(k_rot, kv_quant)
+            v_q, v_sc = _quantize_kv(v_cur, kv_quant)
             if pad_len > 0:
-                k_rot = jnp.pad(k_rot, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
-                v_cur = jnp.pad(v_cur, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
-            k_layers.append(k_rot)
-            v_layers.append(v_cur)
+                k_q = jnp.pad(k_q, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+                v_q = jnp.pad(v_q, ((0, 0), (0, pad_len), (0, 0), (0, 0)))
+                if k_sc is not None and v_sc is not None:
+                    k_sc = jnp.pad(
+                        k_sc, ((0, 0), (0, pad_len), (0, 0), (0, 0)), constant_values=1.0
+                    )
+                    v_sc = jnp.pad(
+                        v_sc, ((0, 0), (0, pad_len), (0, 0), (0, 0)), constant_values=1.0
+                    )
+            k_layers.append(k_q)
+            v_layers.append(v_q)
+            if k_sc is not None and v_sc is not None:
+                ks_layers.append(k_sc)
+                vs_layers.append(v_sc)
             for tok_indices, ds_tuple in deepstack_targets:
                 if layer_idx < len(ds_tuple):
                     hidden = hidden.at[0, tok_indices, :].add(
@@ -1522,6 +1643,8 @@ class WeDetectRefModel(nnx.Module):
             v=jnp.stack(v_layers, axis=0),
             cache_pos=val_len,
             rope_delta=jnp.asarray(rope_delta, dtype=jnp.int32),
+            k_scale=jnp.stack(ks_layers, axis=0) if ks_layers else None,
+            v_scale=jnp.stack(vs_layers, axis=0) if vs_layers else None,
         )
         return first_logits, kv_cache
 
@@ -1530,7 +1653,7 @@ class WeDetectRefModel(nnx.Module):
         token_ids: jax.Array,
         kv_cache: RefKVCache,
     ) -> tuple[jax.Array, RefKVCache]:
-        """Single-step autoregressive decode updating ``RefKVCache`` without recompilation."""
+        """Single-step autoregressive decode updating 5D ``RefKVCache`` in-place (zero-copy with ``donate_argnums``)."""
         bsz = token_ids.shape[0]
         hidden = self.embed_tokens(token_ids)  # (B, 1, D)
         model_dtype = hidden.dtype
@@ -1539,27 +1662,64 @@ class WeDetectRefModel(nnx.Module):
         step_pos_ids = jnp.broadcast_to(pos_val.reshape(1, 1, 1), (3, bsz, 1))
         cos_step, sin_step = self._compute_text_mrope(step_pos_ids, model_dtype)
 
-        new_k_list: list[jax.Array] = []
-        new_v_list: list[jax.Array] = []
+        kv_quant = _infer_kv_quant_mode(kv_cache)
+        k_buf = kv_cache.k
+        v_buf = kv_cache.v
+        ks_buf = kv_cache.k_scale
+        vs_buf = kv_cache.v_scale
+        pos = kv_cache.cache_pos
+
         for layer_idx, layer in enumerate(self.layers):
-            hidden, nk, nv = layer.forward_decode_one(
-                hidden,
-                cos_step,
-                sin_step,
-                kv_cache.k[layer_idx],
-                kv_cache.v[layer_idx],
-                kv_cache.cache_pos,
+            q, k_q, v_q, k_sc, v_sc, h_dtype = layer._decode_prepare_qkv(
+                hidden, cos_step, sin_step, kv_quant
             )
-            new_k_list.append(nk)
-            new_v_list.append(nv)
+            k_buf = jax.lax.dynamic_update_slice(
+                k_buf,
+                k_q.astype(k_buf.dtype)[None, ...],
+                (layer_idx, 0, pos, 0, 0),
+            )
+            v_buf = jax.lax.dynamic_update_slice(
+                v_buf,
+                v_q.astype(v_buf.dtype)[None, ...],
+                (layer_idx, 0, pos, 0, 0),
+            )
+            if ks_buf is not None and vs_buf is not None and k_sc is not None and v_sc is not None:
+                ks_buf = jax.lax.dynamic_update_slice(
+                    ks_buf,
+                    k_sc.astype(ks_buf.dtype)[None, ...],
+                    (layer_idx, 0, pos, 0, 0),
+                )
+                vs_buf = jax.lax.dynamic_update_slice(
+                    vs_buf,
+                    v_sc.astype(vs_buf.dtype)[None, ...],
+                    (layer_idx, 0, pos, 0, 0),
+                )
+                layer_ks: jax.Array | None = ks_buf[layer_idx]
+                layer_vs: jax.Array | None = vs_buf[layer_idx]
+            else:
+                layer_ks = None
+                layer_vs = None
+
+            hidden = layer._decode_attn_and_mlp(
+                hidden,
+                q,
+                k_buf[layer_idx],
+                v_buf[layer_idx],
+                pos,
+                h_dtype,
+                layer_k_scale=layer_ks,
+                layer_v_scale=layer_vs,
+            )
 
         hidden = self.norm(hidden)
         logits = self.compute_lm_logits(hidden)[:, 0, :]  # (B, V)
         next_cache = RefKVCache(
-            k=jnp.stack(new_k_list, axis=0),
-            v=jnp.stack(new_v_list, axis=0),
-            cache_pos=kv_cache.cache_pos + jnp.asarray(1, dtype=jnp.int32),
+            k=k_buf,
+            v=v_buf,
+            cache_pos=pos + jnp.asarray(1, dtype=jnp.int32),
             rope_delta=kv_cache.rope_delta,
+            k_scale=ks_buf,
+            v_scale=vs_buf,
         )
         return logits, next_cache
 
@@ -1603,10 +1763,11 @@ def generate_text(
     top_k: int = 50,
     top_p: float = 1.0,
     seed: int = 0,
+    kv_quant: KVQuantMode = "none",
     eos_token_ids: tuple[int, ...] = EOS_TOKEN_IDS,
     tokenizer_path: str | None = None,
 ) -> tuple[str, list[int]]:
-    """Run JIT-compiled 2-phase ``prefill_for_generation`` + ``decode_one_token`` on prepared inputs."""
+    """Run JIT-compiled 2-phase ``prefill_for_generation`` + in-place ``decode_one_token``."""
     s_pad = int(prepared_inputs["input_ids"].shape[1])
     max_cache_len = math.ceil((s_pad + max_new_tokens + 1) / 128) * 128
     grid_hm = int(prepared_inputs.get("grid_hm", 0))
@@ -1644,6 +1805,7 @@ def generate_text(
             rope_delta=rope_delta,
             attention_mask=attention_mask,
             max_cache_len=max_cache_len,
+            kv_quant=kv_quant,
             pixel_values=pixel_values,
             interp_indices=interp_indices,
             interp_weights=interp_weights,
@@ -1661,10 +1823,23 @@ def generate_text(
             video_token_indices=video_token_indices,
         )
 
-    @jax.jit
-    def _jit_decode(st: Any, tok: jax.Array, cache: RefKVCache) -> tuple[jax.Array, RefKVCache]:
+    @jax.jit(donate_argnums=(2,))
+    def _jit_decode_step(
+        st: Any,
+        tok: jax.Array,
+        cache: RefKVCache,
+        step_key: jax.Array,
+    ) -> tuple[jax.Array, RefKVCache]:
         m = nnx.merge(graphdef, st)
-        return m.decode_one_token(tok, cache)
+        step_logits, next_cache = m.decode_one_token(tok, cache)
+        sampled = sample_next_token(
+            step_logits,
+            rng_key=step_key if temperature > 0.0 else None,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+        )
+        return sampled, next_cache
 
     def _opt_arr(key: str) -> jax.Array | None:
         val = prepared_inputs.get(key)
@@ -1696,22 +1871,23 @@ def generate_text(
     generated_ids: list[int] = []
     eos_set = set(eos_token_ids)
 
+    rng, first_key = jax.random.split(rng)
+    next_tok = sample_next_token(
+        logits,
+        rng_key=first_key if temperature > 0.0 else None,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+    )
     for _ in range(max_new_tokens):
-        rng, step_key = jax.random.split(rng)
-        next_tok = sample_next_token(
-            logits,
-            rng_key=step_key if temperature > 0.0 else None,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-        )
         tok_id = int(jax.device_get(next_tok)[0, 0])
         if tok_id in eos_set:
             break
         generated_ids.append(tok_id)
         if len(generated_ids) >= max_new_tokens:
             break
-        logits, kv_cache = _jit_decode(state, next_tok, kv_cache)
+        rng, step_key = jax.random.split(rng)
+        next_tok, kv_cache = _jit_decode_step(state, next_tok, kv_cache, step_key)
 
     tok = load_qwen3_vl_tokenizer(tokenizer_path)
     text = tok.decode(generated_ids, skip_special_tokens=True)

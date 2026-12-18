@@ -11,8 +11,8 @@
   - **`WeDetect-Ref` 2B & 4B (`WeDetectRefModel`)**:
     - Pure Python + NumPy `qwen3_vl_preprocess.py` (`smart_resize`, RGBA white composite, Bicubic `patchify_image_np` & multi-frame `patchify_video_np`, 3D M-RoPE, static bucket padding with `R == 0` empty-proposal support).
     - Stage 3 single-pass `<object>` referring classifier (`out_proj`, ViT+RoI caching `encode_image_and_rois` + `score_proposals_from_cached`, exact last-layer `<object>` pruning).
-    - Stage 1/2 generative region-aware VLM (`qwen3vl_grounding.py` port with tied/untied `lm_head` and static-shape `RefKVCache` autoregressive decoding `generate_text`).
-  - **Auto-Detecting Checkpoint Loaders**: `load_vision_safetensors`, `load_proposal_safetensors`, and `load_ref_safetensors` transparently load unfused training weights, FP64-folded FP16 weights, `QuantizedLinear` W8A8/W8A16 INT8, fast 2D `FP8Linear`, portable `Int4Linear` (group-wise W4A16 packed `U8` -> `jnp.int4`), Blackwell `MXFP8Linear` & `NVFP4Linear` (`jax.nn.scaled_matmul`), and `QuantizedEmbed` (8-bit/4-bit `embed_tokens`) `.safetensors` (plus zero-warning `orbax.checkpoint.experimental.v1` `CheckpointLayout.SAFETENSORS`).
+    - Stage 1/2 generative region-aware VLM (`qwen3vl_grounding.py` port with tied/untied `lm_head`, fused zero-temp `M=1` GEMV & `QuantizedEmbed.attend`, donated in-place 5D `RefKVCache`, and 2× smaller per-token-head `fp8`/`int8` KV-cache compression `--kv-quant`).
+  - **Auto-Detecting Checkpoint Loaders**: `load_vision_safetensors`, `load_proposal_safetensors`, and `load_ref_safetensors` transparently load unfused training weights, FP64-folded FP16 weights, `QuantizedLinear` W8A8/W8A16 INT8, fast 2D `FP8Linear`, portable `Int4Linear` (group-wise W4A16 packed `U8` -> `jnp.int4`), Blackwell `MXFP8Linear` & `NVFP4Linear` (`jax.nn.scaled_matmul` + `set_convnext_mlp_tiling` L2 H-strip tiling), and `QuantizedEmbed` (8-bit/4-bit `embed_tokens`) `.safetensors` (plus zero-warning `orbax.checkpoint.experimental.v1` `CheckpointLayout.SAFETENSORS`).
 - **Complete Training & Evaluation Suites**:
   - **Training (`src/wedetect_jax/training/`)**: `BatchTaskAlignedAssigner`, YOLOv5 CIoU + Soft-BCE + DFL (`yolo_world_loss`), `WeDetect` 4 modes (`ov_full`, `ov_mask_refine` with 1,000-vertex polygon resampling & `merge_multi_segment`, `closed_set`, `uni_*` 3 freeze levels), `WeDetect-Ref` Stage 1/2 visual-masked causal LM SFT & Stage 3 proposal-injection focal SFT (`nnx.LoRALinear`, `optax.MultiSteps`, Qwix `OdmlQatProvider`), Shardy `AxisType.Explicit` data parallelism, `nnx.remat` (`--remat`) + in-place `donate_argnums=(0, 1)` buffer donation (**-68.4% peak training VRAM**: `7.75 GB -> 2.45 GB` on `WeDetect-Base B=4`), and atomic Orbax v1 + Grain iterator checkpointing.
   - **Evaluation (`src/wedetect_jax/eval/`)**: COCO `val2017` mAP (`--tta` horizontal flip), Proposal `AR@100`/`AR@300` (COCO/LVIS/PACO), Object Retrieval `extract` + `metric` (COCO 80 & LVIS 1,203 canonical categories), and all 7 `WeDetect-Ref` benchmarks (`coco`, `refcoco`, `grefcoco`, `d3`, `humanref`, `odinw13`, `odinw35`).
@@ -20,7 +20,7 @@
 - **True Zero-Python C++20 Direct PJRT GPU Engine (`cpp_pjrt/wedetect_pjrt_runner`)**:
   - Vendored `pjrt_c_api.h` + `libjpeg`/`libpng` C++ image decoding + PIL-compatible Bilinear/Bicubic resize + C++ Qwen3-VL Byte-Level BPE & XLM-RoBERTa Unigram Viterbi tokenizers + strict overflow-checked `J-FFI-BOUNDARY` Safetensors validation.
   - Explicit `PJRT_Client_Create` `preallocate=false` on-demand allocator (eliminating default 75% GPU VRAM preallocation: **73.5 GB -> 1.12 GB** for `Base-Uni`, **2.68 GB** for E2E `Uni + Ref-2B NVFP4`, and **4.73 GB** for E2E `Uni + Ref-4B NVFP4`!).
-  - Runs full end-to-end `--pipeline ref`, `--pipeline wedetect`, and `--pipeline anything` with zero Python, supporting `--aot-cache` automatic local compilation from Turing SM 7.5+ portable `.vhlo` graphs and precompiled `*_sm120.pjrt` Blackwell executables.
+  - Runs full end-to-end `--pipeline ref`, `--pipeline wedetect`, and `--pipeline anything` with zero Python, supporting `--batch-jsonl <file|->` persistent streaming (with prompt embedding caching, async DMA input upload, IEEE-754 radix-2048 exact NMS: **154.2 FPS** `WeDetect-Base`, **20.5 FPS** `Uni + Ref-2B NVFP4`, **17.3 FPS** `Uni + Ref-4B NVFP4`), `--sequential-vram` ultra-low-VRAM staging, `--aot-cache` automatic local compilation from Turing SM 7.5+ portable `.vhlo` graphs, and precompiled `*_sm120.pjrt` Blackwell executables.
 
 ---
 
@@ -34,16 +34,16 @@
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **WeDetect-Tiny** | `640×640` | 3.45 ms (290 FPS) | 2.03 ms (492 FPS) | **2.01 ms (498 FPS)** | 74.6 MB |
 | **WeDetect-Base** | `640×640` | 7.12 ms (140 FPS) | **4.16 ms (241 FPS)** | 4.32 ms (231 FPS) | 214.2 MB |
-| **WeDetect-Large** | `1280×1280` | 29.36 ms (34 FPS) | **15.21 ms (66 FPS)** | 15.24 ms (66 FPS) | 470.3 MB |
+| **WeDetect-Large** | `1280×1280` | 29.36 ms (34 FPS) | **15.21 ms (66 FPS)** | **15.18 ms (66 FPS, `MXFP8` 298 MB, `mAP +0.17`)** / 15.24 ms (`FP16`) | 470.3 MB (`FP16`) / **297.6 MB (`MXFP8`)** |
 | **WeDetect-Base-Uni** | `640×640` | — | **4.16 ms (240 FPS)** | 4.24 ms (236 FPS) | 214.6 MB |
-| **WeDetect-Large-Uni** | `1280×1280` | — | **15.31 ms (65 FPS)** | **15.31 ms (65 FPS)** | 470.7 MB |
+| **WeDetect-Large-Uni** | `1280×1280` | — | **15.31 ms (65 FPS)** | **15.20 ms (66 FPS, `MXFP8` 298 MB)** / 15.31 ms (`FP16`) | 470.7 MB (`FP16`) / **298.0 MB (`MXFP8`)** |
 
-#### WeDetect-Ref 2B & 4B (Zero-Python C++20 Direct PJRT AOT, Static Bucket `R_pad=100, S_pad=1280`, Full Quantization + Quantized Embeddings + 1D Q-Chunk Causal Attention)
+#### WeDetect-Ref 2B & 4B — Stage 3 Referring (`R_pad=100, S_pad=1280`) & Stage 1/2 Generative VLM Decode (`max_cache_len=2048`)
 
-| Model | Turing SM 7.5+ Portable `W4A16` | Turing SM 7.5+ Portable `W8A8` | SM 8.9+ `FP8-Fast` (`cudnn`) | Blackwell `MXFP8` (`cudnn`) | Blackwell `NVFP4` (`cudnn`) | Peak GPU VRAM (`NVFP4` / `W4A16`) |
+| Model | Turing SM 7.5+ Portable `W4A16` | SM 8.9+ `FP8-Fast` (`cudnn`) | Blackwell `MXFP8` (`cudnn`) | Blackwell `NVFP4` (`cudnn`) | Stage 1/2 Generative Decode (`NVFP4` / `FP8 KV`) | Peak GPU VRAM (`NVFP4` / `W4A16`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **WeDetect-Ref-2B** | 50.13 ms (**1.26 GB**) | 42.84 ms (2.41 GB) | 24.27 ms (41.2 FPS, 2.41 GB) | 22.92 ms (43.6 FPS, 2.47 GB) | **20.45 ms (48.9 FPS, 1.35 GB)** | **2.66 GB** (E2E + Uni: **2.68 GB**) |
-| **WeDetect-Ref-4B** | 88.41 ms (**2.54 GB**) | 60.54 ms (4.87 GB) | 39.54 ms (25.3 FPS, 4.87 GB) | 37.83 ms (26.4 FPS, 5.00 GB) | **30.54 ms (32.7 FPS, 2.74 GB)** | **4.71 GB** (E2E + Uni: **4.73 GB**) |
+| **WeDetect-Ref-2B** | 50.13 ms (**1.26 GB**) | 24.27 ms (41.2 FPS, 2.41 GB) | 22.92 ms (43.6 FPS, 2.47 GB) | **20.45 ms (48.9 FPS, 1.35 GB)** | **353.0 tok/s** (`tmp 4.4 MB`) / **323.1 tok/s** (`1.07 GB` total, `KV 119 MB`) | **2.66 GB** (E2E + Uni: **2.68 GB**, 20.5 FPS stream) |
+| **WeDetect-Ref-4B** | 88.41 ms (**2.54 GB**) | 39.54 ms (25.3 FPS, 4.87 GB) | 37.83 ms (26.4 FPS, 5.00 GB) | **30.54 ms (32.7 FPS, 2.74 GB)** | **221.9 tok/s** (`tmp 4.7 MB`) / **230.5 tok/s** (`2.39 GB` total, `KV 153 MB`) | **4.71 GB** (E2E + Uni: **4.73 GB**, 17.3 FPS stream) |
 
 ### 2. Edge LiteRT (`.tflite`, `ai_edge_litert` XNNPACK CPU, 8 threads, Native `GELU` + `accurate_qd8_afp32`)
 
@@ -82,7 +82,7 @@ XLA_FLAGS="--xla_force_host_platform_device_count=4" JAX_PLATFORMS=cpu pytest -v
 python3 scripts/infer_wedetect.py --variant base --image assets/demo.jpeg --text "鞋,床,人,椅子,桌子,画,灯,枕头" --output pred_ov.jpg
 python3 scripts/infer_anything.py --variant large --image assets/demo.jpeg --output pred_anything.jpg
 python3 scripts/infer_wedetect_ref.py --variant 2b --uni-variant base --image assets/demo.jpeg --query "床头灯" --output pred_ref.jpg
-python3 scripts/infer_wedetect_ref.py --variant 2b --image assets/demo.jpeg --generative --boxes "404.8,204.5,596.5,514.4" --query "Describe <object>."
+python3 scripts/infer_wedetect_ref.py --variant 2b --image assets/demo.jpeg --generative --kv-quant fp8 --boxes "404.8,204.5,596.5,514.4" --query "Describe <object>."
 
 # 3. 3-Tab Gradio Web UI
 python3 scripts/wedetect_unified_app.py --port 7860
@@ -100,7 +100,7 @@ python3 scripts/eval_retrieval.py extract --variant large --dataset lvis --ann-f
 python3 scripts/eval_grounding.py --dataset refcoco --variant 4b --ann-file /path/to/eval_refcoco --img-dir /path/to/coco2014 --proposals-json /path/to/refcoco_proposals_all.json
 python3 scripts/eval_deploy_coco.py --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017 --num-images 500
 
-# 6. Zero-Python C++20 Direct PJRT 2-Stage GPU Engine (zero TensorFlow/Python build or runtime deps)
+# 6. Zero-Python C++20 Direct PJRT 2-Stage GPU Engine (single-shot or persistent --batch-jsonl streaming)
 bash cpp_pjrt/build.sh
 ./cpp_pjrt/wedetect_pjrt_runner \
   --pipeline ref \
@@ -108,7 +108,8 @@ bash cpp_pjrt/build.sh
   --image assets/demo.jpeg --query "床头灯" \
   --uni-manifest exports/pjrt/wedetect_base_uni_fused_fp16/wedetect_base_uni_fused_fp16_manifest.txt \
   --uni-aot exports/pjrt/wedetect_base_uni_fused_fp16/wedetect_base_uni_fused_fp16_sm120.pjrt \
-  --ref-manifest exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn_manifest.txt \
-  --ref-aot exports/pjrt/wedetect_ref_2b_fused_fp8_cudnn/wedetect_ref_2b_fused_fp8_cudnn_sm120.pjrt \
+  --ref-manifest exports/pjrt/wedetect_ref_2b_fused_nvfp4_cudnn/wedetect_ref_2b_fused_nvfp4_cudnn_manifest.txt \
+  --ref-aot exports/pjrt/wedetect_ref_2b_fused_nvfp4_cudnn/wedetect_ref_2b_fused_nvfp4_cudnn_sm120.pjrt \
   --tokenizer-dir assets/tokenizers/qwen3-vl
+# Streaming mode: replace --image/--query with `--batch-jsonl -` and pipe `{"image":"...","query":"..."}` lines on stdin!
 ```

@@ -37,12 +37,18 @@ class RefVisualCache:
 
 @struct.dataclass
 class RefKVCache:
-    """Static-shape KV cache for autoregressive ``WeDetect-Ref`` generative decoding."""
+    """Static-shape KV cache for autoregressive ``WeDetect-Ref`` generative decoding.
 
-    k: Float[Array, "num_layers b max_len kv_heads head_dim"]
-    v: Float[Array, "num_layers b max_len kv_heads head_dim"]
+    Supports full-precision BF16/FP16 (``k_scale=v_scale=None``) as well as 2× smaller
+    per-token-head ``float8_e4m3fn`` or ``int8`` quantized KV caches.
+    """
+
+    k: Array
+    v: Array
     cache_pos: Int[Array, ""]
     rope_delta: Int[Array, ""]
+    k_scale: Array | None = None
+    v_scale: Array | None = None
 
 
 @struct.dataclass

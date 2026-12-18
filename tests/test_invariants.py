@@ -18,7 +18,11 @@ from wedetect_jax.config import (
     WeDetectConfig,
     XLMRobertaConfig,
 )
-from wedetect_jax.models.convnext import ConvNeXtBackbone, set_convnext_approx_gelu
+from wedetect_jax.models.convnext import (
+    ConvNeXtBackbone,
+    set_convnext_approx_gelu,
+    set_convnext_mlp_tiling,
+)
 from wedetect_jax.models.qwen3_vl_preprocess import (
     compute_mrope_position_ids,
     patchify_video_np,
@@ -44,6 +48,7 @@ from wedetect_jax.postprocess import (
 )
 from wedetect_jax.runtime.gpu_infer import apply_qwix_fp8_ptq
 from wedetect_jax.runtime.quantize_int8 import (
+    CONVNEXT_PWCONV_QUANT_REGEX,
     DEFAULT_REF_QUANT_REGEX,
     FULL_REF_QUANT_REGEX,
     FP8Linear,
@@ -55,6 +60,7 @@ from wedetect_jax.runtime.quantize_int8 import (
     quantize_embed,
     quantize_linears_int4,
     quantize_linears_int8,
+    quantize_linears_mxfp8,
 )
 from wedetect_jax.weights.convert_ref import load_ref_safetensors
 from wedetect_jax.weights.convert_wedetect import (
@@ -62,6 +68,7 @@ from wedetect_jax.weights.convert_wedetect import (
     _load_flat_into_nnx,
     fold_vision_weights_dict,
     load_vision_safetensors,
+    save_nnx_safetensors,
 )
 
 
@@ -858,3 +865,144 @@ def test_ref_int4_and_quantized_embed_safetensors_roundtrip(tmp_path: Path) -> N
     assert isinstance(reloaded.layers[0].qkv_proj, Int4Linear)
     ids = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
     chex.assert_trees_all_close(model.embed_tokens(ids), reloaded.embed_tokens(ids), atol=1e-6)
+
+
+def test_fused_m1_quantized_gemv_and_attend_invariants() -> None:
+    """Verify M=1 fused GEMV (zero-temp decode) and QuantizedEmbed.attend parity across dtypes."""
+    lin = nnx.Linear(
+        128, 256, use_bias=True, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=nnx.Rngs(7)
+    )
+    x_m1 = jax.random.normal(jax.random.key(71), (1, 1, 128), dtype=jnp.bfloat16) * 0.5
+    y_ref = lin(x_m1).astype(jnp.float32)
+
+    for qmod, tol in (
+        (FP8Linear.from_linear(lin, out_dtype=jnp.float16), 0.06),
+        (Int4Linear.from_linear(lin, group_size=64, out_dtype=jnp.bfloat16), 0.14),
+        (MXFP8Linear.from_linear(lin, out_dtype=jnp.bfloat16), 0.06),
+        (NVFP4Linear.from_linear(lin, out_dtype=jnp.bfloat16), 0.18),
+    ):
+        y_m1 = qmod(x_m1.astype(qmod.out_dtype)).astype(jnp.float32)
+        chex.assert_tree_all_finite(y_m1)
+        rel_err = float(jnp.linalg.norm(y_m1 - y_ref) / jnp.linalg.norm(y_ref))
+        assert rel_err < tol, f"{type(qmod).__name__} M=1 rel_err={rel_err} >= {tol}"
+
+    # Verify FP8Linear out_dtype=float16 does NOT overflow even on large-magnitude M>1 inputs.
+    lin_f16 = nnx.Linear(
+        128, 256, use_bias=True, dtype=jnp.float16, param_dtype=jnp.float16, rngs=nnx.Rngs(8)
+    )
+    fp8_f16 = FP8Linear.from_linear(lin_f16, out_dtype=jnp.float16)
+    x_m4 = jax.random.normal(jax.random.key(72), (2, 4, 128), dtype=jnp.float16) * 2.0
+    y_f16 = fp8_f16(x_m4)
+    assert y_f16.dtype == jnp.float16
+    chex.assert_tree_all_finite(y_f16)
+
+    # Verify QuantizedEmbed.attend() M=1 fused matvec vs M=3 batch parity.
+    emb = nnx.Embed(64, 32, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=nnx.Rngs(9))
+    q_m3 = jax.random.normal(jax.random.key(73), (1, 3, 32), dtype=jnp.bfloat16)
+    for bits in (8, 4):
+        qe = QuantizedEmbed.from_embed(emb, bits=bits, out_dtype=jnp.bfloat16)
+        logits_m3 = qe.attend(q_m3)
+        logits_m1 = qe.attend(q_m3[:, :1, :])
+        chex.assert_trees_all_close(logits_m1, logits_m3[:, :1, :], atol=1e-4, rtol=1e-4)
+
+
+def test_ref_kv_cache_quantized_and_donated_decode_invariants() -> None:
+    """Verify FP8/INT8 KV cache compression + donated in-place decode_one_token parity."""
+    cfg = _make_tiny_ref_cfg()
+    model = WeDetectRefModel(
+        cfg, dtype=jnp.float32, param_dtype=jnp.float32, fused_proj=True, rngs=nnx.Rngs(3)
+    )
+    gdef, st = nnx.split(model)
+    ids = jnp.array([[1, 5, 9, 12, 0, 0]], dtype=jnp.int32)
+    mask = jnp.array([[1, 1, 1, 1, 0, 0]], dtype=jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(6, dtype=jnp.int32)[None, None, :], (3, 1, 6))
+    tok1 = jnp.array([[7]], dtype=jnp.int32)
+    tok2 = jnp.array([[11]], dtype=jnp.int32)
+
+    @jax.jit(donate_argnums=(2,))
+    def _step(s, t, c):
+        return nnx.merge(gdef, s).decode_one_token(t, c)
+
+    logits_base, kv_base = model.prefill_for_generation(
+        ids,
+        pos,
+        jnp.asarray(4, jnp.int32),
+        jnp.asarray(0, jnp.int32),
+        attention_mask=mask,
+        max_cache_len=16,
+    )
+    logits_base_1, kv_base = _step(st, tok1, kv_base)
+    logits_base_2, _ = _step(st, tok2, kv_base)
+    base_bytes = sum(x.nbytes for x in jax.tree.leaves(kv_base))
+
+    for mode, expected_dtype in (("fp8", jnp.float8_e4m3fn), ("int8", jnp.int8)):
+        logits_q0, kv_q = model.prefill_for_generation(
+            ids,
+            pos,
+            jnp.asarray(4, jnp.int32),
+            jnp.asarray(0, jnp.int32),
+            attention_mask=mask,
+            max_cache_len=16,
+            kv_quant=mode,
+        )
+        assert kv_q.k.dtype == expected_dtype
+        assert kv_q.k_scale is not None and kv_q.v_scale is not None
+        q_bytes = sum(x.nbytes for x in jax.tree.leaves(kv_q))
+        assert q_bytes < base_bytes * 0.6
+        chex.assert_trees_all_close(logits_q0, logits_base, atol=1e-5)
+
+        logits_q1, kv_q = _step(st, tok1, kv_q)
+        logits_q2, _ = _step(st, tok2, kv_q)
+        chex.assert_tree_all_finite(logits_q2)
+        rel_err = float(jnp.linalg.norm(logits_q1 - logits_base_1) / jnp.linalg.norm(logits_base_1))
+        assert rel_err < 0.05, f"kv_quant={mode} step1 rel_err={rel_err}"
+        rel_err2 = float(
+            jnp.linalg.norm(logits_q2 - logits_base_2) / jnp.linalg.norm(logits_base_2)
+        )
+        assert rel_err2 < 0.05, f"kv_quant={mode} step2 rel_err={rel_err2}"
+
+
+def test_convnext_mlp_tiling_and_quantized_vision_roundtrip(tmp_path: Path) -> None:
+    """Verify ConvNeXtBlock H-strip MLP tiling parity and MXFP8 Vision Safetensors round-trip."""
+    base_cfg = WeDetectConfig.from_variant("tiny")
+    cfg = WeDetectConfig(
+        variant="tiny-test",
+        depths=(1, 1, 1, 1),
+        dims=base_cfg.dims,
+        neck_scale_factor=base_cfg.neck_scale_factor,
+        neck_num_repeats=(1, 1, 1, 1),
+        head_in_channels=base_cfg.head_in_channels,
+        img_size=64,
+    )
+    vis = WeDetectVisionTower(
+        cfg, dtype=jnp.float32, param_dtype=jnp.float32, fused=True, rngs=nnx.Rngs(0)
+    )
+    n_q = quantize_linears_mxfp8(
+        vis, include_regex=CONVNEXT_PWCONV_QUANT_REGEX, out_dtype=jnp.float32
+    )
+    assert n_q == 8
+    sf = save_nnx_safetensors(vis, tmp_path / "tiny_vis_mxfp8.safetensors")
+
+    # Reload via auto-detect _prepare_quantized_vision_modules + ml_dtypes reader
+    from wedetect_jax.weights.convert_wedetect import (
+        _prepare_quantized_vision_modules,
+        _read_safetensors_dict,
+    )
+
+    vis2 = WeDetectVisionTower(
+        cfg, dtype=jnp.float32, param_dtype=jnp.float32, fused=True, rngs=nnx.Rngs(1)
+    )
+    flat = _read_safetensors_dict(sf)
+    _prepare_quantized_vision_modules(vis2, flat, out_dtype=jnp.float32)
+    _load_flat_into_nnx(vis2, flat, dtype=jnp.float32)
+
+    img = jax.random.uniform(jax.random.key(81), (1, 64, 64, 3), dtype=jnp.float32)
+    tf = jax.random.normal(jax.random.key(82), (1, 4, 768), dtype=jnp.float32) * 0.1
+    b1, s1 = vis(img, tf)
+    b2, s2 = vis2(img, tf)
+    chex.assert_trees_all_close((b1, s1), (b2, s2), atol=1e-5, rtol=1e-5)
+
+    assert set_convnext_mlp_tiling(vis2, strips=4) == 4
+    vis2.backbone.stages[0][0].mlp_tile_min_bytes = 0  # force H-strip scan path on 16x16 stage 0
+    b3, s3 = vis2(img, tf)
+    chex.assert_trees_all_close((b2, s2), (b3, s3), atol=1e-5, rtol=1e-5)

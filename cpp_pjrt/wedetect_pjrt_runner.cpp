@@ -177,12 +177,14 @@ std::vector<char> convert_f32_to_dtype_bytes(
   if (dst_dtype == PJRT_Buffer_Type_F16) {
     std::vector<char> out(count * sizeof(uint16_t));
     auto* dst = reinterpret_cast<uint16_t*>(out.data());
+#pragma omp parallel for schedule(static) num_threads(4) if (count >= 1000000)
     for (size_t i = 0; i < count; ++i) dst[i] = f32_to_f16_bits(src[i]);
     return out;
   }
   if (dst_dtype == PJRT_Buffer_Type_BF16) {
     std::vector<char> out(count * sizeof(uint16_t));
     auto* dst = reinterpret_cast<uint16_t*>(out.data());
+#pragma omp parallel for schedule(static) num_threads(4) if (count >= 1000000)
     for (size_t i = 0; i < count; ++i) dst[i] = f32_to_bf16_bits(src[i]);
     return out;
   }
@@ -202,6 +204,7 @@ std::vector<float> convert_dtype_bytes_to_f32(
     const size_t n = raw.size() / sizeof(uint16_t);
     const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
     std::vector<float> out(n);
+#pragma omp parallel for schedule(static) num_threads(4) if (n >= 1000000)
     for (size_t i = 0; i < n; ++i) out[i] = f16_bits_to_f32(src[i]);
     return out;
   }
@@ -210,6 +213,7 @@ std::vector<float> convert_dtype_bytes_to_f32(
     const size_t n = raw.size() / sizeof(uint16_t);
     const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
     std::vector<float> out(n);
+#pragma omp parallel for schedule(static) num_threads(4) if (n >= 1000000)
     for (size_t i = 0; i < n; ++i) out[i] = bf16_bits_to_f32(src[i]);
     return out;
   }
@@ -244,6 +248,47 @@ std::string json_escape(const std::string& s) {
     }
   }
   return out;
+}
+
+bool extract_json_string_field(
+    const std::string& line, const std::string& key, std::string& out) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = 0;
+  while ((pos = line.find(needle, pos)) != std::string::npos) {
+    size_t p = pos + needle.size();
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    if (p >= line.size() || line[p] != ':') {
+      pos += needle.size();
+      continue;
+    }
+    ++p;
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    if (p >= line.size() || line[p] != '"') return false;
+    ++p;
+    std::string val;
+    while (p < line.size()) {
+      char c = line[p++];
+      if (c == '\\' && p < line.size()) {
+        char e = line[p++];
+        switch (e) {
+          case '"': val.push_back('"'); break;
+          case '\\': val.push_back('\\'); break;
+          case '/': val.push_back('/'); break;
+          case 'n': val.push_back('\n'); break;
+          case 'r': val.push_back('\r'); break;
+          case 't': val.push_back('\t'); break;
+          default: val.push_back(e); break;
+        }
+      } else if (c == '"') {
+        out = std::move(val);
+        return true;
+      } else {
+        val.push_back(c);
+      }
+    }
+    return false;
+  }
+  return false;
 }
 
 std::vector<std::string> split_csv(const std::string& csv) {
@@ -899,11 +944,15 @@ struct PjrtModelSession {
   }
 
   // Execute from named host byte buffers, validating every byte size (J-FFI-BOUNDARY).
+  // Optional ``skip_output_name`` avoids PCIe D2H copies for unused outputs (e.g. Uni ``embeds``).
   std::unordered_map<std::string, std::vector<char>> execute_named_host(
       const std::unordered_map<std::string, std::vector<char>>& named_inputs,
-      double* out_exec_ms = nullptr) const {
+      double* out_exec_ms = nullptr,
+      std::string_view skip_output_name = "") const {
     std::vector<PJRT_Buffer*> rt_bufs;
+    std::vector<PJRT_Event*> up_events;
     rt_bufs.reserve(manifest.inputs.size());
+    up_events.reserve(manifest.inputs.size());
     try {
       for (const auto& inp : manifest.inputs) {
         auto it = named_inputs.find(inp.name);
@@ -916,9 +965,15 @@ struct PjrtModelSession {
                                    std::to_string(it->second.size()) + ", expected " +
                                    std::to_string(expected));
         }
-        rt_bufs.push_back(upload_buffer(
-            ctx->api, ctx->client, ctx->device, it->second.data(), inp.dtype, inp.dims));
+        PJRT_Event* ev = nullptr;
+        rt_bufs.push_back(upload_buffer_async(
+            ctx->api, ctx->client, ctx->device, it->second.data(), inp.dtype, inp.dims, &ev));
+        if (ev) up_events.push_back(ev);
       }
+      for (PJRT_Event* ev : up_events) {
+        await_and_destroy_event(ctx->api, ev, "RuntimeInputUpload.await");
+      }
+      up_events.clear();
 
       std::vector<PJRT_Buffer*> out_bufs;
       auto t0 = std::chrono::steady_clock::now();
@@ -930,7 +985,10 @@ struct PjrtModelSession {
 
       std::unordered_map<std::string, std::vector<char>> host_outs;
       for (size_t i = 0; i < out_bufs.size(); ++i) {
-        host_outs[manifest.outputs[i].name] = download_buffer_to_host(ctx->api, out_bufs[i]);
+        const auto& out_name = manifest.outputs[i].name;
+        if (skip_output_name.empty() || out_name != skip_output_name) {
+          host_outs[out_name] = download_buffer_to_host(ctx->api, out_bufs[i]);
+        }
         destroy_buffer(ctx->api, out_bufs[i]);
       }
       for (PJRT_Buffer* b : rt_bufs) destroy_buffer(ctx->api, b);
@@ -975,225 +1033,339 @@ int run_pipeline_ref(
     const std::string& ref_aot_cache,
     const std::string& tokenizer_dir,
     float score_thr,
-    const std::string& json_out_path) {
+    const std::string& json_out_path,
+    const std::string& batch_jsonl_path = "",
+    int batch_warmup = 1,
+    bool sequential_vram = false) {
+  Qwen3VLTokenizer qwen_tok(tokenizer_dir);
+  int cached_grid_h = -1, cached_grid_w = -1;
+  VisionGridTables cached_vg;
+
+  auto run_stage1_uni = [&](PjrtModelSession& uni,
+                            const RgbImage& rgb,
+                            int max_uni_props,
+                            double& uni_gpu_ms) -> NmsDetections {
+    const auto& uni_img_spec = uni.manifest.inputs.at(0);
+    if (uni_img_spec.dims.size() != 4 || uni_img_spec.dims[0] != 1 || uni_img_spec.dims[3] != 3) {
+      throw std::runtime_error("Expected Uni input shape 1xHxWx3");
+    }
+    const int uni_h = static_cast<int>(uni_img_spec.dims[1]);
+    const int uni_w = static_cast<int>(uni_img_spec.dims[2]);
+    LetterboxResult lb = letterbox_image(rgb, uni_h, uni_w);
+
+    std::unordered_map<std::string, std::vector<char>> uni_in;
+    uni_in[uni_img_spec.name] =
+        convert_f32_to_dtype_bytes(lb.nhwc_f32.data(), lb.nhwc_f32.size(), uni_img_spec.dtype);
+
+    auto uni_outs = uni.execute_named_host(uni_in, &uni_gpu_ms, /*skip_output_name=*/"embeds");
+    const auto& sc_spec = find_spec(uni.manifest.outputs, "scores");
+    const auto& bx_spec = find_spec(uni.manifest.outputs, "bboxes");
+    std::vector<float> uni_scores = convert_dtype_bytes_to_f32(uni_outs.at("scores"), sc_spec.dtype);
+    std::vector<float> uni_boxes = convert_dtype_bytes_to_f32(uni_outs.at("bboxes"), bx_spec.dtype);
+
+    const int num_anchors = static_cast<int>(sc_spec.dims.at(1));
+    const int num_prompts_uni = static_cast<int>(sc_spec.dims.at(2));
+
+    NmsDetections props = host_batched_nms_cpp(
+        uni_boxes.data(),
+        uni_scores.data(),
+        num_anchors,
+        num_prompts_uni,
+        /*score_thr=*/0.0f,
+        /*iou_thr=*/0.7f,
+        /*pre_nms_topk=*/30000,
+        /*max_dets=*/max_uni_props);
+    rescale_bboxes_inplace(props.bboxes, lb.ratio, lb.pad_left, lb.pad_top, rgb.width, rgb.height);
+    return props;
+  };
+
+  auto run_stage2_ref = [&](PjrtModelSession& ref,
+                            const RgbImage& rgb,
+                            const NmsDetections& props,
+                            const std::string& item_query,
+                            const std::string& item_caption,
+                            double uni_gpu_ms,
+                            std::chrono::steady_clock::time_point t_all0,
+                            double& ref_gpu_ms,
+                            double& e2e_ms) -> std::string {
+    const auto& ref_bbox_spec = find_spec(ref.manifest.inputs, "bboxes");
+    const int r_pad = static_cast<int>(ref_bbox_spec.dims.at(0));
+    const int num_valid_props = std::min(static_cast<int>(props.scores.size()), r_pad);
+
+    const auto& ids_spec = find_spec(ref.manifest.inputs, "input_ids");
+    const auto& pv_spec = find_spec(ref.manifest.inputs, "pixel_values");
+    const auto& img_idx_spec = find_spec(ref.manifest.inputs, "image_token_indices");
+    const int s_pad = static_cast<int>(ids_spec.dims.at(1));
+    const int n_patches = static_cast<int>(pv_spec.dims.at(0));
+    const int n_img_toks = static_cast<int>(img_idx_spec.dims.at(0));
+
+    int grid_hm = 0;
+    int grid_wm = 0;
+    if (ref.manifest.meta.count("grid_hm") && ref.manifest.meta.count("grid_wm")) {
+      grid_hm = std::stoi(ref.manifest.meta.at("grid_hm"));
+      grid_wm = std::stoi(ref.manifest.meta.at("grid_wm"));
+    } else {
+      auto [sh, sw] = smart_resize_cpp(rgb.height, rgb.width);
+      if ((sh / 32) * (sw / 32) == n_img_toks) {
+        grid_hm = sh / 32;
+        grid_wm = sw / 32;
+      } else {
+        int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(n_img_toks))));
+        if (side * side != n_img_toks) {
+          throw std::runtime_error(
+              "Ref manifest requires META grid_hm / grid_wm for non-square grid");
+        }
+        grid_hm = side;
+        grid_wm = side;
+      }
+    }
+    const int grid_h = grid_hm * 2;
+    const int grid_w = grid_wm * 2;
+    if (grid_h * grid_w != n_patches || grid_hm * grid_wm != n_img_toks) {
+      throw std::runtime_error("Ref manifest grid_hm/grid_wm inconsistent with pixel_values shape");
+    }
+
+    RgbImage ref_resized = resize_rgb(rgb, grid_w * 16, grid_h * 16, ResampleMode::kBicubic);
+    std::vector<float> pv_f32 = patchify_image_cpp(ref_resized);
+    if (grid_h != cached_grid_h || grid_w != cached_grid_w) {
+      cached_vg = precompute_vision_grid_cpp(grid_h, grid_w);
+      cached_grid_h = grid_h;
+      cached_grid_w = grid_w;
+    }
+    const VisionGridTables& vg = cached_vg;
+
+    const bool has_valid_masks = has_spec(ref.manifest.inputs, "attention_mask") &&
+                                 has_spec(ref.manifest.inputs, "proposal_valid_mask");
+    const int prompt_obj_count = has_valid_masks ? num_valid_props : r_pad;
+
+    std::string prompt_str = Qwen3VLTokenizer::format_referring_prompt(
+        item_query, n_img_toks, prompt_obj_count, item_caption);
+    std::vector<int32_t> raw_ids = qwen_tok.encode(prompt_str);
+    const int valid_seq_len = static_cast<int>(raw_ids.size());
+    const int num_dummy_obj = r_pad - prompt_obj_count;
+    if (valid_seq_len + num_dummy_obj > s_pad) {
+      throw std::runtime_error(
+          "Tokenized prompt length (" + std::to_string(valid_seq_len + num_dummy_obj) +
+          ") exceeds compiled Ref sequence bucket S_pad=" + std::to_string(s_pad));
+    }
+    if (!has_valid_masks && valid_seq_len != s_pad) {
+      throw std::runtime_error(
+          "Unbucketed Ref manifest requires attention_mask + proposal_valid_mask for variable prompts");
+    }
+
+    std::vector<int32_t> input_ids(static_cast<size_t>(s_pad), Qwen3VLTokenizer::kPadTokenId);
+    std::copy(raw_ids.begin(), raw_ids.end(), input_ids.begin());
+
+    std::vector<uint8_t> attention_mask(static_cast<size_t>(s_pad), 0);
+    for (int i = 0; i < valid_seq_len; ++i) attention_mask[static_cast<size_t>(i)] = 1;
+
+    std::vector<int32_t> image_token_indices;
+    image_token_indices.reserve(static_cast<size_t>(n_img_toks));
+    std::vector<int32_t> real_obj_locs;
+    real_obj_locs.reserve(static_cast<size_t>(prompt_obj_count));
+    for (int i = 0; i < valid_seq_len; ++i) {
+      if (raw_ids[static_cast<size_t>(i)] == Qwen3VLTokenizer::kImageTokenId) {
+        image_token_indices.push_back(i);
+      } else if (raw_ids[static_cast<size_t>(i)] == Qwen3VLTokenizer::kObjectTokenId) {
+        real_obj_locs.push_back(i);
+      }
+    }
+    if (static_cast<int>(image_token_indices.size()) != n_img_toks ||
+        static_cast<int>(real_obj_locs.size()) != prompt_obj_count) {
+      throw std::runtime_error("Special token count mismatch after Qwen3-VL BPE encode");
+    }
+
+    std::vector<int32_t> object_token_indices(static_cast<size_t>(r_pad), 0);
+    for (int i = 0; i < prompt_obj_count; ++i) {
+      object_token_indices[static_cast<size_t>(i)] = real_obj_locs[static_cast<size_t>(i)];
+    }
+    for (int i = 0; i < num_dummy_obj; ++i) {
+      object_token_indices[static_cast<size_t>(prompt_obj_count + i)] = s_pad - num_dummy_obj + i;
+    }
+
+    std::vector<float> bboxes_padded(static_cast<size_t>(r_pad) * 4, 0.0f);
+    std::vector<uint8_t> proposal_valid_mask(static_cast<size_t>(r_pad), 0);
+    for (int i = 0; i < r_pad; ++i) {
+      if (i < num_valid_props) {
+        bboxes_padded[static_cast<size_t>(i) * 4 + 0] = props.bboxes[static_cast<size_t>(i) * 4 + 0];
+        bboxes_padded[static_cast<size_t>(i) * 4 + 1] = props.bboxes[static_cast<size_t>(i) * 4 + 1];
+        bboxes_padded[static_cast<size_t>(i) * 4 + 2] = props.bboxes[static_cast<size_t>(i) * 4 + 2];
+        bboxes_padded[static_cast<size_t>(i) * 4 + 3] = props.bboxes[static_cast<size_t>(i) * 4 + 3];
+        proposal_valid_mask[static_cast<size_t>(i)] = 1;
+      } else {
+        bboxes_padded[static_cast<size_t>(i) * 4 + 2] = static_cast<float>(rgb.width);
+        bboxes_padded[static_cast<size_t>(i) * 4 + 3] = static_cast<float>(rgb.height);
+      }
+    }
+
+    std::vector<int32_t> text_pos_ids =
+        compute_mrope_position_ids_cpp(input_ids.data(), valid_seq_len, s_pad, grid_h, grid_w);
+    std::vector<float> ori_wh = {static_cast<float>(rgb.width), static_cast<float>(rgb.height)};
+
+    std::unordered_map<std::string, std::vector<char>> ref_in;
+    ref_in["input_ids"] = vec_to_bytes(input_ids);
+    ref_in["pixel_values"] = convert_f32_to_dtype_bytes(pv_f32.data(), pv_f32.size(), pv_spec.dtype);
+    ref_in["interp_indices"] = vec_to_bytes(vg.interp_indices);
+    ref_in["interp_weights"] = vec_to_bytes(vg.interp_weights);
+    ref_in["vision_pos_ids"] = vec_to_bytes(vg.vision_pos_ids);
+    ref_in["text_pos_ids"] = vec_to_bytes(text_pos_ids);
+    ref_in["bboxes"] = vec_to_bytes(bboxes_padded);
+    ref_in["ori_wh"] = vec_to_bytes(ori_wh);
+    ref_in["image_token_indices"] = vec_to_bytes(image_token_indices);
+    ref_in["object_token_indices"] = vec_to_bytes(object_token_indices);
+    if (has_spec(ref.manifest.inputs, "attention_mask")) {
+      ref_in["attention_mask"] = vec_to_bytes(attention_mask);
+    }
+    if (has_spec(ref.manifest.inputs, "proposal_valid_mask")) {
+      ref_in["proposal_valid_mask"] = vec_to_bytes(proposal_valid_mask);
+    }
+
+    auto ref_outs = ref.execute_named_host(ref_in, &ref_gpu_ms);
+    const auto& ref_sc_spec = ref.manifest.outputs.at(0);
+    std::vector<float> ref_scores =
+        convert_dtype_bytes_to_f32(ref_outs.at(ref_sc_spec.name), ref_sc_spec.dtype);
+
+    struct GroundedDet {
+      float score;
+      float box[4];
+      int prop_idx;
+    };
+    std::vector<GroundedDet> dets;
+    for (int i = 0; i < num_valid_props; ++i) {
+      float s = ref_scores[static_cast<size_t>(i)];
+      if (s >= score_thr) {
+        GroundedDet gd{};
+        gd.score = s;
+        gd.prop_idx = i;
+        for (int k = 0; k < 4; ++k) gd.box[k] = bboxes_padded[static_cast<size_t>(i) * 4 + k];
+        dets.push_back(gd);
+      }
+    }
+    std::stable_sort(dets.begin(), dets.end(), [](const GroundedDet& a, const GroundedDet& b) {
+      return a.score > b.score;
+    });
+
+    e2e_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0)
+                 .count();
+
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(4);
+    js << "{\"pipeline\":\"ref\",\"query\":\"" << json_escape(item_query) << "\""
+       << ",\"image_size\":[" << rgb.width << "," << rgb.height << "]"
+       << ",\"num_proposals\":" << num_valid_props
+       << ",\"uni_gpu_ms\":" << uni_gpu_ms
+       << ",\"ref_gpu_ms\":" << ref_gpu_ms
+       << ",\"e2e_ms\":" << e2e_ms
+       << ",\"detections\":[";
+    for (size_t i = 0; i < dets.size(); ++i) {
+      if (i > 0) js << ",";
+      js << "{\"score\":" << dets[i].score << ",\"proposal_index\":" << dets[i].prop_idx
+         << ",\"bbox\":[" << dets[i].box[0] << "," << dets[i].box[1] << "," << dets[i].box[2]
+         << "," << dets[i].box[3] << "]}";
+    }
+    js << "]}";
+    return js.str();
+  };
+
+  if (batch_jsonl_path.empty()) {
+    // Single-shot mode (supports --sequential-vram to unload Uni before loading Ref).
+    RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/255);
+    double uni_gpu_ms = 0.0;
+    double ref_gpu_ms = 0.0;
+    double e2e_ms = 0.0;
+    std::string json_str;
+    if (sequential_vram) {
+      Manifest ref_meta = load_manifest(ref_manifest);
+      const int r_pad = static_cast<int>(find_spec(ref_meta.inputs, "bboxes").dims.at(0));
+      auto t_all0 = std::chrono::steady_clock::now();
+      NmsDetections props;
+      {
+        PjrtModelSession uni(ctx, uni_manifest, uni_vhlo, uni_aot, uni_aot_cache);
+        props = run_stage1_uni(uni, rgb, std::min(100, r_pad), uni_gpu_ms);
+      }  // uni GPU buffers & executable released before loading Ref!
+      PjrtModelSession ref(ctx, ref_manifest, ref_vhlo, ref_aot, ref_aot_cache);
+      json_str = run_stage2_ref(ref, rgb, props, query, caption, uni_gpu_ms, t_all0, ref_gpu_ms, e2e_ms);
+    } else {
+      PjrtModelSession uni(ctx, uni_manifest, uni_vhlo, uni_aot, uni_aot_cache);
+      PjrtModelSession ref(ctx, ref_manifest, ref_vhlo, ref_aot, ref_aot_cache);
+      const int r_pad = static_cast<int>(find_spec(ref.manifest.inputs, "bboxes").dims.at(0));
+      auto t_all0 = std::chrono::steady_clock::now();
+      NmsDetections props = run_stage1_uni(uni, rgb, std::min(100, r_pad), uni_gpu_ms);
+      json_str = run_stage2_ref(ref, rgb, props, query, caption, uni_gpu_ms, t_all0, ref_gpu_ms, e2e_ms);
+    }
+    if (!json_out_path.empty()) write_binary_file(json_out_path, json_str.data(), json_str.size());
+    std::cout << json_str << "\n";
+    return 0;
+  }
+
+  // Persistent streaming batch mode: load both models once, warm up CUDA Graphs once, stream JSONL.
   PjrtModelSession uni(ctx, uni_manifest, uni_vhlo, uni_aot, uni_aot_cache);
   PjrtModelSession ref(ctx, ref_manifest, ref_vhlo, ref_aot, ref_aot_cache);
-  Qwen3VLTokenizer qwen_tok(tokenizer_dir);
-
-  auto t_all0 = std::chrono::steady_clock::now();
-  RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/255);
-
-  // Stage 1: WeDetect-Uni Proposal Extraction on GPU
-  const auto& uni_img_spec = uni.manifest.inputs.at(0);
-  if (uni_img_spec.dims.size() != 4 || uni_img_spec.dims[0] != 1 || uni_img_spec.dims[3] != 3) {
-    throw std::runtime_error("Expected Uni input shape 1xHxWx3");
-  }
-  const int uni_h = static_cast<int>(uni_img_spec.dims[1]);
-  const int uni_w = static_cast<int>(uni_img_spec.dims[2]);
-  LetterboxResult lb = letterbox_image(rgb, uni_h, uni_w);
-
-  std::unordered_map<std::string, std::vector<char>> uni_in;
-  uni_in[uni_img_spec.name] =
-      convert_f32_to_dtype_bytes(lb.nhwc_f32.data(), lb.nhwc_f32.size(), uni_img_spec.dtype);
-
-  double uni_gpu_ms = 0.0;
-  auto uni_outs = uni.execute_named_host(uni_in, &uni_gpu_ms);
-  const auto& sc_spec = find_spec(uni.manifest.outputs, "scores");
-  const auto& bx_spec = find_spec(uni.manifest.outputs, "bboxes");
-  std::vector<float> uni_scores = convert_dtype_bytes_to_f32(uni_outs.at("scores"), sc_spec.dtype);
-  std::vector<float> uni_boxes = convert_dtype_bytes_to_f32(uni_outs.at("bboxes"), bx_spec.dtype);
-
-  const int num_anchors = static_cast<int>(sc_spec.dims.at(1));
-  const int num_prompts_uni = static_cast<int>(sc_spec.dims.at(2));
-
-  const auto& ref_bbox_spec = find_spec(ref.manifest.inputs, "bboxes");
-  const int r_pad = static_cast<int>(ref_bbox_spec.dims.at(0));
+  const int r_pad = static_cast<int>(find_spec(ref.manifest.inputs, "bboxes").dims.at(0));
   const int max_uni_props = std::min(100, r_pad);
 
-  // Match upstream infer_wedetect_ref.py: per-prompt batched_nms with score_thr=0.0, iou_thr=0.7, top 100
-  NmsDetections props = host_batched_nms_cpp(
-      uni_boxes.data(),
-      uni_scores.data(),
-      num_anchors,
-      num_prompts_uni,
-      /*score_thr=*/0.0f,
-      /*iou_thr=*/0.7f,
-      /*pre_nms_topk=*/30000,
-      /*max_dets=*/max_uni_props);
-  rescale_bboxes_inplace(props.bboxes, lb.ratio, lb.pad_left, lb.pad_top, rgb.width, rgb.height);
-  const int num_valid_props = static_cast<int>(props.scores.size());
+  std::ifstream file_in;
+  std::istream* in_stream = &std::cin;
+  if (batch_jsonl_path != "-") {
+    file_in.open(batch_jsonl_path);
+    if (!file_in) throw std::runtime_error("Failed to open --batch-jsonl: " + batch_jsonl_path);
+    in_stream = &file_in;
+  }
+  std::ofstream file_out;
+  if (!json_out_path.empty()) {
+    fs::path p(json_out_path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    file_out.open(json_out_path);
+    if (!file_out) throw std::runtime_error("Failed to open --json-out: " + json_out_path);
+  }
 
-  // Stage 2: Qwen3-VL Vision Patchify + ChatML BPE + 3D M-RoPE + Static Bucket Padding
-  const auto& ids_spec = find_spec(ref.manifest.inputs, "input_ids");
-  const auto& pv_spec = find_spec(ref.manifest.inputs, "pixel_values");
-  const auto& img_idx_spec = find_spec(ref.manifest.inputs, "image_token_indices");
-  const int s_pad = static_cast<int>(ids_spec.dims.at(1));
-  const int n_patches = static_cast<int>(pv_spec.dims.at(0));
-  const int n_img_toks = static_cast<int>(img_idx_spec.dims.at(0));
+  bool warmed = false;
+  std::vector<double> uni_ms_all, ref_ms_all, e2e_ms_all;
+  std::string line;
+  while (std::getline(*in_stream, line)) {
+    if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+    std::string item_img = image_path;
+    std::string item_q = query;
+    std::string item_cap = caption;
+    extract_json_string_field(line, "image", item_img);
+    extract_json_string_field(line, "query", item_q);
+    extract_json_string_field(line, "caption", item_cap);
+    if (item_img.empty()) throw std::runtime_error("JSONL item missing \"image\" field");
 
-  int grid_hm = 0;
-  int grid_wm = 0;
-  if (ref.manifest.meta.count("grid_hm") && ref.manifest.meta.count("grid_wm")) {
-    grid_hm = std::stoi(ref.manifest.meta.at("grid_hm"));
-    grid_wm = std::stoi(ref.manifest.meta.at("grid_wm"));
-  } else {
-    auto [sh, sw] = smart_resize_cpp(rgb.height, rgb.width);
-    if ((sh / 32) * (sw / 32) == n_img_toks) {
-      grid_hm = sh / 32;
-      grid_wm = sw / 32;
-    } else {
-      int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(n_img_toks))));
-      if (side * side != n_img_toks) {
-        throw std::runtime_error("Ref manifest requires META grid_hm / grid_wm for non-square grid");
+    RgbImage rgb = load_image_rgb(item_img, /*rgba_bg=*/255);
+    if (!warmed && batch_warmup > 0) {
+      for (int w = 0; w < batch_warmup; ++w) {
+        double dummy_u = 0.0, dummy_r = 0.0, dummy_e = 0.0;
+        auto tw0 = std::chrono::steady_clock::now();
+        NmsDetections wp = run_stage1_uni(uni, rgb, max_uni_props, dummy_u);
+        (void)run_stage2_ref(ref, rgb, wp, item_q, item_cap, dummy_u, tw0, dummy_r, dummy_e);
       }
-      grid_hm = side;
-      grid_wm = side;
+      warmed = true;
     }
+
+    auto t_all0 = std::chrono::steady_clock::now();
+    double uni_gpu_ms = 0.0, ref_gpu_ms = 0.0, e2e_ms = 0.0;
+    NmsDetections props = run_stage1_uni(uni, rgb, max_uni_props, uni_gpu_ms);
+    std::string json_str =
+        run_stage2_ref(ref, rgb, props, item_q, item_cap, uni_gpu_ms, t_all0, ref_gpu_ms, e2e_ms);
+    uni_ms_all.push_back(uni_gpu_ms);
+    ref_ms_all.push_back(ref_gpu_ms);
+    e2e_ms_all.push_back(e2e_ms);
+    if (file_out.is_open()) file_out << json_str << "\n";
+    std::cout << json_str << "\n" << std::flush;
   }
-  const int grid_h = grid_hm * 2;
-  const int grid_w = grid_wm * 2;
-  if (grid_h * grid_w != n_patches || grid_hm * grid_wm != n_img_toks) {
-    throw std::runtime_error("Ref manifest grid_hm/grid_wm inconsistent with pixel_values shape");
+  if (!e2e_ms_all.empty()) {
+    std::sort(uni_ms_all.begin(), uni_ms_all.end());
+    std::sort(ref_ms_all.begin(), ref_ms_all.end());
+    std::sort(e2e_ms_all.begin(), e2e_ms_all.end());
+    size_t mid = e2e_ms_all.size() / 2;
+    std::cerr << "[PJRT-C++ BATCH ref] n=" << e2e_ms_all.size()
+              << " | uni_p50=" << uni_ms_all[mid] << "ms"
+              << " | ref_p50=" << ref_ms_all[mid] << "ms"
+              << " | gpu_sum=" << (uni_ms_all[mid] + ref_ms_all[mid]) << "ms"
+              << " | e2e_p50=" << e2e_ms_all[mid] << "ms ("
+              << (1000.0 / e2e_ms_all[mid]) << " FPS)\n";
   }
-
-  RgbImage ref_resized = resize_rgb(rgb, grid_w * 16, grid_h * 16, ResampleMode::kBicubic);
-  std::vector<float> pv_f32 = patchify_image_cpp(ref_resized);
-  VisionGridTables vg = precompute_vision_grid_cpp(grid_h, grid_w);
-
-  const bool has_valid_masks = has_spec(ref.manifest.inputs, "attention_mask") &&
-                               has_spec(ref.manifest.inputs, "proposal_valid_mask");
-  const int prompt_obj_count = has_valid_masks ? num_valid_props : r_pad;
-
-  std::string prompt_str =
-      Qwen3VLTokenizer::format_referring_prompt(query, n_img_toks, prompt_obj_count, caption);
-  std::vector<int32_t> raw_ids = qwen_tok.encode(prompt_str);
-  const int valid_seq_len = static_cast<int>(raw_ids.size());
-  const int num_dummy_obj = r_pad - prompt_obj_count;
-  if (valid_seq_len + num_dummy_obj > s_pad) {
-    throw std::runtime_error(
-        "Tokenized prompt length (" + std::to_string(valid_seq_len + num_dummy_obj) +
-        ") exceeds compiled Ref sequence bucket S_pad=" + std::to_string(s_pad));
-  }
-  if (!has_valid_masks && valid_seq_len != s_pad) {
-    throw std::runtime_error(
-        "Unbucketed Ref manifest requires attention_mask + proposal_valid_mask for variable prompts");
-  }
-
-  std::vector<int32_t> input_ids(static_cast<size_t>(s_pad), Qwen3VLTokenizer::kPadTokenId);
-  std::copy(raw_ids.begin(), raw_ids.end(), input_ids.begin());
-
-  std::vector<uint8_t> attention_mask(static_cast<size_t>(s_pad), 0);
-  for (int i = 0; i < valid_seq_len; ++i) attention_mask[static_cast<size_t>(i)] = 1;
-
-  std::vector<int32_t> image_token_indices;
-  image_token_indices.reserve(static_cast<size_t>(n_img_toks));
-  std::vector<int32_t> real_obj_locs;
-  real_obj_locs.reserve(static_cast<size_t>(prompt_obj_count));
-  for (int i = 0; i < valid_seq_len; ++i) {
-    if (raw_ids[static_cast<size_t>(i)] == Qwen3VLTokenizer::kImageTokenId) {
-      image_token_indices.push_back(i);
-    } else if (raw_ids[static_cast<size_t>(i)] == Qwen3VLTokenizer::kObjectTokenId) {
-      real_obj_locs.push_back(i);
-    }
-  }
-  if (static_cast<int>(image_token_indices.size()) != n_img_toks ||
-      static_cast<int>(real_obj_locs.size()) != prompt_obj_count) {
-    throw std::runtime_error("Special token count mismatch after Qwen3-VL BPE encode");
-  }
-
-  std::vector<int32_t> object_token_indices(static_cast<size_t>(r_pad), 0);
-  for (int i = 0; i < prompt_obj_count; ++i) {
-    object_token_indices[static_cast<size_t>(i)] = real_obj_locs[static_cast<size_t>(i)];
-  }
-  for (int i = 0; i < num_dummy_obj; ++i) {
-    object_token_indices[static_cast<size_t>(prompt_obj_count + i)] = s_pad - num_dummy_obj + i;
-  }
-
-  std::vector<float> bboxes_padded(static_cast<size_t>(r_pad) * 4, 0.0f);
-  std::vector<uint8_t> proposal_valid_mask(static_cast<size_t>(r_pad), 0);
-  for (int i = 0; i < r_pad; ++i) {
-    if (i < num_valid_props) {
-      bboxes_padded[static_cast<size_t>(i) * 4 + 0] = props.bboxes[static_cast<size_t>(i) * 4 + 0];
-      bboxes_padded[static_cast<size_t>(i) * 4 + 1] = props.bboxes[static_cast<size_t>(i) * 4 + 1];
-      bboxes_padded[static_cast<size_t>(i) * 4 + 2] = props.bboxes[static_cast<size_t>(i) * 4 + 2];
-      bboxes_padded[static_cast<size_t>(i) * 4 + 3] = props.bboxes[static_cast<size_t>(i) * 4 + 3];
-      proposal_valid_mask[static_cast<size_t>(i)] = 1;
-    } else {
-      bboxes_padded[static_cast<size_t>(i) * 4 + 2] = static_cast<float>(rgb.width);
-      bboxes_padded[static_cast<size_t>(i) * 4 + 3] = static_cast<float>(rgb.height);
-    }
-  }
-
-  std::vector<int32_t> text_pos_ids =
-      compute_mrope_position_ids_cpp(input_ids.data(), valid_seq_len, s_pad, grid_h, grid_w);
-  std::vector<float> ori_wh = {static_cast<float>(rgb.width), static_cast<float>(rgb.height)};
-
-  std::unordered_map<std::string, std::vector<char>> ref_in;
-  ref_in["input_ids"] = vec_to_bytes(input_ids);
-  ref_in["pixel_values"] = convert_f32_to_dtype_bytes(pv_f32.data(), pv_f32.size(), pv_spec.dtype);
-  ref_in["interp_indices"] = vec_to_bytes(vg.interp_indices);
-  ref_in["interp_weights"] = vec_to_bytes(vg.interp_weights);
-  ref_in["vision_pos_ids"] = vec_to_bytes(vg.vision_pos_ids);
-  ref_in["text_pos_ids"] = vec_to_bytes(text_pos_ids);
-  ref_in["bboxes"] = vec_to_bytes(bboxes_padded);
-  ref_in["ori_wh"] = vec_to_bytes(ori_wh);
-  ref_in["image_token_indices"] = vec_to_bytes(image_token_indices);
-  ref_in["object_token_indices"] = vec_to_bytes(object_token_indices);
-  if (has_spec(ref.manifest.inputs, "attention_mask")) {
-    ref_in["attention_mask"] = vec_to_bytes(attention_mask);
-  }
-  if (has_spec(ref.manifest.inputs, "proposal_valid_mask")) {
-    ref_in["proposal_valid_mask"] = vec_to_bytes(proposal_valid_mask);
-  }
-
-  double ref_gpu_ms = 0.0;
-  auto ref_outs = ref.execute_named_host(ref_in, &ref_gpu_ms);
-  const auto& ref_sc_spec = ref.manifest.outputs.at(0);
-  std::vector<float> ref_scores =
-      convert_dtype_bytes_to_f32(ref_outs.at(ref_sc_spec.name), ref_sc_spec.dtype);
-
-  struct GroundedDet {
-    float score;
-    float box[4];
-    int prop_idx;
-  };
-  std::vector<GroundedDet> dets;
-  for (int i = 0; i < num_valid_props; ++i) {
-    float s = ref_scores[static_cast<size_t>(i)];
-    if (s >= score_thr) {
-      GroundedDet gd{};
-      gd.score = s;
-      gd.prop_idx = i;
-      for (int k = 0; k < 4; ++k) gd.box[k] = bboxes_padded[static_cast<size_t>(i) * 4 + k];
-      dets.push_back(gd);
-    }
-  }
-  std::stable_sort(dets.begin(), dets.end(), [](const GroundedDet& a, const GroundedDet& b) {
-    return a.score > b.score;
-  });
-
-  double e2e_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
-
-  std::ostringstream js;
-  js << std::fixed << std::setprecision(4);
-  js << "{\"pipeline\":\"ref\",\"query\":\"" << json_escape(query) << "\""
-     << ",\"image_size\":[" << rgb.width << "," << rgb.height << "]"
-     << ",\"num_proposals\":" << num_valid_props
-     << ",\"uni_gpu_ms\":" << uni_gpu_ms
-     << ",\"ref_gpu_ms\":" << ref_gpu_ms
-     << ",\"e2e_ms\":" << e2e_ms
-     << ",\"detections\":[";
-  for (size_t i = 0; i < dets.size(); ++i) {
-    if (i > 0) js << ",";
-    js << "{\"score\":" << dets[i].score << ",\"proposal_index\":" << dets[i].prop_idx
-       << ",\"bbox\":[" << dets[i].box[0] << "," << dets[i].box[1] << "," << dets[i].box[2] << ","
-       << dets[i].box[3] << "]}";
-  }
-  js << "]}";
-  std::string json_str = js.str();
-  if (!json_out_path.empty()) write_binary_file(json_out_path, json_str.data(), json_str.size());
-  std::cout << json_str << "\n";
   return 0;
 }
 
@@ -1216,94 +1388,201 @@ int run_pipeline_wedetect(
     const std::string& tokenizer_dir,
     float score_thr,
     float iou_thr,
-    const std::string& json_out_path) {
-  PjrtModelSession txt_sess(ctx, text_manifest, text_vhlo, text_aot, text_aot_cache);
-  PjrtModelSession vis_sess(ctx, vis_manifest, vis_vhlo, vis_aot, vis_aot_cache);
+    const std::string& json_out_path,
+    const std::string& batch_jsonl_path = "",
+    int batch_warmup = 1,
+    bool sequential_vram = false) {
   XLMRobertaTokenizer xlmr_tok(tokenizer_dir);
 
-  std::vector<std::string> raw_prompts = split_csv(prompts_csv);
-  if (raw_prompts.empty()) throw std::runtime_error("--prompts must contain at least 1 class");
+  auto encode_text = [&](PjrtModelSession& txt_sess,
+                         const std::string& p_csv,
+                         std::vector<std::string>& raw_prompts,
+                         int& k_compiled,
+                         double& txt_gpu_ms) -> std::vector<float> {
+    raw_prompts = split_csv(p_csv);
+    if (raw_prompts.empty()) throw std::runtime_error("--prompts must contain at least 1 class");
+    const auto& ids_spec = find_spec(txt_sess.manifest.inputs, "input_ids");
+    k_compiled = static_cast<int>(ids_spec.dims.at(0));
+    const int l_compiled = static_cast<int>(ids_spec.dims.at(1));
+    if (static_cast<int>(raw_prompts.size()) > k_compiled) {
+      throw std::runtime_error("Number of prompts (" + std::to_string(raw_prompts.size()) +
+                               ") exceeds compiled Text Tower K=" + std::to_string(k_compiled));
+    }
+    std::vector<std::string> padded_prompts = raw_prompts;
+    while (static_cast<int>(padded_prompts.size()) < k_compiled) padded_prompts.push_back("");
+    auto enc = xlmr_tok.encode_batch(padded_prompts, /*fixed_length=*/l_compiled);
+    std::unordered_map<std::string, std::vector<char>> txt_in;
+    txt_in["input_ids"] = vec_to_bytes(enc.input_ids);
+    txt_in["attention_mask"] = vec_to_bytes(enc.attention_mask);
+    auto txt_outs = txt_sess.execute_named_host(txt_in, &txt_gpu_ms);
+    const auto& tf_out_spec = txt_sess.manifest.outputs.at(0);
+    return convert_dtype_bytes_to_f32(txt_outs.at(tf_out_spec.name), tf_out_spec.dtype);
+  };
 
-  const auto& ids_spec = find_spec(txt_sess.manifest.inputs, "input_ids");
-  const int k_compiled = static_cast<int>(ids_spec.dims.at(0));
-  const int l_compiled = static_cast<int>(ids_spec.dims.at(1));
-  if (static_cast<int>(raw_prompts.size()) > k_compiled) {
-    throw std::runtime_error("Number of prompts (" + std::to_string(raw_prompts.size()) +
-                             ") exceeds compiled Text Tower K=" + std::to_string(k_compiled));
-  }
-  const int num_user_prompts = static_cast<int>(raw_prompts.size());
-  std::vector<std::string> padded_prompts = raw_prompts;
-  while (static_cast<int>(padded_prompts.size()) < k_compiled) {
-    padded_prompts.push_back("");
-  }
+  auto run_vision_one = [&](PjrtModelSession& vis_sess,
+                            const RgbImage& rgb,
+                            const std::vector<float>& txt_f32,
+                            const std::vector<std::string>& raw_prompts,
+                            int k_compiled,
+                            double txt_gpu_ms,
+                            std::chrono::steady_clock::time_point t_all0,
+                            double& vis_gpu_ms,
+                            double& e2e_ms) -> std::string {
+    const auto& img_spec = find_spec(vis_sess.manifest.inputs, "image");
+    const auto& vis_tf_spec = find_spec(vis_sess.manifest.inputs, "txt_feats");
+    const int img_h = static_cast<int>(img_spec.dims.at(1));
+    const int img_w = static_cast<int>(img_spec.dims.at(2));
+    LetterboxResult lb = letterbox_image(rgb, img_h, img_w);
 
-  auto t_all0 = std::chrono::steady_clock::now();
-  auto enc = xlmr_tok.encode_batch(padded_prompts, /*fixed_length=*/l_compiled);
-  std::unordered_map<std::string, std::vector<char>> txt_in;
-  txt_in["input_ids"] = vec_to_bytes(enc.input_ids);
-  txt_in["attention_mask"] = vec_to_bytes(enc.attention_mask);
-  double txt_gpu_ms = 0.0;
-  auto txt_outs = txt_sess.execute_named_host(txt_in, &txt_gpu_ms);
-  const auto& tf_out_spec = txt_sess.manifest.outputs.at(0);
-  std::vector<float> txt_f32 =
-      convert_dtype_bytes_to_f32(txt_outs.at(tf_out_spec.name), tf_out_spec.dtype);
+    std::unordered_map<std::string, std::vector<char>> vis_in;
+    vis_in["image"] = convert_f32_to_dtype_bytes(lb.nhwc_f32.data(), lb.nhwc_f32.size(), img_spec.dtype);
+    vis_in["txt_feats"] =
+        convert_f32_to_dtype_bytes(txt_f32.data(), txt_f32.size(), vis_tf_spec.dtype);
 
-  RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/0);
-  const auto& img_spec = find_spec(vis_sess.manifest.inputs, "image");
-  const auto& vis_tf_spec = find_spec(vis_sess.manifest.inputs, "txt_feats");
-  const int img_h = static_cast<int>(img_spec.dims.at(1));
-  const int img_w = static_cast<int>(img_spec.dims.at(2));
-  LetterboxResult lb = letterbox_image(rgb, img_h, img_w);
+    auto vis_outs = vis_sess.execute_named_host(vis_in, &vis_gpu_ms);
+    const auto& bx_spec = find_spec(vis_sess.manifest.outputs, "bboxes");
+    const auto& sc_spec = find_spec(vis_sess.manifest.outputs, "scores");
+    std::vector<float> boxes = convert_dtype_bytes_to_f32(vis_outs.at("bboxes"), bx_spec.dtype);
+    std::vector<float> scores = convert_dtype_bytes_to_f32(vis_outs.at("scores"), sc_spec.dtype);
 
-  std::unordered_map<std::string, std::vector<char>> vis_in;
-  vis_in["image"] = convert_f32_to_dtype_bytes(lb.nhwc_f32.data(), lb.nhwc_f32.size(), img_spec.dtype);
-  vis_in["txt_feats"] =
-      convert_f32_to_dtype_bytes(txt_f32.data(), txt_f32.size(), vis_tf_spec.dtype);
-
-  double vis_gpu_ms = 0.0;
-  auto vis_outs = vis_sess.execute_named_host(vis_in, &vis_gpu_ms);
-  const auto& bx_spec = find_spec(vis_sess.manifest.outputs, "bboxes");
-  const auto& sc_spec = find_spec(vis_sess.manifest.outputs, "scores");
-  std::vector<float> boxes = convert_dtype_bytes_to_f32(vis_outs.at("bboxes"), bx_spec.dtype);
-  std::vector<float> scores = convert_dtype_bytes_to_f32(vis_outs.at("scores"), sc_spec.dtype);
-
-  const int num_anchors = static_cast<int>(sc_spec.dims.at(1));
-  // Zero out padded class slots [num_user_prompts .. k_compiled - 1]
-  if (num_user_prompts < k_compiled) {
-    for (int a = 0; a < num_anchors; ++a) {
-      for (int c = num_user_prompts; c < k_compiled; ++c) {
-        scores[static_cast<size_t>(a * k_compiled + c)] = 0.0f;
+    const int num_anchors = static_cast<int>(sc_spec.dims.at(1));
+    const int num_user_prompts = static_cast<int>(raw_prompts.size());
+    if (num_user_prompts < k_compiled) {
+      for (int a = 0; a < num_anchors; ++a) {
+        for (int c = num_user_prompts; c < k_compiled; ++c) {
+          scores[static_cast<size_t>(a * k_compiled + c)] = 0.0f;
+        }
       }
     }
+
+    NmsDetections dets = host_batched_nms_cpp(
+        boxes.data(), scores.data(), num_anchors, k_compiled, score_thr, iou_thr, 30000, 300);
+    rescale_bboxes_inplace(dets.bboxes, lb.ratio, lb.pad_left, lb.pad_top, rgb.width, rgb.height);
+
+    e2e_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0)
+                 .count();
+
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(4);
+    js << "{\"pipeline\":\"wedetect\",\"image_size\":[" << rgb.width << "," << rgb.height << "]"
+       << ",\"text_gpu_ms\":" << txt_gpu_ms
+       << ",\"vision_gpu_ms\":" << vis_gpu_ms
+       << ",\"e2e_ms\":" << e2e_ms
+       << ",\"detections\":[";
+    for (size_t i = 0; i < dets.scores.size(); ++i) {
+      if (i > 0) js << ",";
+      int lbl = dets.labels[i];
+      js << "{\"label_id\":" << lbl << ",\"label\":\""
+         << json_escape(raw_prompts[static_cast<size_t>(lbl)]) << "\""
+         << ",\"score\":" << dets.scores[i]
+         << ",\"bbox\":[" << dets.bboxes[i * 4 + 0] << "," << dets.bboxes[i * 4 + 1] << ","
+         << dets.bboxes[i * 4 + 2] << "," << dets.bboxes[i * 4 + 3] << "]}";
+    }
+    js << "]}";
+    return js.str();
+  };
+
+  if (batch_jsonl_path.empty()) {
+    std::vector<std::string> raw_prompts;
+    int k_compiled = 0;
+    double txt_gpu_ms = 0.0, vis_gpu_ms = 0.0, e2e_ms = 0.0;
+    std::vector<float> txt_f32;
+    RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/0);
+    std::string json_str;
+    if (sequential_vram) {
+      auto t_all0 = std::chrono::steady_clock::now();
+      {
+        PjrtModelSession txt_sess(ctx, text_manifest, text_vhlo, text_aot, text_aot_cache);
+        txt_f32 = encode_text(txt_sess, prompts_csv, raw_prompts, k_compiled, txt_gpu_ms);
+      }  // release Text Tower VRAM before loading Vision Tower!
+      PjrtModelSession vis_sess(ctx, vis_manifest, vis_vhlo, vis_aot, vis_aot_cache);
+      json_str = run_vision_one(
+          vis_sess, rgb, txt_f32, raw_prompts, k_compiled, txt_gpu_ms, t_all0, vis_gpu_ms, e2e_ms);
+    } else {
+      PjrtModelSession txt_sess(ctx, text_manifest, text_vhlo, text_aot, text_aot_cache);
+      PjrtModelSession vis_sess(ctx, vis_manifest, vis_vhlo, vis_aot, vis_aot_cache);
+      auto t_all0 = std::chrono::steady_clock::now();
+      txt_f32 = encode_text(txt_sess, prompts_csv, raw_prompts, k_compiled, txt_gpu_ms);
+      json_str = run_vision_one(
+          vis_sess, rgb, txt_f32, raw_prompts, k_compiled, txt_gpu_ms, t_all0, vis_gpu_ms, e2e_ms);
+    }
+    if (!json_out_path.empty()) write_binary_file(json_out_path, json_str.data(), json_str.size());
+    std::cout << json_str << "\n";
+    return 0;
   }
 
-  NmsDetections dets = host_batched_nms_cpp(
-      boxes.data(), scores.data(), num_anchors, k_compiled, score_thr, iou_thr, 30000, 300);
-  rescale_bboxes_inplace(dets.bboxes, lb.ratio, lb.pad_left, lb.pad_top, rgb.width, rgb.height);
+  // Persistent streaming batch mode with prompt embedding cache (0ms text overhead on repeated prompts).
+  PjrtModelSession txt_sess(ctx, text_manifest, text_vhlo, text_aot, text_aot_cache);
+  PjrtModelSession vis_sess(ctx, vis_manifest, vis_vhlo, vis_aot, vis_aot_cache);
 
-  double e2e_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
-
-  std::ostringstream js;
-  js << std::fixed << std::setprecision(4);
-  js << "{\"pipeline\":\"wedetect\",\"image_size\":[" << rgb.width << "," << rgb.height << "]"
-     << ",\"text_gpu_ms\":" << txt_gpu_ms
-     << ",\"vision_gpu_ms\":" << vis_gpu_ms
-     << ",\"e2e_ms\":" << e2e_ms
-     << ",\"detections\":[";
-  for (size_t i = 0; i < dets.scores.size(); ++i) {
-    if (i > 0) js << ",";
-    int lbl = dets.labels[i];
-    js << "{\"label_id\":" << lbl << ",\"label\":\""
-       << json_escape(raw_prompts[static_cast<size_t>(lbl)]) << "\""
-       << ",\"score\":" << dets.scores[i]
-       << ",\"bbox\":[" << dets.bboxes[i * 4 + 0] << "," << dets.bboxes[i * 4 + 1] << ","
-       << dets.bboxes[i * 4 + 2] << "," << dets.bboxes[i * 4 + 3] << "]}";
+  std::ifstream file_in;
+  std::istream* in_stream = &std::cin;
+  if (batch_jsonl_path != "-") {
+    file_in.open(batch_jsonl_path);
+    if (!file_in) throw std::runtime_error("Failed to open --batch-jsonl: " + batch_jsonl_path);
+    in_stream = &file_in;
   }
-  js << "]}";
-  std::string json_str = js.str();
-  if (!json_out_path.empty()) write_binary_file(json_out_path, json_str.data(), json_str.size());
-  std::cout << json_str << "\n";
+  std::ofstream file_out;
+  if (!json_out_path.empty()) {
+    fs::path p(json_out_path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    file_out.open(json_out_path);
+    if (!file_out) throw std::runtime_error("Failed to open --json-out: " + json_out_path);
+  }
+
+  std::string cached_prompts_csv;
+  std::vector<std::string> cached_raw_prompts;
+  std::vector<float> cached_txt_f32;
+  int cached_k_compiled = 0;
+  bool warmed = false;
+  std::vector<double> vis_ms_all, e2e_ms_all;
+
+  std::string line;
+  while (std::getline(*in_stream, line)) {
+    if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+    std::string item_img = image_path;
+    std::string item_prompts = prompts_csv;
+    extract_json_string_field(line, "image", item_img);
+    extract_json_string_field(line, "prompts", item_prompts);
+    if (item_img.empty()) throw std::runtime_error("JSONL item missing \"image\" field");
+
+    RgbImage rgb = load_image_rgb(item_img, /*rgba_bg=*/0);
+    if (!warmed && batch_warmup > 0) {
+      double dummy_t = 0.0, dummy_v = 0.0, dummy_e = 0.0;
+      cached_txt_f32 =
+          encode_text(txt_sess, item_prompts, cached_raw_prompts, cached_k_compiled, dummy_t);
+      cached_prompts_csv = item_prompts;
+      for (int w = 0; w < batch_warmup; ++w) {
+        auto tw0 = std::chrono::steady_clock::now();
+        (void)run_vision_one(
+            vis_sess, rgb, cached_txt_f32, cached_raw_prompts, cached_k_compiled, 0.0, tw0, dummy_v, dummy_e);
+      }
+      warmed = true;
+    }
+
+    auto t_all0 = std::chrono::steady_clock::now();
+    double txt_gpu_ms = 0.0, vis_gpu_ms = 0.0, e2e_ms = 0.0;
+    if (item_prompts != cached_prompts_csv || cached_txt_f32.empty()) {
+      cached_txt_f32 =
+          encode_text(txt_sess, item_prompts, cached_raw_prompts, cached_k_compiled, txt_gpu_ms);
+      cached_prompts_csv = item_prompts;
+    }
+    std::string json_str = run_vision_one(
+        vis_sess, rgb, cached_txt_f32, cached_raw_prompts, cached_k_compiled, txt_gpu_ms, t_all0, vis_gpu_ms, e2e_ms);
+    vis_ms_all.push_back(vis_gpu_ms);
+    e2e_ms_all.push_back(e2e_ms);
+    if (file_out.is_open()) file_out << json_str << "\n";
+    std::cout << json_str << "\n" << std::flush;
+  }
+  if (!e2e_ms_all.empty()) {
+    std::sort(vis_ms_all.begin(), vis_ms_all.end());
+    std::sort(e2e_ms_all.begin(), e2e_ms_all.end());
+    size_t mid = e2e_ms_all.size() / 2;
+    std::cerr << "[PJRT-C++ BATCH wedetect] n=" << e2e_ms_all.size()
+              << " | vision_p50=" << vis_ms_all[mid] << "ms"
+              << " | e2e_p50=" << e2e_ms_all[mid] << "ms ("
+              << (1000.0 / e2e_ms_all[mid]) << " FPS)\n";
+  }
   return 0;
 }
 
@@ -1510,6 +1789,9 @@ int main(int argc, char** argv) {
     std::string qwen_dir, xlmr_dir, test_text;
     std::string vocab_npy, vocab_json;
     std::string json_out;
+    std::string batch_jsonl;
+    int batch_warmup = 1;
+    bool sequential_vram = false;
     float score_thr = -1.0f;
     float match_thr = 0.4f;
     float iou_thr = 0.7f;
@@ -1562,6 +1844,9 @@ int main(int argc, char** argv) {
       else if (arg == "--vocab-npy") vocab_npy = need(arg);
       else if (arg == "--vocab-json") vocab_json = need(arg);
       else if (arg == "--json-out") json_out = need(arg);
+      else if (arg == "--batch-jsonl") batch_jsonl = need(arg);
+      else if (arg == "--batch-warmup") batch_warmup = std::stoi(need(arg));
+      else if (arg == "--sequential-vram") sequential_vram = true;
       else if (arg == "--score-thr") score_thr = std::stof(need(arg));
       else if (arg == "--match-thr") match_thr = std::stof(need(arg));
       else if (arg == "--iou-thr") iou_thr = std::stof(need(arg));
@@ -1595,8 +1880,8 @@ int main(int argc, char** argv) {
     }
 
     if (!pipeline.empty()) {
-      if (plugin_path.empty() || image_path.empty()) {
-        throw std::runtime_error("--pipeline requires --plugin and --image");
+      if (plugin_path.empty() || (image_path.empty() && batch_jsonl.empty())) {
+        throw std::runtime_error("--pipeline requires --plugin and (--image or --batch-jsonl)");
       }
       PjrtContext ctx(plugin_path, client_opts);
       if (pipeline == "ref") {
@@ -1615,7 +1900,10 @@ int main(int argc, char** argv) {
             ref_aot_cache,
             tokenizer_dir,
             score_thr < 0.0f ? 0.3f : score_thr,
-            json_out);
+            json_out,
+            batch_jsonl,
+            batch_warmup,
+            sequential_vram);
       }
       if (pipeline == "wedetect") {
         return run_pipeline_wedetect(
@@ -1633,7 +1921,10 @@ int main(int argc, char** argv) {
             tokenizer_dir,
             score_thr < 0.0f ? 0.3f : score_thr,
             iou_thr,
-            json_out);
+            json_out,
+            batch_jsonl,
+            batch_warmup,
+            sequential_vram);
       }
       if (pipeline == "anything") {
         return run_pipeline_anything(

@@ -16,13 +16,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
-from safetensors import safe_open
 from safetensors.flax import save_file as save_flax_file
 
 from wedetect_jax.config import WeDetectConfig, XLMRobertaConfig
 from wedetect_jax.models.neck import BepC3, BiFusion, BottleRep, ConvBNAct, RepBlock
 from wedetect_jax.models.wedetect import WeDetectProposalTower, WeDetectVisionTower
 from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower
+from wedetect_jax.runtime.quantize_int8 import (
+    FP8Linear,
+    Int4Linear,
+    MXFP8Linear,
+    NVFP4Linear,
+    QuantizedLinear,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -282,9 +288,11 @@ def populate_text_from_pth(model: XLMRobertaTextTower, sd: dict[str, np.ndarray]
 #  Flax NNX State <-> flat Safetensors & Orbax v1 serialization               #
 # --------------------------------------------------------------------------- #
 def _read_safetensors_dict(safetensors_path: str | Path) -> dict[str, np.ndarray]:
-    """Read any ``.safetensors`` file (including BF16/FP16/FP8/INT8) into NumPy arrays."""
+    """Read any ``.safetensors`` file (including BF16/FP16/F8_E4M3/INT8/U8) via ``ml_dtypes``."""
+    from wedetect_jax.weights.convert_ref import _MmapSafetensors
+
     out: dict[str, np.ndarray] = {}
-    with safe_open(str(safetensors_path), framework="flax", device="cpu") as f:
+    with _MmapSafetensors(safetensors_path) as f:
         for k in f.keys():  # noqa: SIM118
             out[k] = np.asarray(f.get_tensor(k))
     return out
@@ -311,23 +319,99 @@ def _flatten_nnx_state(module: nnx.Module) -> dict[str, np.ndarray]:
     return flat
 
 
+def _prepare_quantized_vision_modules(
+    model: WeDetectVisionTower | WeDetectProposalTower,
+    flat: dict[str, Any],
+    out_dtype: DTypeLike,
+) -> None:
+    """Replace ConvNeXt ``pwconv[12]`` Linears with quantized modules matching checkpoint keys."""
+    for s_idx, stage in enumerate(model.backbone.stages):
+        for b_idx, blk in enumerate(stage):
+            for attr in ("pwconv1", "pwconv2"):
+                pref = f"backbone.stages.{s_idx}.{b_idx}.{attr}"
+                has_bias = f"{pref}.bias" in flat
+                bias_arr = jnp.asarray(flat[f"{pref}.bias"]) if has_bias else None
+                if f"{pref}.w_fp4_u8" in flat:
+                    setattr(
+                        blk,
+                        attr,
+                        NVFP4Linear(
+                            w_fp4_u8=jnp.asarray(flat[f"{pref}.w_fp4_u8"]),
+                            w_block_scale=jnp.asarray(flat[f"{pref}.w_block_scale"]),
+                            w_global_scale=jnp.asarray(flat[f"{pref}.w_global_scale"]),
+                            bias=bias_arr,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif f"{pref}.w_mxfp8" in flat:
+                    setattr(
+                        blk,
+                        attr,
+                        MXFP8Linear(
+                            w_mxfp8=jnp.asarray(flat[f"{pref}.w_mxfp8"]),
+                            w_e8m0_u8=jnp.asarray(flat[f"{pref}.w_e8m0_u8"]),
+                            bias=bias_arr,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif f"{pref}.w_q4_u8" in flat:
+                    setattr(
+                        blk,
+                        attr,
+                        Int4Linear(
+                            w_q4_u8=jnp.asarray(flat[f"{pref}.w_q4_u8"]),
+                            w_scale=jnp.asarray(flat[f"{pref}.w_scale"]),
+                            bias=bias_arr,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif f"{pref}.kernel.array.qvalue" in flat:
+                    setattr(
+                        blk,
+                        attr,
+                        FP8Linear(
+                            qvalue=jnp.asarray(flat[f"{pref}.kernel.array.qvalue"]),
+                            scale=jnp.asarray(flat[f"{pref}.kernel.array.scale"]),
+                            bias=bias_arr,
+                            out_dtype=out_dtype,
+                        ),
+                    )
+                elif f"{pref}.w_q" in flat:
+                    setattr(
+                        blk,
+                        attr,
+                        QuantizedLinear(
+                            w_q=jnp.asarray(flat[f"{pref}.w_q"]),
+                            w_scale=jnp.asarray(flat[f"{pref}.w_scale"]),
+                            bias=bias_arr,
+                            mode="w8a8",
+                            out_dtype=out_dtype,
+                        ),
+                    )
+
+
 def _load_flat_into_nnx(
     module: nnx.Module, flat: dict[str, Any], dtype: DTypeLike | None = None
 ) -> None:
     state = nnx.state(module)
     flat_items = list(nnx.to_flat_state(state))
     updated = []
+    _preserve_suffixes = (
+        ".w_block_scale",
+        ".w_global_scale",
+        ".w_e8m0_u8",
+        ".w_fp4_u8",
+        ".w_q4_u8",
+    )
     for path, leaf in flat_items:
         key = ".".join(str(p) for p in path)
         if key not in flat:
             raise KeyError(f"Missing key {key!r} in safetensors file.")
         val = jnp.asarray(flat[key])
         target_leaf_arr = jnp.asarray(leaf)
-        if (
-            dtype is not None
-            and jnp.issubdtype(val.dtype, jnp.floating)
-            and val.dtype != jnp.float8_e4m3fn
-        ):
+        if key.endswith(_preserve_suffixes) or val.dtype == jnp.float8_e4m3fn:
+            pass
+        elif dtype is not None and jnp.issubdtype(val.dtype, jnp.floating):
             val = val.astype(dtype)
         elif val.dtype != target_leaf_arr.dtype and jnp.issubdtype(
             target_leaf_arr.dtype, jnp.floating
@@ -471,6 +555,7 @@ def load_vision_safetensors(
     model = WeDetectVisionTower(cfg, dtype=dtype, param_dtype=dtype, fused=fused, rngs=nnx.Rngs(0))
     flat = _read_safetensors_dict(safetensors_path)
     flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
+    _prepare_quantized_vision_modules(model, flat, out_dtype=dtype)
     _load_flat_into_nnx(model, flat, dtype=dtype)
     return model
 
@@ -514,6 +599,7 @@ def load_proposal_safetensors(
     )
     flat = _read_safetensors_dict(safetensors_path)
     flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
+    _prepare_quantized_vision_modules(model, flat, out_dtype=dtype)
 
     # Allow initializing ProposalTower from a VisionTower checkpoint (keep initialized embeddings/adapter).
     current_flat = _flatten_nnx_state(model)

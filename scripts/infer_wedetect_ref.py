@@ -50,6 +50,12 @@ def main() -> None:
     )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--kv-quant",
+        choices=["none", "fp8", "int8"],
+        default="none",
+        help="Optional 2x smaller per-token-head KV cache quantization for generative decode",
+    )
     parser.add_argument("--output", default="", help="Optional output visualization path")
     args = parser.parse_args()
 
@@ -105,6 +111,7 @@ def main() -> None:
             prep,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
+            kv_quant=args.kv_quant,
         )
         print(f"[WeDetect-Ref-{args.variant} Generative]\nPrompt: {args.query}\nResponse: {text}")
         if args.output and gen_boxes.shape[0] > 0:
