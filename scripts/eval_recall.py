@@ -24,7 +24,9 @@ def main() -> None:
         "--dtype", choices=["auto", "float16", "bfloat16", "float32"], default="auto"
     )
     parser.add_argument("--iou-thr-nms", type=float, default=0.7)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-images", type=int, default=0)
+    parser.add_argument("--save-metrics", default="")
     args = parser.parse_args()
 
     enable_xla_persistent_cache(ROOT / ".jax_cache")
@@ -44,6 +46,7 @@ def main() -> None:
         else ROOT / f"checkpoints_jax/wedetect/wedetect_{args.variant}_uni_jax.safetensors"
     )
     uni_model = load_proposal_safetensors(args.variant, ckpt, dtype=dtype, fused=True)
+    bs = min(args.batch_size, 16) if args.variant == "large" else args.batch_size
     res = run_proposal_recall_eval(
         uni_model,
         args.ann_file,
@@ -51,13 +54,22 @@ def main() -> None:
         dtype=dtype,
         proposal_nums=(100, 300),
         iou_thr_nms=args.iou_thr_nms,
+        batch_size=bs,
         num_images=args.num_images,
     )
     print(
         f"[{args.dataset} | WeDetect-Uni-{args.variant}] "
         f"AR@100={res['AR@100']:.4f} AR@300={res['AR@300']:.4f} "
-        f"R@100@0.5={res['R@100@0.5']:.4f} R@300@0.5={res['R@300@0.5']:.4f}"
+        f"R@100@0.5={res['R@100@0.5']:.4f} R@300@0.5={res['R@300@0.5']:.4f} "
+        f"({res['fps']} FPS)"
     )
+    if args.save_metrics:
+        import json
+
+        serializable = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in res.items()}
+        p = Path(args.save_metrics)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

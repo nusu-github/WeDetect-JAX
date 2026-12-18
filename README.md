@@ -56,6 +56,18 @@
 | **Tiny / Base Text (`XLM-R-Base`)** | 1112.4 MB | — | **281.8 MB (G8) / 185.8 MB (G4)** | `cos = 0.9998 / 0.9997` | **4.0×–6.0× smaller** via 8/4-bit `GATHER` LUT |
 | **Large Text (`XLM-R-Large`)** | ~1470 MB | — | **566.2 MB (G8) / 438.2 MB (G4)** | `cos = 0.9983 / 0.9984` | 24-layer `XLM-RoBERTa-Large` |
 
+### 3. Real-Dataset Accuracy & Multi-Runtime Parity vs CVPR 2026 Paper (`arXiv:2512.12309`)
+
+| Benchmark / Metric | Variant | Paper (PyTorch) | **JAX 0.12 GPU** | **Quantized / Edge Deployment Parity** |
+| :--- | :--- | ---: | ---: | :--- |
+| **COCO `val2017` `mAP`** (5,000 imgs) | Tiny / Base / Large | 44.9 / 52.1 / 54.5 | **44.90 / 52.20 (`52.46` TTA) / 54.40** | LiteRT INT8 + 4-bit Text (`N=500`): `ΔmAP = -0.11 / -0.25 / -0.08 AP` |
+| **LVIS `v1 minival` Fixed-AP** (4,809 imgs, 1,203 cls) | Tiny / Base / Large | 37.4 / 47.3 / 55.0 | **37.45 / 47.20 / 54.79** | Pure-NumPy federated `LVISEval` (`APr/c/f` verified) |
+| **ODinW-13 Macro `mAP`** (13 wild datasets) | Tiny / Base / Large | 46.4 / 53.1 / — | **46.73 / 53.43 / 45.18** | CUDA 13 Blackwell `N=1` strided-batched FP16 GEMM guard |
+| **Proposal Recall `AR@100 / AR@300`** (COCO 5k) | Base-Uni / Large-Uni | 66.7/69.6 \| 69.3/73.2 | **66.88/69.76 \| 69.27/73.18** | `R@300@0.5 = 92.37% / 95.31%` |
+| **Object Retrieval `Macro F1`** (COCO 80 @ `0.2`) | Base-Uni / Large-Uni | 82.5% / 83.6% | **82.58% / 83.56%** | LVIS `minival` (804 cls) `Macro Recall = 60.71% / 67.88%` |
+| **RefCOCO/+/g 8-Split Avg `P@1`** (22,770 queries) | Ref-2B / Ref-4B | 91.30% / 93.20% | **91.44% (33.2 q/s) / 93.25% (16.2 q/s)** | **Qwix FP8**: **91.33%** (`2.9GB`) / **93.13%** (`5.4GB`) |
+| **HumanRef `DensityF1@50`** (6,000 queries) | Ref-2B / Ref-4B | 79.8% / 81.8% | **79.85% / 81.58%** (`@ thr=0.3`) | `@ thr=0.5` Rejection Acc = `73.60% / 75.50%` |
+
 ---
 
 ## Quick Start
@@ -78,11 +90,14 @@ python3 scripts/wedetect_unified_app.py --port 7860
 python3 scripts/train_wedetect.py --mode ov_mask_refine --variant base --ann-file /path/to/train.json --img-dir /path/to/imgs
 python3 scripts/train_wedetect_ref.py --stage 3 --variant 2b --ann-file /path/to/ref_sft.jsonl --img-dir /path/to/imgs --use-lora
 
-# 5. Evaluation Suites (COCO mAP + TTA, Proposal AR@100/300, Retrieval, Ref 7 Benchmarks)
+# 5. Evaluation Suites (COCO mAP + TTA, LVIS Fixed-AP, ODinW-13, Proposal AR@100/300, Retrieval, Ref 7 Benchmarks, LiteRT/PJRT COCO Parity)
 python3 scripts/eval_coco.py --variant base --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017 --tta
+python3 scripts/eval_lvis.py --variant base --ann-file /path/to/lvis_v1_minival_inserted_image_name.json --img-dir /path/to/coco
+python3 scripts/eval_odinw.py --variant base --manifest /path/to/odinw13_manifest.json --subset odinw13
 python3 scripts/eval_recall.py --variant large --dataset coco --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017
-python3 scripts/eval_retrieval.py extract --variant large --dataset lvis --ann-file /path/to/lvis_v1_val.json --img-dir /path/to/coco --out lvis_emb.npz
-python3 scripts/eval_grounding.py --dataset refcoco --ann-file /path/to/refcoco_val.jsonl --img-dir /path/to/train2014
+python3 scripts/eval_retrieval.py extract --variant large --dataset lvis --ann-file /path/to/lvis_v1_val.json --img-dir /path/to/coco --output lvis_emb.npz
+python3 scripts/eval_grounding.py --dataset refcoco --variant 4b --ann-file /path/to/eval_refcoco --img-dir /path/to/coco2014 --proposals-json /path/to/refcoco_proposals_all.json
+python3 scripts/eval_deploy_coco.py --ann-file /path/to/instances_val2017.json --img-dir /path/to/val2017 --num-images 500
 
 # 6. Zero-Python C++20 Direct PJRT 2-Stage GPU Engine (zero TensorFlow/Python build or runtime deps)
 bash cpp_pjrt/build.sh

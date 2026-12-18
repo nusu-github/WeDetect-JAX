@@ -29,8 +29,11 @@ def main() -> None:
     parser.add_argument("--iou-thr", type=float, default=0.7)
     parser.add_argument("--max-dets", type=int, default=300)
     parser.add_argument("--tta", action="store_true", help="Enable horizontal-flip TTA")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=16)
     parser.add_argument("--num-images", type=int, default=0)
     parser.add_argument("--save-json", default="")
+    parser.add_argument("--save-metrics", default="")
     args = parser.parse_args()
 
     enable_xla_persistent_cache(ROOT / ".jax_cache")
@@ -60,6 +63,7 @@ def main() -> None:
     txt_feats = encode_coco_text_prompts(txt_model, lang=args.lang)  # type: ignore[arg-type]
     vis_model = load_vision_safetensors(args.variant, vis_ckpt, dtype=dtype, fused=True)
 
+    bs = min(args.batch_size, 16) if args.variant == "large" else args.batch_size
     metrics, dets = run_coco_val_eval(
         vis_model,
         txt_feats,
@@ -70,11 +74,19 @@ def main() -> None:
         iou_thr=args.iou_thr,
         max_dets=args.max_dets,
         tta=args.tta,
+        batch_size=bs,
+        num_workers=args.num_workers,
         num_images=args.num_images,
     )
     print(f"COCO Results ({args.variant}, TTA={args.tta}): {metrics}")
     if args.save_json:
         save_coco_detections_json(dets, args.save_json)
+    if args.save_metrics:
+        import json as _json
+
+        p = Path(args.save_metrics)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_json.dumps(metrics, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

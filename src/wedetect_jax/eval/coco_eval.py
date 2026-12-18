@@ -1,9 +1,11 @@
-"""COCO val2017 mAP evaluator supporting JAX GPU, LiteRT, Direct PJRT, and horizontal-flip TTA."""
+"""COCO val2017 mAP evaluator supporting JAX GPU (batched), LiteRT, Direct PJRT, and horizontal-flip TTA."""
 
 import contextlib
 import io
 import json
+import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,6 +47,7 @@ def evaluate_coco_predictions(
     detections_json: list[dict[str, Any]],
     *,
     quiet: bool = False,
+    evaluated_img_ids: Sequence[int] | None = None,
 ) -> dict[str, float]:
     """Run ``pycocotools.cocoeval.COCOeval`` on COCO-format bbox dicts."""
     if isinstance(coco_gt, (str, Path)):
@@ -61,12 +64,29 @@ def evaluate_coco_predictions(
     with cm:
         coco_dt = gt.loadRes(detections_json)
         evaluator = COCOeval(gt, coco_dt, "bbox")
-        evaluated_img_ids = sorted({int(d["image_id"]) for d in detections_json})
-        evaluator.params.imgIds = evaluated_img_ids
+        img_ids = (
+            list(evaluated_img_ids)
+            if evaluated_img_ids is not None
+            else sorted({int(d["image_id"]) for d in detections_json})
+        )
+        evaluator.params.imgIds = img_ids
         evaluator.evaluate()
         evaluator.accumulate()
         evaluator.summarize()
     return {name: float(evaluator.stats[i]) for i, name in enumerate(COCO_STAT_NAMES)}
+
+
+def encode_custom_text_prompts(
+    text_model: XLMRobertaTextTower,
+    prompts: Sequence[str],
+) -> jax.Array:
+    """Encode arbitrary open-vocabulary class prompts into ``(1, K, 768)`` L2-normalized features."""
+    ids, mask = tokenize_xlmr_prompts(list(prompts))
+    feats = jax.jit(lambda i, m: text_model(i, m, l2_normalize=True))(
+        jnp.asarray(ids, dtype=jnp.int32),
+        jnp.asarray(mask, dtype=jnp.int32),
+    )
+    return feats[None, :, :]
 
 
 def encode_coco_text_prompts(
@@ -77,12 +97,7 @@ def encode_coco_text_prompts(
     key = "coco_zh" if lang == "zh" else "coco_en"
     class_texts = load_class_texts(key)
     prompts = [syns[0] for syns in class_texts]
-    ids, mask = tokenize_xlmr_prompts(prompts)
-    feats = jax.jit(lambda i, m: text_model(i, m, l2_normalize=True))(
-        jnp.asarray(ids, dtype=jnp.int32),
-        jnp.asarray(mask, dtype=jnp.int32),
-    )
-    return feats[None, :, :]
+    return encode_custom_text_prompts(text_model, prompts)
 
 
 def run_coco_val_eval(
@@ -96,45 +111,120 @@ def run_coco_val_eval(
     iou_thr: float = 0.7,
     max_dets: int = 300,
     tta: bool = False,
+    batch_size: int = 32,
+    num_workers: int = 16,
     num_images: int = 0,
     category_id_map: Mapping[int, int] | Sequence[int] | None = COCO_ID_MAP,
+    quiet: bool = False,
 ) -> tuple[dict[str, float], list[dict[str, Any]]]:
-    """Evaluate ``WeDetectVisionTower`` on COCO ``val2017`` with optional horizontal-flip ``--tta``."""
-    coco_gt = COCO(str(ann_file))
+    """Evaluate ``WeDetectVisionTower`` on COCO-format datasets with batched GPU + multi-core CPU."""
+    with contextlib.redirect_stdout(io.StringIO() if quiet else None):  # type: ignore[arg-type]
+        coco_gt = COCO(str(ann_file))
     img_ids = sorted(coco_gt.getImgIds())
     if num_images > 0:
         img_ids = img_ids[:num_images]
 
     img_size = vision_model.cfg.img_size
-    txt_cast = txt_feats.astype(dtype)
+    eff_bs = 1 if len(img_ids) <= 4 else min(batch_size, len(img_ids))
+    txt_2d = (
+        txt_feats[0].astype(dtype)
+        if txt_feats.ndim == 3 and txt_feats.shape[0] == 1
+        else txt_feats.astype(dtype)
+    )
     forward_jit = jax.jit(lambda im, tf: vision_model(im, tf, normalize_text=False))
 
     detections: list[dict[str, Any]] = []
     img_root = Path(img_dir)
 
-    for img_id in img_ids:
+    def _load_one(
+        img_id: int,
+    ) -> tuple[
+        int,
+        int,
+        np.ndarray,
+        float,
+        tuple[float, float],
+        tuple[int, int],
+        np.ndarray | None,
+        float,
+        tuple[float, float],
+        tuple[int, int],
+    ]:
         info = coco_gt.loadImgs([img_id])[0]
         img_path = img_root / info["file_name"]
+        if not img_path.is_file():
+            img_path = img_root / Path(info["file_name"]).name
         with Image.open(img_path) as raw_im:
             rgb_pil = raw_im.convert("RGB")
         orig_w, _orig_h = rgb_pil.size
-
         img_nhwc, ratio, offset, ori_shape = letterbox_pil(rgb_pil, (img_size, img_size))
-        boxes_dev, scores_dev = forward_jit(jnp.asarray(img_nhwc, dtype=dtype), txt_cast)
-        boxes_np = rescale_bboxes(np.asarray(boxes_dev[0]), ratio, offset, ori_shape)
-        scores_np = np.asarray(scores_dev[0])
+        if not tta:
+            return (
+                img_id,
+                orig_w,
+                img_nhwc[0],
+                ratio,
+                offset,
+                ori_shape,
+                None,
+                1.0,
+                (0.0, 0.0),
+                ori_shape,
+            )
+        flipped_pil = rgb_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        f_nhwc, f_ratio, f_offset, f_ori = letterbox_pil(flipped_pil, (img_size, img_size))
+        return (
+            img_id,
+            orig_w,
+            img_nhwc[0],
+            ratio,
+            offset,
+            ori_shape,
+            f_nhwc[0],
+            f_ratio,
+            f_offset,
+            f_ori,
+        )
 
-        if tta:
-            flipped_pil = rgb_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            f_nhwc, f_ratio, f_offset, f_ori = letterbox_pil(flipped_pil, (img_size, img_size))
-            fb_dev, fs_dev = forward_jit(jnp.asarray(f_nhwc, dtype=dtype), txt_cast)
-            fb_np = rescale_bboxes(np.asarray(fb_dev[0]), f_ratio, f_offset, f_ori)
-            # Unflip x coordinates in original image space
+    def _nms_one(
+        item: tuple[
+            int,
+            int,
+            np.ndarray,
+            np.ndarray,
+            float,
+            tuple[float, float],
+            tuple[int, int],
+            np.ndarray | None,
+            np.ndarray | None,
+            float,
+            tuple[float, float],
+            tuple[int, int],
+        ],
+    ) -> list[dict[str, Any]]:
+        (
+            img_id,
+            orig_w,
+            raw_b,
+            raw_s,
+            ratio,
+            offset,
+            ori_shape,
+            f_raw_b,
+            f_raw_s,
+            f_ratio,
+            f_offset,
+            f_ori,
+        ) = item
+        boxes_np = rescale_bboxes(raw_b, ratio, offset, ori_shape)
+        scores_np = raw_s
+        if f_raw_b is not None and f_raw_s is not None:
+            fb_np = rescale_bboxes(f_raw_b, f_ratio, f_offset, f_ori)
             fb_unflipped = fb_np.copy()
             fb_unflipped[:, 0] = float(orig_w) - fb_np[:, 2]
             fb_unflipped[:, 2] = float(orig_w) - fb_np[:, 0]
             boxes_np = np.concatenate([boxes_np, fb_unflipped], axis=0)
-            scores_np = np.concatenate([scores_np, np.asarray(fs_dev[0])], axis=0)
+            scores_np = np.concatenate([scores_np, f_raw_s], axis=0)
 
         nms = host_batched_nms(
             boxes_np,
@@ -144,6 +234,7 @@ def run_coco_val_eval(
             pre_nms_topk=30000,
             max_dets=max_dets,
         )
+        out_i: list[dict[str, Any]] = []
         for box, sc, lb in zip(nms["bboxes"], nms["scores"], nms["labels"], strict=True):
             lb_int = int(lb)
             cat_id = (
@@ -151,7 +242,7 @@ def run_coco_val_eval(
                 if (category_id_map is not None and lb_int < len(category_id_map))
                 else (lb_int + 1)
             )
-            detections.append(
+            out_i.append(
                 {
                     "image_id": img_id,
                     "category_id": cat_id,
@@ -159,8 +250,61 @@ def run_coco_val_eval(
                     "score": float(sc),
                 }
             )
+        return out_i
 
-    # Ensure every evaluated image is registered in COCOeval.params.imgIds even if 0 dets
+    t_start = time.perf_counter()
+    compiled = False
+    t_steady = t_start
+
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        for start in range(0, len(img_ids), eff_bs):
+            chunk_ids = img_ids[start : start + eff_bs]
+            loaded = list(pool.map(_load_one, chunk_ids))
+            valid_n = len(loaded)
+            if valid_n < eff_bs:
+                loaded.extend([loaded[-1]] * (eff_bs - valid_n))
+
+            batch_np = np.stack([it[2] for it in loaded], axis=0)
+            boxes_dev, scores_dev = forward_jit(jnp.asarray(batch_np, dtype=dtype), txt_2d)
+            boxes_host = np.asarray(boxes_dev[:valid_n])
+            scores_host = np.asarray(scores_dev[:valid_n])
+
+            f_boxes_host: np.ndarray | None = None
+            f_scores_host: np.ndarray | None = None
+            if tta:
+                f_batch_np = np.stack([it[6] for it in loaded if it[6] is not None], axis=0)
+                fb_dev, fs_dev = forward_jit(jnp.asarray(f_batch_np, dtype=dtype), txt_2d)
+                f_boxes_host = np.asarray(fb_dev[:valid_n])
+                f_scores_host = np.asarray(fs_dev[:valid_n])
+
+            if not compiled:
+                compiled = True
+                t_steady = time.perf_counter()
+
+            nms_args = [
+                (
+                    loaded[i][0],
+                    loaded[i][1],
+                    boxes_host[i],
+                    scores_host[i],
+                    loaded[i][3],
+                    loaded[i][4],
+                    loaded[i][5],
+                    (f_boxes_host[i] if f_boxes_host is not None else None),
+                    (f_scores_host[i] if f_scores_host is not None else None),
+                    loaded[i][7],
+                    loaded[i][8],
+                    loaded[i][9],
+                )
+                for i in range(valid_n)
+            ]
+            for det_list in pool.map(_nms_one, nms_args):
+                detections.extend(det_list)
+
+    t_end = time.perf_counter()
+    steady_imgs = max(1, len(img_ids) - eff_bs) if len(img_ids) > eff_bs else len(img_ids)
+    steady_dt = max(t_end - t_steady, 1e-6) if len(img_ids) > eff_bs else max(t_end - t_start, 1e-6)
+
     if detections:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -170,10 +314,13 @@ def run_coco_val_eval(
             ev.evaluate()
             ev.accumulate()
             ev.summarize()
-        print(buf.getvalue(), end="")
+        if not quiet:
+            print(buf.getvalue(), end="")
         metrics = {name: float(ev.stats[i]) for i, name in enumerate(COCO_STAT_NAMES)}
     else:
         metrics = {name: 0.0 for name in COCO_STAT_NAMES}
+    metrics["fps"] = round(steady_imgs / steady_dt, 2)
+    metrics["total_seconds"] = round(t_end - t_start, 2)
     return metrics, detections
 
 

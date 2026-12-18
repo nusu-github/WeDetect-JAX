@@ -1,11 +1,14 @@
 """Class-agnostic proposal ``AR@100`` / ``AR@300`` recall evaluator (COCO, LVIS, PACO).
 
 Exact NumPy port of ``eval_recall/recall.py`` (greedy bipartite ``_recalls`` matching across
-IoU thresholds ``0.50:0.05:0.95``) with a pure-JSON loader requiring zero ``lvis`` package.
+IoU thresholds ``0.50:0.05:0.95``) with batched GPU + multi-threaded CPU prefetch/NMS and a
+pure-JSON loader requiring zero ``lvis`` package.
 """
 
 import json
+import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -160,10 +163,14 @@ def load_dataset_gt_boxes(
         im_id = int(im["id"])
         fname = im.get("file_name")
         if not fname and "coco_url" in im:
-            # LVIS v1 val JSON stores split/filename at the end of coco_url
             parts = str(im["coco_url"]).split("/")
             cand_split = img_root / parts[-2] / parts[-1]
             fname = f"{parts[-2]}/{parts[-1]}" if cand_split.is_file() else parts[-1]
+        img_path = img_root / str(fname)
+        if not img_path.is_file():
+            alt = img_root / Path(str(fname)).name
+            if alt.is_file():
+                img_path = alt
         gt_list = anns_by_img.get(im_id, [])
         gt_arr = (
             np.asarray(gt_list, dtype=np.float32) if gt_list else np.zeros((0, 4), dtype=np.float32)
@@ -171,7 +178,7 @@ def load_dataset_gt_boxes(
         records.append(
             {
                 "image_id": im_id,
-                "image_path": img_root / str(fname),
+                "image_path": img_path,
                 "gt_bboxes": gt_arr,
             }
         )
@@ -186,33 +193,74 @@ def run_proposal_recall_eval(
     dtype: Any = jnp.float16,
     proposal_nums: Sequence[int] = (100, 300),
     iou_thr_nms: float = 0.7,
+    batch_size: int = 32,
+    num_workers: int = 16,
     num_images: int = 0,
 ) -> dict[str, Any]:
     """Run ``WeDetect-Uni`` proposal generation and evaluate ``AR@100`` / ``AR@300``."""
     records = load_dataset_gt_boxes(ann_file, img_dir, num_images=num_images)
     img_size = proposal_model.cfg.img_size
     max_dets = max(proposal_nums)
+    eff_bs = 1 if len(records) <= 4 else min(batch_size, len(records))
     forward_jit = jax.jit(lambda im: proposal_model(im))
 
-    all_gts: list[np.ndarray] = []
+    all_gts: list[np.ndarray] = [rec["gt_bboxes"] for rec in records]
     all_props: list[np.ndarray] = []
 
-    for rec in records:
+    def _load_one(
+        rec: dict[str, Any],
+    ) -> tuple[np.ndarray, float, tuple[float, float], tuple[int, int]]:
         with Image.open(rec["image_path"]) as im:
             rgb = im.convert("RGB")
         img_nhwc, ratio, offset, ori_shape = letterbox_pil(rgb, (img_size, img_size))
-        scores_dev, boxes_dev, _ = forward_jit(jnp.asarray(img_nhwc, dtype=dtype))
+        return img_nhwc[0], ratio, offset, ori_shape
+
+    def _post_one(
+        args_tup: tuple[np.ndarray, np.ndarray, float, tuple[float, float], tuple[int, int]],
+    ) -> np.ndarray:
+        sc_i, bx_i, ratio, offset, ori_shape = args_tup
         props = extract_uni_proposals(
-            scores=np.asarray(scores_dev[0]),
-            bboxes=np.asarray(boxes_dev[0]),
+            scores=sc_i,
+            bboxes=bx_i,
             iou_thr=iou_thr_nms,
             score_thr=0.0,
             pre_nms_topk=30000,
             max_dets=max_dets,
         )
         rescaled = rescale_bboxes(props["bboxes"], ratio, offset, ori_shape)
-        props_with_score = np.concatenate([rescaled, props["scores"][:, None]], axis=-1)
-        all_gts.append(rec["gt_bboxes"])
-        all_props.append(props_with_score)
+        return np.concatenate([rescaled, props["scores"][:, None]], axis=-1)
 
-    return eval_recalls(all_gts, all_props, proposal_nums=proposal_nums)
+    t_start = time.perf_counter()
+    compiled = False
+    t_steady = t_start
+
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        for start in range(0, len(records), eff_bs):
+            chunk = records[start : start + eff_bs]
+            loaded = list(pool.map(_load_one, chunk))
+            valid_n = len(loaded)
+            if valid_n < eff_bs:
+                loaded.extend([loaded[-1]] * (eff_bs - valid_n))
+            batch_np = np.stack([it[0] for it in loaded], axis=0)
+
+            scores_dev, boxes_dev, _ = forward_jit(jnp.asarray(batch_np, dtype=dtype))
+            scores_host = np.asarray(scores_dev[:valid_n])
+            boxes_host = np.asarray(boxes_dev[:valid_n])
+            if not compiled:
+                compiled = True
+                t_steady = time.perf_counter()
+
+            post_args = [
+                (scores_host[i], boxes_host[i], loaded[i][1], loaded[i][2], loaded[i][3])
+                for i in range(valid_n)
+            ]
+            all_props.extend(pool.map(_post_one, post_args))
+
+    t_end = time.perf_counter()
+    steady_imgs = max(1, len(records) - eff_bs) if len(records) > eff_bs else len(records)
+    steady_dt = max(t_end - t_steady, 1e-6) if len(records) > eff_bs else max(t_end - t_start, 1e-6)
+
+    res = eval_recalls(all_gts, all_props, proposal_nums=proposal_nums)
+    res["fps"] = round(steady_imgs / steady_dt, 2)
+    res["total_seconds"] = round(t_end - t_start, 2)
+    return res

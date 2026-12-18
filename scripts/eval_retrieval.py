@@ -34,7 +34,8 @@ def main() -> None:
     p_met.add_argument("--archive", required=True, help="Extracted .npz archive path")
     p_met.add_argument("--dataset", choices=["coco", "lvis"], default="coco")
     p_met.add_argument("--ann-file", required=True)
-    p_met.add_argument("--threshold", type=float, default=0.3)
+    p_met.add_argument("--threshold", type=float, default=0.2)
+    p_met.add_argument("--save-metrics", default="")
 
     args = parser.parse_args()
 
@@ -56,6 +57,7 @@ def main() -> None:
             args.variant, uni_ckpt, dtype=prof.detector_dtype, fused=True
         )
         txt = load_text_safetensors(cfg.language_variant, txt_ckpt, dtype=jnp.float32)
+        bs = 16 if args.variant == "large" else 32
         out = extract_retrieval_embeddings(
             uni,
             txt,
@@ -64,6 +66,7 @@ def main() -> None:
             args.output,
             dataset=args.dataset,
             dtype=prof.detector_dtype,
+            batch_size=bs,
             num_images=args.num_images,
         )
         print(f"Saved retrieval archive to {out}")
@@ -79,6 +82,20 @@ def main() -> None:
             f"Macro P={res['macro_precision']:.4f} R={res['macro_recall']:.4f} "
             f"F1={res['macro_f1']:.4f} ({res['num_evaluated_classes']} classes)"
         )
+        if args.save_metrics:
+            import json
+
+            summary = {
+                "dataset": args.dataset,
+                "threshold": args.threshold,
+                "macro_precision": res["macro_precision"],
+                "macro_recall": res["macro_recall"],
+                "macro_f1": res["macro_f1"],
+                "num_evaluated_classes": res["num_evaluated_classes"],
+            }
+            p = Path(args.save_metrics)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

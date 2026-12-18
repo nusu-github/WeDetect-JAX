@@ -92,10 +92,27 @@ class BNContrastiveHead(nnx.Module):
         else:
             w = txt_feats.astype(vis_normed.dtype)
 
+        if w.ndim == 3 and w.shape[0] == 1:
+            w = w[0]
+
         if w.ndim == 2:
-            logits = jnp.einsum("bhwc,kc->bhwk", vis_normed, w)
+            logits = jnp.einsum(
+                "bhwc,kc->bhwk", vis_normed, w, preferred_element_type=jnp.float32
+            ).astype(vis_normed.dtype)
+        elif w.shape[1] == 1:
+            # Workaround OpenXLA `cublas-gemm-rewriter` bug: on batched dot `(B>=2, M, C) x (B, 1, C)`
+            # + scalar bias (`f16[]` / `f32[]`), XLA bitcasts away `N=1` and binds the 0-D scalar bias
+            # buffer as `__cublas$lt$matmul` `"epilogue":"BIAS"`, causing cuBLASLt to read `M` elements
+            # out-of-bounds past the 1-element scalar (silent corruption or CUDA_ERROR_ILLEGAL_ADDRESS).
+            logits = jnp.sum(
+                vis_normed.astype(jnp.float32) * w.astype(jnp.float32)[:, None, None, 0, :],
+                axis=-1,
+                keepdims=True,
+            ).astype(vis_normed.dtype)
         else:
-            logits = jnp.einsum("bhwc,bkc->bhwk", vis_normed, w)
+            logits = jnp.einsum(
+                "bhwc,bkc->bhwk", vis_normed, w, preferred_element_type=jnp.float32
+            ).astype(vis_normed.dtype)
 
         scale = jnp.exp(self.logit_scale[...].astype(jnp.float32)).astype(logits.dtype)
         bias = self.bias[...].astype(logits.dtype)

@@ -676,15 +676,26 @@ class Qwen3VLDecoderLayer(nnx.Module):
         query_indices: jax.Array,
         attention_mask: jax.Array | None = None,
     ) -> jax.Array:
-        """Exact causal decoder forward returning only ``output[:, query_indices, :]``."""
+        """Exact causal decoder forward returning only ``output[:, query_indices, :]``.
+
+        ``query_indices`` may be 1D ``(R,)`` (shared across batch) or 2D ``(B, R)``
+        (per-query ``<object>`` positions when batching variable-length text queries).
+        """
         b, s, _ = x.shape
-        r = query_indices.shape[0]
+        q_idx = (
+            jnp.broadcast_to(query_indices[None, :], (b, query_indices.shape[0]))
+            if query_indices.ndim == 1
+            else query_indices
+        )
+        r = q_idx.shape[1]
+        batch_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
+
         h = self.input_layernorm(x)
         q_all, k, v = self._project_qkv(h)
 
-        q = q_all[:, query_indices, :, :]  # (B, R, Hq, D)
-        cos_q = cos[:, query_indices, :, :]
-        sin_q = sin[:, query_indices, :, :]
+        q = q_all[batch_idx, q_idx, :, :]  # (B, R, Hq, D)
+        cos_q = cos[batch_idx, q_idx, :, :]
+        sin_q = sin[batch_idx, q_idx, :, :]
         q = (q * cos_q + _rotate_half(q) * sin_q).astype(h.dtype)
         k = (k * cos + _rotate_half(k) * sin).astype(h.dtype)
 
@@ -693,9 +704,9 @@ class Qwen3VLDecoderLayer(nnx.Module):
         scale = jnp.asarray(1.0 / math.sqrt(self.head_dim), dtype=jnp.float32)
         logits = jnp.einsum("brhgd,bshd->bhgrs", q_g, k, preferred_element_type=jnp.float32) * scale
 
-        causal_mask = (jnp.arange(s, dtype=jnp.int32)[None, :] <= query_indices[:, None])[
-            None, :, :
-        ]  # (1, R, S)
+        causal_mask = (
+            jnp.arange(s, dtype=jnp.int32)[None, None, :] <= q_idx[:, :, None]
+        )  # (B, R, S)
         if attention_mask is not None:
             causal_mask = causal_mask & attention_mask[:, None, :].astype(jnp.bool_)
         logits = jnp.where(causal_mask[:, None, None, :, :], logits, -1e9)
@@ -705,7 +716,7 @@ class Qwen3VLDecoderLayer(nnx.Module):
         )
         attn_out = self.o_proj(ctx.reshape(b, r, self.num_heads * self.head_dim))
 
-        x_sub = x[:, query_indices, :] + attn_out
+        x_sub = x[batch_idx, q_idx, :] + attn_out
         m_sub = self.post_attention_layernorm(x_sub)
         return x_sub + self._mlp(m_sub)
 
@@ -1003,6 +1014,88 @@ class WeDetectRefModel(nnx.Module):
             proposal_valid_mask=valid_mask,
         )
 
+    def score_proposals_batch_from_cached(
+        self,
+        visual_cache: RefVisualCache,
+        input_ids: jax.Array,
+        text_pos_ids: jax.Array,
+        image_token_indices: jax.Array,
+        object_token_indices: jax.Array,
+        attention_mask: jax.Array | None = None,
+        *,
+        return_logits: bool = False,
+    ) -> jax.Array:
+        """Score ``B`` queries sharing ``visual_cache`` in a single batched LLM forward ``(B, R)``."""
+        inputs_embeds = self.embed_tokens(input_ids)  # (B, S, D)
+        b = inputs_embeds.shape[0]
+        model_dtype = inputs_embeds.dtype
+        batch_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
+
+        img_idx = (
+            jnp.broadcast_to(image_token_indices[None, :], (b, image_token_indices.shape[0]))
+            if image_token_indices.ndim == 1
+            else image_token_indices
+        )
+        obj_idx = (
+            jnp.broadcast_to(object_token_indices[None, :], (b, object_token_indices.shape[0]))
+            if object_token_indices.ndim == 1
+            else object_token_indices
+        )
+
+        img_tok_b = jnp.broadcast_to(
+            visual_cache.img_tokens.astype(model_dtype)[None, :, :],
+            (b, img_idx.shape[1], inputs_embeds.shape[-1]),
+        )
+        obj_tok_b = jnp.broadcast_to(
+            visual_cache.obj_tokens.astype(model_dtype)[None, :, :],
+            (b, obj_idx.shape[1], inputs_embeds.shape[-1]),
+        )
+        inputs_embeds = inputs_embeds.at[batch_idx, img_idx, :].set(img_tok_b)
+        inputs_embeds = inputs_embeds.at[batch_idx, obj_idx, :].set(obj_tok_b)
+
+        cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
+        hidden = inputs_embeds
+        deepstack_embeds = visual_cache.deepstack_embeds
+        num_layers = len(self.layers)
+        ds_len = min(len(deepstack_embeds), num_layers)
+
+        if self.prune_last_layer and num_layers > len(deepstack_embeds):
+            for layer_idx in range(ds_len):
+                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                ds_b = jnp.broadcast_to(
+                    deepstack_embeds[layer_idx].astype(hidden.dtype)[None, :, :],
+                    (b, img_idx.shape[1], hidden.shape[-1]),
+                )
+                hidden = hidden.at[batch_idx, img_idx, :].add(ds_b)
+            if ds_len < num_layers - 1:
+                hidden = self._run_decoder_range(
+                    hidden, ds_len, num_layers - 1, cos, sin, attention_mask=attention_mask
+                )
+            obj_hidden = self.layers[num_layers - 1].forward_subset(
+                hidden, cos, sin, obj_idx, attention_mask=attention_mask
+            )
+            obj_hidden = self.norm(obj_hidden)  # (B, R, D)
+        else:
+            for layer_idx in range(ds_len):
+                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                ds_b = jnp.broadcast_to(
+                    deepstack_embeds[layer_idx].astype(hidden.dtype)[None, :, :],
+                    (b, img_idx.shape[1], hidden.shape[-1]),
+                )
+                hidden = hidden.at[batch_idx, img_idx, :].add(ds_b)
+            if ds_len < num_layers:
+                hidden = self._run_decoder_range(
+                    hidden, ds_len, num_layers, cos, sin, attention_mask=attention_mask
+                )
+            hidden = self.norm(hidden)
+            obj_hidden = hidden[batch_idx, obj_idx, :]  # (B, R, D)
+
+        logits = self.out_proj(obj_hidden).squeeze(-1).astype(jnp.float32)  # (B, R)
+        if return_logits:
+            return logits
+        probs = jax.nn.sigmoid(logits)
+        return jnp.where(visual_cache.proposal_valid_mask[None, :], probs, 0.0)
+
     def score_proposals_from_cached(
         self,
         visual_cache: RefVisualCache,
@@ -1014,55 +1107,16 @@ class WeDetectRefModel(nnx.Module):
         *,
         return_logits: bool = False,
     ) -> jax.Array:
-        """Score cached image + RoI proposals for a text query without re-running ViT/RoIAlign."""
-        inputs_embeds = self.embed_tokens(input_ids)  # (1, S, D)
-        model_dtype = inputs_embeds.dtype
-
-        inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
-            visual_cache.img_tokens.astype(model_dtype)
-        )
-        inputs_embeds = inputs_embeds.at[0, object_token_indices, :].set(
-            visual_cache.obj_tokens.astype(model_dtype)
-        )
-
-        cos, sin = self._compute_text_mrope(text_pos_ids, model_dtype)
-        hidden = inputs_embeds
-        deepstack_embeds = visual_cache.deepstack_embeds
-        num_layers = len(self.layers)
-        ds_len = min(len(deepstack_embeds), num_layers)
-
-        if self.prune_last_layer and num_layers > len(deepstack_embeds):
-            for layer_idx in range(ds_len):
-                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
-                hidden = hidden.at[0, image_token_indices, :].add(
-                    deepstack_embeds[layer_idx].astype(hidden.dtype)
-                )
-            if ds_len < num_layers - 1:
-                hidden = self._run_decoder_range(
-                    hidden, ds_len, num_layers - 1, cos, sin, attention_mask=attention_mask
-                )
-            obj_hidden = self.layers[num_layers - 1].forward_subset(
-                hidden, cos, sin, object_token_indices, attention_mask=attention_mask
-            )
-            obj_hidden = self.norm(obj_hidden)[0]  # (R, D)
-        else:
-            for layer_idx in range(ds_len):
-                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
-                hidden = hidden.at[0, image_token_indices, :].add(
-                    deepstack_embeds[layer_idx].astype(hidden.dtype)
-                )
-            if ds_len < num_layers:
-                hidden = self._run_decoder_range(
-                    hidden, ds_len, num_layers, cos, sin, attention_mask=attention_mask
-                )
-            hidden = self.norm(hidden)
-            obj_hidden = hidden[0, object_token_indices, :]  # (R, D)
-
-        logits = self.out_proj(obj_hidden).squeeze(-1).astype(jnp.float32)
-        if return_logits:
-            return logits
-        probs = jax.nn.sigmoid(logits)
-        return jnp.where(visual_cache.proposal_valid_mask, probs, 0.0)
+        """Score cached image + RoI proposals for a single text query ``(R,)``."""
+        return self.score_proposals_batch_from_cached(
+            visual_cache,
+            input_ids=input_ids,
+            text_pos_ids=text_pos_ids,
+            image_token_indices=image_token_indices,
+            object_token_indices=object_token_indices,
+            attention_mask=attention_mask,
+            return_logits=return_logits,
+        )[0]
 
     def __call__(
         self,

@@ -6,8 +6,10 @@ Pure JAX + NumPy port of ``eval_retrieval/extract_embedding.py`` and
 """
 
 import json
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -91,13 +93,15 @@ def encode_retrieval_texts(
     encode_jit = jax.jit(lambda i, m: text_model(i, m, l2_normalize=True))
     chunks: list[np.ndarray] = []
     for start in range(0, len(prompts), chunk_size):
-        batch_prompts = prompts[start : start + chunk_size]
-        ids, mask = tokenize_xlmr_prompts(batch_prompts)
+        batch_prompts = list(prompts[start : start + chunk_size])
+        pad_n = chunk_size - len(batch_prompts)
+        padded = batch_prompts + [batch_prompts[0]] * pad_n if pad_n > 0 else batch_prompts
+        ids, mask = tokenize_xlmr_prompts(padded)
         feats = encode_jit(
             jnp.asarray(ids, dtype=jnp.int32),
             jnp.asarray(mask, dtype=jnp.int32),
         )
-        chunks.append(np.asarray(feats, dtype=np.float32))
+        chunks.append(np.asarray(feats[: len(batch_prompts)], dtype=np.float32))
     return np.concatenate(chunks, axis=0)
 
 
@@ -155,6 +159,8 @@ def extract_retrieval_embeddings(
     dataset: Literal["coco", "lvis"] = "coco",
     dtype: Any = jnp.float16,
     max_proposals: int = 300,
+    batch_size: int = 32,
+    num_workers: int = 16,
     num_images: int = 0,
 ) -> Path:
     """Extract proposal embeddings & text embeddings across COCO/LVIS into a ``.npz`` archive."""
@@ -169,15 +175,21 @@ def extract_retrieval_embeddings(
 
     img_size = proposal_model.cfg.img_size
     grid = (25600, 6400, 1600) if img_size == 1280 else (6400, 1600, 400)
-    # Extract raw logit_scale (before exp) to match upstream `scale.exp()` in retrieval_metric.py
     logit_scales = np.array(
-        [float(jax.device_get(c.logit_scale[...])) for c in proposal_model.bbox_head.cls_contrasts],
+        [
+            float(np.asarray(jax.device_get(c.logit_scale[...])).reshape(()))
+            for c in proposal_model.bbox_head.cls_contrasts
+        ],
         dtype=np.float32,
     )
     biases = np.array(
-        [float(jax.device_get(c.bias[...])) for c in proposal_model.bbox_head.cls_contrasts],
+        [
+            float(np.asarray(jax.device_get(c.bias[...])).reshape(()))
+            for c in proposal_model.bbox_head.cls_contrasts
+        ],
         dtype=np.float32,
     )
+    eff_bs = 1 if len(images) <= 4 else min(batch_size, len(images))
     forward_jit = jax.jit(lambda im: proposal_model(im))
     img_root = Path(img_dir)
 
@@ -189,33 +201,68 @@ def extract_retrieval_embeddings(
     all_biases = np.zeros((n_imgs, max_proposals), dtype=np.float32)
     all_counts = np.zeros((n_imgs,), dtype=np.int32)
 
-    for idx, im_info in enumerate(images):
-        all_ids[idx] = int(im_info["id"])
+    def _load_one(im_info: dict[str, Any]) -> tuple[int, np.ndarray]:
         fname = im_info.get("file_name")
         if not fname and "coco_url" in im_info:
             parts = str(im_info["coco_url"]).split("/")
             cand = img_root / parts[-2] / parts[-1]
             fname = f"{parts[-2]}/{parts[-1]}" if cand.is_file() else parts[-1]
-        with Image.open(img_root / str(fname)) as pil_im:
+        p = img_root / str(fname)
+        if not p.is_file():
+            alt = img_root / Path(str(fname)).name
+            if alt.is_file():
+                p = alt
+        with Image.open(p) as pil_im:
             rgb = pil_im.convert("RGB")
         img_nhwc, _, _, _ = letterbox_pil(rgb, (img_size, img_size))
-        scores_dev, boxes_dev, embeds_dev = forward_jit(jnp.asarray(img_nhwc, dtype=dtype))
-        embs_i, sc_i, bi_i = extract_proposal_embeddings_single(
-            np.asarray(scores_dev[0]),
-            np.asarray(boxes_dev[0]),
-            np.asarray(embeds_dev[0]),
+        return int(im_info["id"]), img_nhwc[0]
+
+    def _gather_one(
+        args_tup: tuple[np.ndarray, np.ndarray, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sc_i, bx_i, emb_i = args_tup
+        return extract_proposal_embeddings_single(
+            sc_i,
+            bx_i,
+            emb_i,
             logit_scales,
             biases,
             grid,
             max_proposals=max_proposals,
         )
-        m = embs_i.shape[0]
-        all_counts[idx] = m
-        if m > 0:
-            all_embs[idx, :m] = embs_i
-            all_scales[idx, :m] = sc_i
-            all_biases[idx, :m] = bi_i
 
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        for start in range(0, n_imgs, eff_bs):
+            chunk = images[start : start + eff_bs]
+            loaded = list(pool.map(_load_one, chunk))
+            valid_n = len(loaded)
+            if valid_n < eff_bs:
+                loaded.extend([loaded[-1]] * (eff_bs - valid_n))
+            batch_np = np.stack([it[1] for it in loaded], axis=0)
+
+            scores_dev, boxes_dev, embeds_dev = forward_jit(jnp.asarray(batch_np, dtype=dtype))
+            sc_host = np.asarray(scores_dev[:valid_n])
+            bx_host = np.asarray(boxes_dev[:valid_n])
+            em_host = np.asarray(embeds_dev[:valid_n])
+
+            gathered = list(
+                pool.map(
+                    _gather_one,
+                    [(sc_host[i], bx_host[i], em_host[i]) for i in range(valid_n)],
+                )
+            )
+            for i, (embs_i, sc_i, bi_i) in enumerate(gathered):
+                idx = start + i
+                all_ids[idx] = loaded[i][0]
+                m = embs_i.shape[0]
+                all_counts[idx] = m
+                if m > 0:
+                    all_embs[idx, :m] = embs_i
+                    all_scales[idx, :m] = sc_i
+                    all_biases[idx, :m] = bi_i
+
+    dt = time.perf_counter() - t0
     out = Path(out_npz_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -226,6 +273,7 @@ def extract_retrieval_embeddings(
         biases=all_biases,
         counts=all_counts,
         text_embedding=text_emb,
+        extract_seconds=np.float32(dt),
     )
     return out
 
@@ -269,21 +317,25 @@ def evaluate_retrieval_archive(
     predictions: dict[str, list[int]] = {name: [] for name in en_classnames}
     eval_img_set = {int(x) for x in image_ids.tolist()}
 
-    for i in range(image_ids.shape[0]):
-        m = int(counts[i])
-        if m <= 0:
-            continue
-        emb_i = embeddings[i, :m]  # (M, D)
-        sc_i = np.exp(logit_scales[i, :m])[:, None]  # (M, 1)
-        bi_i = biases[i, :m][:, None]  # (M, 1)
-        raw_sim = emb_i @ text_emb.T  # (M, K)
-        probs = 1.0 / (1.0 + np.exp(-np.clip(raw_sim * sc_i + bi_i, -60.0, 60.0)))
-        max_probs = np.max(probs, axis=0)  # (K,)
-        matched_cls = np.nonzero(max_probs > threshold)[0].tolist()
-        im_id = int(image_ids[i])
-        for cid in matched_cls:
+    # Vectorized chunked matmul across images for instantaneous retrieval scoring on 1,203 classes
+    n_imgs = image_ids.shape[0]
+    for start in range(0, n_imgs, 256):
+        end = min(n_imgs, start + 256)
+        emb_b = embeddings[start:end]  # (B, M, D)
+        sc_b = np.exp(logit_scales[start:end])[:, :, None]  # (B, M, 1)
+        bi_b = biases[start:end][:, :, None]  # (B, M, 1)
+        cnt_b = counts[start:end]  # (B,)
+        valid_m = np.arange(emb_b.shape[1])[None, :] < cnt_b[:, None]  # (B, M)
+
+        raw_sim = np.einsum("bmd,kd->bmk", emb_b, text_emb)  # (B, M, K)
+        logits = np.clip(raw_sim * sc_b + bi_b, -60.0, 60.0)
+        probs = np.where(valid_m[:, :, None], 1.0 / (1.0 + np.exp(-logits)), 0.0)
+        max_probs = np.max(probs, axis=1)  # (B, K)
+
+        rows, cols = np.nonzero(max_probs > threshold)
+        for r_off, cid in zip(rows.tolist(), cols.tolist(), strict=True):
             if cid < len(en_classnames):
-                predictions[en_classnames[cid]].append(im_id)
+                predictions[en_classnames[cid]].append(int(image_ids[start + r_off]))
 
     gt_by_cat = load_gt_image_sets_by_category(ann_file, evaluated_image_ids=eval_img_set)
     return evaluate_retrieval_per_class(predictions, gt_by_cat)

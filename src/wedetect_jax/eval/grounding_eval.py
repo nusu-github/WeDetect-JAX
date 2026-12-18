@@ -19,6 +19,7 @@ import io
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,7 +34,12 @@ from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
 from wedetect_jax.data.vocab import COCO_CLASSES_EN, COCO_ID_MAP
 from wedetect_jax.eval.coco_eval import evaluate_coco_predictions, xyxy_to_xywh_list
 from wedetect_jax.eval.recall_eval import bbox_overlaps_np, eval_recalls
-from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs
+from wedetect_jax.models.qwen3_vl_preprocess import (
+    PAD_TOKEN_ID,
+    SEQ_BUCKETS,
+    _select_bucket,
+    prepare_ref_inputs,
+)
 from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
 from wedetect_jax.postprocess import host_batched_nms
 from wedetect_jax.types import RefVisualCache
@@ -349,17 +355,147 @@ def compute_humanref_metrics(
     }
 
 
+@lru_cache(maxsize=16)
+def _build_unicode_dir_index(dir_str: str) -> dict[str, Path]:
+    """Index a directory by NFC name AND CP437->UTF-8 NFC name (handles Linux zipfile extraction)."""
+    base = Path(dir_str)
+    idx: dict[str, Path] = {}
+    if not base.is_dir():
+        return idx
+    for p in base.iterdir():
+        idx[p.name] = p
+        idx[unicodedata.normalize("NFC", p.name)] = p
+        try:
+            redecoded = p.name.encode("cp437").decode("utf-8")
+            idx[unicodedata.normalize("NFC", redecoded)] = p
+        except Exception:
+            pass
+    return idx
+
+
 def resolve_nfd_image_path(img_dir: str | Path, file_name: str) -> Path:
-    """Resolve macOS/Unicode NFD vs NFC normalized filenames (used by HumanRef)."""
+    """Resolve macOS/Unicode NFD/NFC and zipfile CP437->UTF-8 filenames (used by HumanRef)."""
     root = Path(img_dir)
-    direct = root / file_name
-    if direct.is_file():
-        return direct
-    for form in ("NFD", "NFC"):
-        cand = root / unicodedata.normalize(form, file_name)
-        if cand.is_file():
-            return cand
-    return direct
+    roots = [root, root / "images"] if (root / "images").is_dir() else [root]
+    nfc_key = unicodedata.normalize("NFC", file_name)
+    for base in roots:
+        direct = base / file_name
+        if direct.is_file():
+            return direct
+        idx = _build_unicode_dir_index(str(base.resolve()))
+        if file_name in idx:
+            return idx[file_name]
+        if nfc_key in idx:
+            return idx[nfc_key]
+    return root / file_name
+
+
+def parse_refcoco_record(item: Mapping[str, Any]) -> tuple[str, list[str], np.ndarray]:
+    """Parse an entry from ``fushh7/eval_refcoco`` or generic RefCOCO JSON.
+
+    Returns ``(image_rel_path, expressions_list, gt_bboxes_xyxy)``.
+    """
+    im_rel = str(item["image"])
+    if (
+        "conversations" in item
+        and isinstance(item["conversations"], list)
+        and len(item["conversations"]) >= 2
+    ):
+        exprs = [str(item["conversations"][1]["value"])]
+    elif "expressions" in item:
+        raw_e = item["expressions"]
+        exprs = [str(e) for e in raw_e] if isinstance(raw_e, list) else [str(raw_e)]
+    else:
+        exprs = [str(item.get("sentence", item.get("query", "")))]
+
+    if "bounding_boxes" in item:
+        gt_b = np.asarray(item["bounding_boxes"], dtype=np.float32).reshape(-1, 4)
+    else:
+        raw_gt = item.get("bbox", item.get("gt_bbox", []))
+        gt_b = np.asarray(raw_gt, dtype=np.float32).reshape(-1, 4)
+    return im_rel, exprs, gt_b
+
+
+def lookup_and_clip_proposals(
+    proposals_map: Mapping[Any, Any],
+    lookup_keys: Sequence[Any],
+    ori_wh: tuple[int, int] | None = None,
+    *,
+    max_proposals: int = 100,
+    is_humanref: bool = False,
+) -> np.ndarray:
+    """Extract ``(P, 4)`` xyxy boxes from ``proposals_map`` (handles ``[boxes, scores]`` 2-tuples)."""
+    raw: Any = None
+    for k in lookup_keys:
+        if k in proposals_map:
+            raw = proposals_map[k]
+            break
+    if raw is None:
+        return np.zeros((0, 4), dtype=np.float32)
+
+    # Upstream eval.py: `if len(self.proposals[ann['image']]) == 2 and self.dataset != 'humanref':`
+    if (
+        not is_humanref
+        and isinstance(raw, (list, tuple))
+        and len(raw) == 2
+        and isinstance(raw[0], (list, tuple))
+        and (len(raw[0]) == 0 or isinstance(raw[0][0], (list, tuple)))
+        and (len(raw[1]) == 0 or isinstance(raw[1][0], (int, float)))
+    ):
+        boxes_src = raw[0]
+    else:
+        boxes_src = raw
+
+    arr = np.asarray(boxes_src, dtype=np.float32).reshape(-1, 4)
+    if max_proposals > 0 and arr.shape[0] > max_proposals:
+        arr = arr[:max_proposals]
+    if ori_wh is not None and arr.shape[0] > 0:
+        w, h = float(ori_wh[0]), float(ori_wh[1])
+        arr = arr.copy()
+        arr[:, 0::2] = np.clip(arr[:, 0::2], 0.0, w)
+        arr[:, 1::2] = np.clip(arr[:, 1::2], 0.0, h)
+    return arr
+
+
+QUERY_BATCH_BUCKETS: tuple[int, ...] = (1, 4, 8, 16, 32)
+IMG_TOKEN_BUCKETS: tuple[int, ...] = (512, 1536, 4096)
+
+
+def _select_query_batch_bucket(n: int) -> int:
+    for b in QUERY_BATCH_BUCKETS:
+        if b >= n:
+            return b
+    return QUERY_BATCH_BUCKETS[-1]
+
+
+def _ensure_dummy_img_sink_slot(prep: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Ensure ``prep`` has at least 1 masked dummy token slot strictly between ``valid_seq_len - 1``
+    and dummy ``object_token_indices``, returning ``(prep, sink_slot_idx)``."""
+    valid_len = int(prep["valid_seq_len"])
+    s_pad = int(prep["input_ids"].shape[1])
+    r_pad = int(prep["object_token_indices"].shape[0])
+    n_valid_p = int(prep["num_valid_proposals"])
+    num_dummy_obj = r_pad - n_valid_p
+    min_needed = valid_len + num_dummy_obj + 1
+
+    if s_pad >= min_needed:
+        return prep, valid_len
+
+    new_s = _select_bucket(min_needed, SEQ_BUCKETS, align=128)
+    extra = new_s - s_pad
+    out = dict(prep)
+    out["input_ids"] = np.pad(prep["input_ids"], ((0, 0), (0, extra)), constant_values=PAD_TOKEN_ID)
+    out["attention_mask"] = np.pad(
+        prep["attention_mask"], ((0, 0), (0, extra)), constant_values=False
+    )
+    out["text_pos_ids"] = np.pad(
+        prep["text_pos_ids"], ((0, 0), (0, 0), (0, extra)), constant_values=0
+    )
+    if num_dummy_obj > 0:
+        obj_idx = prep["object_token_indices"].copy()
+        obj_idx[n_valid_p:] = np.arange(new_s - num_dummy_obj, new_s, dtype=np.int32)
+        out["object_token_indices"] = obj_idx
+    return out, valid_len
 
 
 # --------------------------------------------------------------------------- #
@@ -382,7 +518,7 @@ class CachedRefGrounder:
         self._encode_fns: dict[tuple[int, int], Any] = {}
 
         @jax.jit
-        def _score_fn(
+        def _score_batch_fn(
             st: Any,
             vcache: RefVisualCache,
             input_ids: jax.Array,
@@ -392,7 +528,7 @@ class CachedRefGrounder:
             attention_mask: jax.Array,
         ) -> jax.Array:
             m = nnx.merge(self._graphdef, st)
-            return m.score_proposals_from_cached(
+            return m.score_proposals_batch_from_cached(
                 vcache,
                 input_ids=input_ids,
                 text_pos_ids=text_pos_ids,
@@ -402,7 +538,7 @@ class CachedRefGrounder:
                 return_logits=False,
             )
 
-        self._score_fn = _score_fn
+        self._score_batch_fn = _score_batch_fn
 
     def _get_encode_fn(self, grid_hm: int, grid_wm: int) -> Any:
         key = (grid_hm, grid_wm)
@@ -443,7 +579,7 @@ class CachedRefGrounder:
         *,
         captions: Sequence[str | None] | None = None,
     ) -> list[np.ndarray]:
-        """Encode ``image`` + ``proposals_xyxy`` ONCE and score all ``queries`` on GPU."""
+        """Encode ``image`` + ``proposals_xyxy`` ONCE and batch-score all ``queries`` on GPU."""
         if not queries:
             return []
         props = np.asarray(proposals_xyxy, dtype=np.float32).reshape(-1, 4)
@@ -460,6 +596,7 @@ class CachedRefGrounder:
         )
         grid_hm = int(first["grid_hm"])
         grid_wm = int(first["grid_wm"])
+        r_pad = int(first["bboxes"].shape[0])
         enc_fn = self._get_encode_fn(grid_hm, grid_wm)
         vcache = enc_fn(
             self._state,
@@ -472,39 +609,96 @@ class CachedRefGrounder:
             jnp.asarray(first["proposal_valid_mask"]),
         )
 
-        # Reuse pre-patchified pixel_values/grid_thw/ori_wh across remaining queries on the same image
+        # Pad vcache.img_tokens & deepstack_embeds to a static IMG_TOKEN_BUCKETS size so
+        # _score_batch_fn compiles at most ~6 LLM executables across the entire dataset
+        # instead of recompiling for every distinct (grid_hm * grid_wm) image aspect ratio!
+        n_img_real = int(vcache.img_tokens.shape[0])
+        n_img_bucket = _select_bucket(max(1, n_img_real), IMG_TOKEN_BUCKETS, align=512)
+        pad_img = n_img_bucket - n_img_real
+        if pad_img > 0:
+            vcache = RefVisualCache(
+                img_tokens=jnp.pad(vcache.img_tokens, ((0, pad_img), (0, 0))),
+                deepstack_embeds=tuple(
+                    jnp.pad(ds, ((0, pad_img), (0, 0))) for ds in vcache.deepstack_embeds
+                ),
+                obj_tokens=vcache.obj_tokens,
+                proposal_valid_mask=vcache.proposal_valid_mask,
+            )
+
         pv_np = first["pixel_values"]
         thw_tuple = tuple(int(x) for x in first["image_grid_thw"].tolist())
         ori_tuple = (int(first["ori_wh"][0]), int(first["ori_wh"][1]))
 
-        results: list[np.ndarray] = []
-        for idx, q in enumerate(queries):
-            prep = (
-                first
-                if idx == 0
-                else prepare_ref_inputs(
+        raw_preps: list[dict[str, Any]] = [first]
+        for idx in range(1, len(queries)):
+            raw_preps.append(
+                prepare_ref_inputs(
                     pixel_values=pv_np,
                     grid_thw=thw_tuple,  # type: ignore[arg-type]
                     ori_wh=ori_tuple,
                     proposals_xyxy=props,
-                    query=q,
+                    query=queries[idx],
                     caption=(captions[idx] if captions else None),
                     mode="referring",
-                    pad_proposals_to=int(first["bboxes"].shape[0]),
+                    pad_proposals_to=r_pad,
                     pad_seq_to=self.pad_seq_to,
                 )
             )
-            sc = self._score_fn(
-                self._state,
-                vcache,
-                jnp.asarray(prep["input_ids"]),
-                jnp.asarray(prep["text_pos_ids"]),
-                jnp.asarray(prep["image_token_indices"]),
-                jnp.asarray(prep["object_token_indices"]),
-                jnp.asarray(prep["attention_mask"]),
-            )
-            results.append(np.asarray(jax.device_get(sc), dtype=np.float32)[:n_valid])
-        return results
+
+        preps: list[dict[str, Any]] = []
+        for rp in raw_preps:
+            if pad_img > 0:
+                rp_safe, sink_slot = _ensure_dummy_img_sink_slot(rp)
+                rp_safe = dict(rp_safe)
+                rp_safe["image_token_indices"] = np.pad(
+                    rp["image_token_indices"], (0, pad_img), constant_values=sink_slot
+                )
+                preps.append(rp_safe)
+            else:
+                preps.append(rp)
+
+        # Group queries by their static S_pad bucket so each group stacks with zero re-tokenization!
+        results: list[np.ndarray | None] = [None] * len(queries)
+        by_spad: dict[int, list[int]] = defaultdict(list)
+        for q_idx, pr in enumerate(preps):
+            by_spad[int(pr["input_ids"].shape[1])].append(q_idx)
+
+        max_b = QUERY_BATCH_BUCKETS[-1]
+        for _s_pad, q_indices in by_spad.items():
+            for c_start in range(0, len(q_indices), max_b):
+                chunk_q = q_indices[c_start : c_start + max_b]
+                b_valid = len(chunk_q)
+                b_bucket = _select_query_batch_bucket(b_valid)
+                padded_q = chunk_q + [chunk_q[-1]] * (b_bucket - b_valid)
+
+                ids_b = np.concatenate([preps[i]["input_ids"] for i in padded_q], axis=0)  # (B, S)
+                pos_b = np.concatenate(
+                    [preps[i]["text_pos_ids"] for i in padded_q], axis=1
+                )  # (3, B, S)
+                img_idx_b = np.stack(
+                    [preps[i]["image_token_indices"] for i in padded_q], axis=0
+                )  # (B, N_img)
+                obj_idx_b = np.stack(
+                    [preps[i]["object_token_indices"] for i in padded_q], axis=0
+                )  # (B, R)
+                mask_b = np.concatenate(
+                    [preps[i]["attention_mask"] for i in padded_q], axis=0
+                )  # (B, S)
+
+                sc_batch = self._score_batch_fn(
+                    self._state,
+                    vcache,
+                    jnp.asarray(ids_b),
+                    jnp.asarray(pos_b),
+                    jnp.asarray(img_idx_b),
+                    jnp.asarray(obj_idx_b),
+                    jnp.asarray(mask_b),
+                )
+                sc_np = np.asarray(jax.device_get(sc_batch), dtype=np.float32)
+                for row_i, orig_q_idx in enumerate(chunk_q):
+                    results[orig_q_idx] = sc_np[row_i, :n_valid]
+
+        return [r if r is not None else np.zeros((n_valid,), dtype=np.float32) for r in results]
 
 
 def postprocess_multiquery_grounding(
@@ -633,13 +827,14 @@ def evaluate_coco_style_grounding(
         im_info = coco_gt.loadImgs([img_id])[0]
         fname = im_info["file_name"]
         img_path = img_root / fname
-        raw_p = (
-            proposals_by_img.get(img_id)
-            or proposals_by_img.get(str(img_id))
-            or proposals_by_img.get(fname)
-            or []
+        with Image.open(img_path) as _pil_im:
+            ori_wh = _pil_im.size
+        props = lookup_and_clip_proposals(
+            proposals_by_img,
+            [img_id, str(img_id), fname, f"data/coco2014/{fname}"],
+            ori_wh=ori_wh,
+            max_proposals=100,
         )
-        props = np.asarray(raw_p, dtype=np.float32).reshape(-1, 4)
 
         if is_d3:
             # In D3 each image only evaluates the sentence category_ids associated with that image
@@ -700,6 +895,8 @@ __all__ = [
     "compute_refcoco_metrics",
     "eval_recalls",
     "evaluate_coco_style_grounding",
+    "lookup_and_clip_proposals",
+    "parse_refcoco_record",
     "postprocess_multiquery_grounding",
     "resolve_nfd_image_path",
 ]
