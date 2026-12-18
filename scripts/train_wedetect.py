@@ -9,6 +9,7 @@ Supports all 4 upstream WeDetect training paradigms:
 """
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 from typing import get_args
 
@@ -121,6 +122,8 @@ def main() -> None:
 
     cfg = WeDetectConfig.from_variant(args.variant)
     img_size = args.img_size if args.img_size > 0 else cfg.img_size
+    if img_size != cfg.img_size:
+        cfg = replace(cfg, img_size=img_size)
     num_classes = 256 if is_uni else args.num_classes
 
     with jax.set_mesh(mesh):

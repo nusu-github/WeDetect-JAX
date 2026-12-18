@@ -128,3 +128,5 @@ def test_litert_4bit_text_and_e2e_nms_vision_export(tmp_path: Path) -> None:
     )
     shapes = sorted(o.shape for o in outs_e2e)
     assert shapes == [(10,), (10,), (10,), (10, 4)]
+    # Verify export_vision_with_nms_to_litert restores approx_gelu=False on caller's module
+    assert vis.backbone.stages[0][0].approx_gelu is False

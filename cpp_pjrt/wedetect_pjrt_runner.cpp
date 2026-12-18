@@ -252,40 +252,66 @@ std::string json_escape(const std::string& s) {
 
 bool extract_json_string_field(
     const std::string& line, const std::string& key, std::string& out) {
-  const std::string needle = "\"" + key + "\"";
-  size_t pos = 0;
-  while ((pos = line.find(needle, pos)) != std::string::npos) {
-    size_t p = pos + needle.size();
-    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
-    if (p >= line.size() || line[p] != ':') {
-      pos += needle.size();
-      continue;
+  auto skip_ws = [&](size_t& p) {
+    while (p < line.size() &&
+           (line[p] == ' ' || line[p] == '\t' || line[p] == '\r' || line[p] == '\n')) {
+      ++p;
     }
-    ++p;
-    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
-    if (p >= line.size() || line[p] != '"') return false;
-    ++p;
-    std::string val;
+  };
+  size_t p = 0;
+  skip_ws(p);
+  if (p >= line.size() || line[p] != '{') return false;
+  ++p;
+
+  try {
     while (p < line.size()) {
-      char c = line[p++];
-      if (c == '\\' && p < line.size()) {
-        char e = line[p++];
-        switch (e) {
-          case '"': val.push_back('"'); break;
-          case '\\': val.push_back('\\'); break;
-          case '/': val.push_back('/'); break;
-          case 'n': val.push_back('\n'); break;
-          case 'r': val.push_back('\r'); break;
-          case 't': val.push_back('\t'); break;
-          default: val.push_back(e); break;
-        }
-      } else if (c == '"') {
-        out = std::move(val);
+      skip_ws(p);
+      if (p >= line.size() || line[p] == '}') return false;
+      if (line[p] == ',') {
+        ++p;
+        skip_ws(p);
+      }
+      if (p >= line.size() || line[p] != '"') return false;
+      // Full RFC-8259 string decode (including \uXXXX and UTF-16 surrogate pairs).
+      std::string parsed_key = parse_json_string(line, p);
+      skip_ws(p);
+      if (p >= line.size() || line[p] != ':') return false;
+      ++p;
+      skip_ws(p);
+      if (p >= line.size()) return false;
+
+      if (parsed_key == key) {
+        if (line[p] != '"') return false;
+        out = parse_json_string(line, p);
         return true;
+      }
+
+      // Skip arbitrary JSON value (string, nested object/array, or literal/number) properly
+      // so quoted keys inside string values can never cause false-positive matches.
+      if (line[p] == '"') {
+        (void)parse_json_string(line, p);
+      } else if (line[p] == '{' || line[p] == '[') {
+        int depth = 0;
+        while (p < line.size()) {
+          if (line[p] == '"') {
+            (void)parse_json_string(line, p);
+            continue;
+          }
+          if (line[p] == '{' || line[p] == '[') ++depth;
+          else if (line[p] == '}' || line[p] == ']') {
+            --depth;
+            if (depth == 0) {
+              ++p;
+              break;
+            }
+          }
+          ++p;
+        }
       } else {
-        val.push_back(c);
+        while (p < line.size() && line[p] != ',' && line[p] != '}') ++p;
       }
     }
+  } catch (const std::exception&) {
     return false;
   }
   return false;
@@ -598,6 +624,45 @@ void destroy_buffer(const PJRT_Api* api, PJRT_Buffer* buf) {
   check_pjrt(api, api->PJRT_Buffer_Destroy(&args), "Buffer_Destroy");
 }
 
+void destroy_buffer_noexcept(const PJRT_Api* api, PJRT_Buffer* buf) noexcept {
+  if (!api || !buf) return;
+  PJRT_Buffer_Destroy_Args args{};
+  args.struct_size = PJRT_Buffer_Destroy_Args_STRUCT_SIZE;
+  args.buffer = buf;
+  if (PJRT_Error* err = api->PJRT_Buffer_Destroy(&args)) {
+    PJRT_Error_Destroy_Args da{};
+    da.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+    da.error = err;
+    api->PJRT_Error_Destroy(&da);
+  }
+}
+
+void drain_events_noexcept(const PJRT_Api* api, std::vector<PJRT_Event*>& events) noexcept {
+  if (!api) return;
+  for (PJRT_Event* ev : events) {
+    if (!ev) continue;
+    PJRT_Event_Await_Args aw{};
+    aw.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
+    aw.event = ev;
+    if (PJRT_Error* err = api->PJRT_Event_Await(&aw)) {
+      PJRT_Error_Destroy_Args da{};
+      da.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+      da.error = err;
+      api->PJRT_Error_Destroy(&da);
+    }
+    PJRT_Event_Destroy_Args ed{};
+    ed.struct_size = PJRT_Event_Destroy_Args_STRUCT_SIZE;
+    ed.event = ev;
+    if (PJRT_Error* err = api->PJRT_Event_Destroy(&ed)) {
+      PJRT_Error_Destroy_Args da{};
+      da.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+      da.error = err;
+      api->PJRT_Error_Destroy(&da);
+    }
+  }
+  events.clear();
+}
+
 std::vector<char> download_buffer_to_host(const PJRT_Api* api, PJRT_Buffer* buf) {
   PJRT_Buffer_ToHostBuffer_Args q_args{};
   q_args.struct_size = PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
@@ -794,6 +859,11 @@ struct PjrtModelSession {
       prog.format = fmt;
       prog.format_size = std::strlen(fmt);
 
+      // Protobuf wire encoding of xla::CompileOptionsProto:
+      //   field 3 (executable_build_options, length-delimited 4 bytes: 0x1a, 0x04) {
+      //     field 4 (num_replicas = 1:   0x20, 0x01)
+      //     field 5 (num_partitions = 1: 0x28, 0x01)
+      //   }
       static const unsigned char kSingleGpuCompileOpts[] = {0x1a, 0x04, 0x20, 0x01, 0x28, 0x01};
       PJRT_Client_Compile_Args c_args{};
       c_args.struct_size = PJRT_Client_Compile_Args_STRUCT_SIZE;
@@ -837,48 +907,92 @@ struct PjrtModelSession {
                                " manifest=" + std::to_string(manifest.outputs.size()));
     }
 
-    // Strict J-FFI-BOUNDARY weight upload from Safetensors
+    // Strict J-FFI-BOUNDARY weight upload from Safetensors (RAII-guarded against async DMA UAF).
     auto tw0 = std::chrono::steady_clock::now();
     weight_buffers.reserve(manifest.weights.size());
-    if (!manifest.weights.empty()) {
-      SafeTensorsFile st = SafeTensorsFile::open(manifest.weights_safetensors);
-      MappedFile mf(st.path);
-      const char* base = static_cast<const char*>(mf.ptr);
-      std::vector<PJRT_Event*> pending_events;
-      pending_events.reserve(manifest.weights.size());
+    try {
+      if (!manifest.weights.empty()) {
+        SafeTensorsFile st = SafeTensorsFile::open(manifest.weights_safetensors);
+        MappedFile mf(st.path);
+        const char* base = static_cast<const char*>(mf.ptr);
+        std::vector<PJRT_Event*> pending_events;
+        std::vector<std::vector<char>> aligned_staging;
+        pending_events.reserve(manifest.weights.size());
 
-      for (const auto& w : manifest.weights) {
-        auto it = st.entries.find(w.name);
-        if (it == st.entries.end()) {
-          throw std::runtime_error("Weight key missing in safetensors: " + w.name);
-        }
-        const auto& e = it->second;
-        if (e.end < e.begin) {
-          throw std::runtime_error("Corrupt safetensors offsets (end < begin) for " + w.name);
-        }
-        if (st.data_offset > mf.size || e.end > mf.size - st.data_offset) {
-          throw std::runtime_error("Safetensors offset out of file bounds for " + w.name);
-        }
-        if (parse_dtype(e.dtype) != w.dtype) {
-          throw std::runtime_error("Safetensors dtype mismatch for " + w.name + ": file=" + e.dtype);
-        }
-        if (e.shape != w.dims) {
-          throw std::runtime_error("Safetensors shape mismatch for " + w.name);
-        }
-        const size_t expected_bytes = checked_expected_bytes(w.dtype, w.dims);
-        if ((e.end - e.begin) != expected_bytes) {
-          throw std::runtime_error("Safetensors byte size mismatch for " + w.name);
-        }
+        try {
+          for (const auto& w : manifest.weights) {
+            auto it = st.entries.find(w.name);
+            if (it == st.entries.end()) {
+              throw std::runtime_error("Weight key missing in safetensors: " + w.name);
+            }
+            const auto& e = it->second;
+            if (e.end < e.begin) {
+              throw std::runtime_error("Corrupt safetensors offsets (end < begin) for " + w.name);
+            }
+            if (st.data_offset > mf.size || e.end > mf.size - st.data_offset) {
+              throw std::runtime_error("Safetensors offset out of file bounds for " + w.name);
+            }
+            if (parse_dtype(e.dtype) != w.dtype) {
+              throw std::runtime_error("Safetensors dtype mismatch for " + w.name +
+                                       ": file=" + e.dtype);
+            }
+            if (e.shape != w.dims) {
+              throw std::runtime_error("Safetensors shape mismatch for " + w.name);
+            }
+            const size_t expected_bytes = checked_expected_bytes(w.dtype, w.dims);
+            if ((e.end - e.begin) != expected_bytes) {
+              throw std::runtime_error("Safetensors byte size mismatch for " + w.name);
+            }
 
-        const void* tensor_ptr = base + st.data_offset + e.begin;
-        PJRT_Event* ev = nullptr;
-        weight_buffers.push_back(
-            upload_buffer_async(ctx->api, ctx->client, ctx->device, tensor_ptr, w.dtype, w.dims, &ev));
-        if (ev) pending_events.push_back(ev);
+            const void* tensor_ptr = base + st.data_offset + e.begin;
+            const size_t align_req = is_subbyte_4bit_dtype(w.dtype) ? 1 : dtype_byte_size(w.dtype);
+            if (align_req > 1 &&
+                (reinterpret_cast<uintptr_t>(tensor_ptr) % align_req) != 0 &&
+                expected_bytes > 0) {
+              aligned_staging.emplace_back(expected_bytes);
+              std::memcpy(aligned_staging.back().data(), tensor_ptr, expected_bytes);
+              tensor_ptr = aligned_staging.back().data();
+            }
+
+            PJRT_Event* ev = nullptr;
+            weight_buffers.push_back(upload_buffer_async(
+                ctx->api, ctx->client, ctx->device, tensor_ptr, w.dtype, w.dims, &ev));
+            if (ev) pending_events.push_back(ev);
+          }
+          for (PJRT_Event* ev : pending_events) {
+            await_and_destroy_event(ctx->api, ev, "WeightUpload.await");
+          }
+          pending_events.clear();
+        } catch (...) {
+          // Must drain in-flight H2D DMA events BEFORE MappedFile/aligned_staging unwinds!
+          drain_events_noexcept(ctx->api, pending_events);
+          throw;
+        }
       }
-      for (PJRT_Event* ev : pending_events) {
-        await_and_destroy_event(ctx->api, ev, "WeightUpload.await");
+    } catch (...) {
+      for (PJRT_Buffer* b : weight_buffers) destroy_buffer_noexcept(ctx->api, b);
+      weight_buffers.clear();
+      if (raw_exec) {
+        PJRT_Executable_Destroy_Args ed_args{};
+        ed_args.struct_size = PJRT_Executable_Destroy_Args_STRUCT_SIZE;
+        ed_args.executable = raw_exec;
+        if (PJRT_Error* err = ctx->api->PJRT_Executable_Destroy(&ed_args)) {
+          PJRT_Error_Destroy_Args da{PJRT_Error_Destroy_Args_STRUCT_SIZE, nullptr, err};
+          ctx->api->PJRT_Error_Destroy(&da);
+        }
+        raw_exec = nullptr;
       }
+      if (loaded_exec) {
+        PJRT_LoadedExecutable_Destroy_Args led_args{};
+        led_args.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+        led_args.executable = loaded_exec;
+        if (PJRT_Error* err = ctx->api->PJRT_LoadedExecutable_Destroy(&led_args)) {
+          PJRT_Error_Destroy_Args da{PJRT_Error_Destroy_Args_STRUCT_SIZE, nullptr, err};
+          ctx->api->PJRT_Error_Destroy(&da);
+        }
+        loaded_exec = nullptr;
+      }
+      throw;
     }
     auto tw1 = std::chrono::steady_clock::now();
     weight_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
@@ -950,6 +1064,7 @@ struct PjrtModelSession {
       double* out_exec_ms = nullptr,
       std::string_view skip_output_name = "") const {
     std::vector<PJRT_Buffer*> rt_bufs;
+    std::vector<PJRT_Buffer*> out_bufs;
     std::vector<PJRT_Event*> up_events;
     rt_bufs.reserve(manifest.inputs.size());
     up_events.reserve(manifest.inputs.size());
@@ -975,7 +1090,6 @@ struct PjrtModelSession {
       }
       up_events.clear();
 
-      std::vector<PJRT_Buffer*> out_bufs;
       auto t0 = std::chrono::steady_clock::now();
       execute_device_inputs(rt_bufs, true, out_bufs);
       auto t1 = std::chrono::steady_clock::now();
@@ -990,11 +1104,15 @@ struct PjrtModelSession {
           host_outs[out_name] = download_buffer_to_host(ctx->api, out_bufs[i]);
         }
         destroy_buffer(ctx->api, out_bufs[i]);
+        out_bufs[i] = nullptr;
       }
       for (PJRT_Buffer* b : rt_bufs) destroy_buffer(ctx->api, b);
       return host_outs;
     } catch (...) {
-      for (PJRT_Buffer* b : rt_bufs) destroy_buffer(ctx->api, b);
+      // Drain in-flight H2D DMA transfers before caller frees named_inputs host memory.
+      drain_events_noexcept(ctx->api, up_events);
+      for (PJRT_Buffer* b : out_bufs) destroy_buffer_noexcept(ctx->api, b);
+      for (PJRT_Buffer* b : rt_bufs) destroy_buffer_noexcept(ctx->api, b);
       throw;
     }
   }
@@ -1487,7 +1605,7 @@ int run_pipeline_wedetect(
     int k_compiled = 0;
     double txt_gpu_ms = 0.0, vis_gpu_ms = 0.0, e2e_ms = 0.0;
     std::vector<float> txt_f32;
-    RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/0);
+    RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/255);
     std::string json_str;
     if (sequential_vram) {
       auto t_all0 = std::chrono::steady_clock::now();
@@ -1546,7 +1664,7 @@ int run_pipeline_wedetect(
     extract_json_string_field(line, "prompts", item_prompts);
     if (item_img.empty()) throw std::runtime_error("JSONL item missing \"image\" field");
 
-    RgbImage rgb = load_image_rgb(item_img, /*rgba_bg=*/0);
+    RgbImage rgb = load_image_rgb(item_img, /*rgba_bg=*/255);
     if (!warmed && batch_warmup > 0) {
       double dummy_t = 0.0, dummy_v = 0.0, dummy_e = 0.0;
       cached_txt_f32 =
@@ -1639,10 +1757,11 @@ int run_pipeline_anything(
     throw std::runtime_error("Uni embed dim != vocab_npy dim");
   }
 
-  // Per-level temperature scale/bias (from manifest META if available, else neutral 0/0)
+  // Per-level multiplicative exp(logit_scale) and additive bias from manifest META
+  // (WeDetectProposalTower.get_level_scale_bias() already stores exp(logit_scale) in level_scales).
   std::vector<int> grid_sizes = {(img_h / 8) * (img_w / 8), (img_h / 16) * (img_w / 16),
                                  (img_h / 32) * (img_w / 32)};
-  std::vector<float> level_scales = {0.0f, 0.0f, 0.0f};
+  std::vector<float> level_scales = {1.0f, 1.0f, 1.0f};
   std::vector<float> level_biases = {0.0f, 0.0f, 0.0f};
   if (uni.manifest.meta.count("grid_sizes")) {
     grid_sizes = parse_int_csv(uni.manifest.meta.at("grid_sizes"));
@@ -1657,7 +1776,7 @@ int run_pipeline_anything(
   std::vector<float> anchor_bias(static_cast<size_t>(num_anchors), 0.0f);
   int offset_a = 0;
   for (size_t lvl = 0; lvl < grid_sizes.size() && lvl < level_scales.size(); ++lvl) {
-    float es = std::exp(level_scales[lvl]);
+    float es = level_scales[lvl];
     float bs = level_biases[lvl];
     for (int k = 0; k < grid_sizes[lvl] && offset_a < num_anchors; ++k, ++offset_a) {
       anchor_exp_scale[static_cast<size_t>(offset_a)] = es;
@@ -1734,6 +1853,9 @@ int run_pipeline_anything(
           AnyDet{best_c, prob, obj_scores[static_cast<size_t>(a)], {b1[0], b1[1], b1[2], b1[3]}});
     }
   }
+  std::stable_sort(final_dets.begin(), final_dets.end(), [](const AnyDet& x, const AnyDet& y) {
+    return x.score > y.score;
+  });
 
   double e2e_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();

@@ -13,6 +13,7 @@ from tokenizers import Tokenizer
 
 from wedetect_jax.config import XLMRobertaConfig
 from wedetect_jax.data.vocab import assets_dir
+from wedetect_jax.runtime.quantize_int8 import _explicit_safe_gather
 
 
 @lru_cache(maxsize=4)
@@ -134,10 +135,15 @@ class XLMRobertaEmbeddings(nnx.Module):
             input_ids, self.pad_token_id, self.max_position_embeddings
         )
         token_type_ids = jnp.zeros_like(input_ids)
+
+        def _emb(mod: nnx.Embed, idx: jax.Array) -> jax.Array:
+            out = _explicit_safe_gather(mod.embedding[...], idx)
+            return out.astype(mod.dtype) if mod.dtype is not None else out
+
         x = (
-            self.word_embeddings(input_ids)
-            + self.token_type_embeddings(token_type_ids)
-            + self.position_embeddings(pos_ids)
+            _emb(self.word_embeddings, input_ids)
+            + _emb(self.token_type_embeddings, token_type_ids)
+            + _emb(self.position_embeddings, pos_ids)
         )
         return self.layer_norm(x)
 

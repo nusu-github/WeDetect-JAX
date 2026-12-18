@@ -323,6 +323,7 @@ def _prepare_quantized_vision_modules(
     model: WeDetectVisionTower | WeDetectProposalTower,
     flat: dict[str, Any],
     out_dtype: DTypeLike,
+    int8_mode: str = "w8a8",
 ) -> None:
     """Replace ConvNeXt ``pwconv[12]`` Linears with quantized modules matching checkpoint keys."""
     for s_idx, stage in enumerate(model.backbone.stages):
@@ -384,7 +385,7 @@ def _prepare_quantized_vision_modules(
                             w_q=jnp.asarray(flat[f"{pref}.w_q"]),
                             w_scale=jnp.asarray(flat[f"{pref}.w_scale"]),
                             bias=bias_arr,
-                            mode="w8a8",
+                            mode=int8_mode,
                             out_dtype=out_dtype,
                         ),
                     )
@@ -409,7 +410,14 @@ def _load_flat_into_nnx(
             raise KeyError(f"Missing key {key!r} in safetensors file.")
         val = jnp.asarray(flat[key])
         target_leaf_arr = jnp.asarray(leaf)
-        if key.endswith(_preserve_suffixes) or val.dtype == jnp.float8_e4m3fn:
+        # Preserve QuantizedLinear FP32 channel scales (protecting folded LayerScale ~1e-6 from
+        # FP16 subnormal rounding) as well as packed sub-byte/block-scaled weights.
+        is_int8_fp32_scale = (
+            key.endswith(".w_scale")
+            and f"{key[: -len('.w_scale')]}.w_q" in flat
+            and target_leaf_arr.dtype == jnp.float32
+        )
+        if key.endswith(_preserve_suffixes) or val.dtype == jnp.float8_e4m3fn or is_int8_fp32_scale:
             pass
         elif dtype is not None and jnp.issubdtype(val.dtype, jnp.floating):
             val = val.astype(dtype)
@@ -541,7 +549,7 @@ def save_nnx_safetensors(module: nnx.Module, out_path: str | Path) -> Path:
 
 
 def load_vision_safetensors(
-    variant: str,
+    variant: str | WeDetectConfig,
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
     fused: bool = True,
@@ -551,7 +559,7 @@ def load_vision_safetensors(
     Defaults to ``fused=True`` (optimal for GPU, PJRT, and LiteRT inference). Pass
     ``fused=False`` for training/fine-tuning with live BatchNorm statistics.
     """
-    cfg = WeDetectConfig.from_variant(variant)
+    cfg = variant if isinstance(variant, WeDetectConfig) else WeDetectConfig.from_variant(variant)
     model = WeDetectVisionTower(cfg, dtype=dtype, param_dtype=dtype, fused=fused, rngs=nnx.Rngs(0))
     flat = _read_safetensors_dict(safetensors_path)
     flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
@@ -573,7 +581,7 @@ def load_text_safetensors(
 
 
 def load_proposal_safetensors(
-    variant: str,
+    variant: str | WeDetectConfig,
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
     fused: bool = True,
@@ -587,7 +595,7 @@ def load_proposal_safetensors(
     initializing from a ``WeDetectVisionTower`` checkpoint when ``embeddings`` is absent (e.g.,
     when starting Closed-Set or WeDetect-Uni training from an Open-Vocabulary checkpoint).
     """
-    cfg = WeDetectConfig.from_variant(variant)
+    cfg = variant if isinstance(variant, WeDetectConfig) else WeDetectConfig.from_variant(variant)
     model = WeDetectProposalTower(
         cfg,
         dtype=dtype,

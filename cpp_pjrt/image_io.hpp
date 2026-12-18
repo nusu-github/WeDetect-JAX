@@ -5,9 +5,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <csetjmp>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -118,13 +121,41 @@ struct RgbImage {
   std::vector<uint8_t> rgb;  // H * W * 3
 };
 
+struct JpegErrorMgr {
+  jpeg_error_mgr pub;
+  std::jmp_buf setjmp_buffer;
+  char last_msg[JMSG_LENGTH_MAX];
+};
+
+inline void jpeg_custom_error_exit(j_common_ptr cinfo) {
+  auto* myerr = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, myerr->last_msg);
+  std::longjmp(myerr->setjmp_buffer, 1);
+}
+
 inline RgbImage load_jpeg_rgb(const std::string& path) {
   FILE* fp = std::fopen(path.c_str(), "rb");
   if (!fp) throw std::runtime_error("Failed to open JPEG: " + path);
 
   jpeg_decompress_struct cinfo{};
-  jpeg_error_mgr jerr{};
-  cinfo.err = jpeg_std_error(&jerr);
+  JpegErrorMgr jerr{};
+  jerr.last_msg[0] = '\0';
+  cinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = jpeg_custom_error_exit;
+
+  // Plain raw buffer pointer declared before setjmp so longjmp never skips C++ destructors.
+  uint8_t* raw_rgb = nullptr;
+  int out_w = 0;
+  int out_h = 0;
+
+  if (setjmp(jerr.setjmp_buffer)) {
+    std::string detail(jerr.last_msg);
+    std::free(raw_rgb);
+    jpeg_destroy_decompress(&cinfo);
+    std::fclose(fp);
+    throw std::runtime_error("libjpeg error decoding '" + path + "': " + detail);
+  }
+
   jpeg_create_decompress(&cinfo);
   jpeg_stdio_src(&cinfo, fp);
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
@@ -135,20 +166,35 @@ inline RgbImage load_jpeg_rgb(const std::string& path) {
   cinfo.out_color_space = JCS_RGB;
   jpeg_start_decompress(&cinfo);
 
-  RgbImage img;
-  img.width = static_cast<int>(cinfo.output_width);
-  img.height = static_cast<int>(cinfo.output_height);
-  const size_t row_stride = static_cast<size_t>(img.width) * 3;
-  img.rgb.resize(static_cast<size_t>(img.height) * row_stride);
+  out_w = static_cast<int>(cinfo.output_width);
+  out_h = static_cast<int>(cinfo.output_height);
+  const size_t row_stride = static_cast<size_t>(out_w) * 3;
+  const size_t total_bytes = static_cast<size_t>(out_h) * row_stride;
+  if (total_bytes > 0) {
+    raw_rgb = static_cast<uint8_t*>(std::malloc(total_bytes));
+    if (!raw_rgb) {
+      jpeg_destroy_decompress(&cinfo);
+      std::fclose(fp);
+      throw std::runtime_error("Out of memory decoding JPEG: " + path);
+    }
+  }
 
   while (cinfo.output_scanline < cinfo.output_height) {
-    JSAMPROW row_ptr = img.rgb.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
+    JSAMPROW row_ptr = raw_rgb + static_cast<size_t>(cinfo.output_scanline) * row_stride;
     jpeg_read_scanlines(&cinfo, &row_ptr, 1);
   }
 
   jpeg_finish_decompress(&cinfo);
   jpeg_destroy_decompress(&cinfo);
   std::fclose(fp);
+
+  RgbImage img;
+  img.width = out_w;
+  img.height = out_h;
+  if (raw_rgb && total_bytes > 0) {
+    img.rgb.assign(raw_rgb, raw_rgb + total_bytes);
+  }
+  std::free(raw_rgb);
   return img;
 }
 
@@ -173,7 +219,16 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
     std::fclose(fp);
     throw std::runtime_error("png_create_info_struct failed");
   }
+
+  // Keep only POD pointers across setjmp/longjmp ([csetjmp.syn] UB-free cleanup).
+  uint8_t* rgba_raw = nullptr;
+  png_bytep* row_ptrs_raw = nullptr;
+  int width = 0;
+  int height = 0;
+
   if (setjmp(png_jmpbuf(png_ptr))) {
+    std::free(row_ptrs_raw);
+    std::free(rgba_raw);
     png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
     std::fclose(fp);
     throw std::runtime_error("libpng error while decoding: " + path);
@@ -183,8 +238,8 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
   png_set_sig_bytes(png_ptr, 8);
   png_read_info(png_ptr, info_ptr);
 
-  int width = static_cast<int>(png_get_image_width(png_ptr, info_ptr));
-  int height = static_cast<int>(png_get_image_height(png_ptr, info_ptr));
+  width = static_cast<int>(png_get_image_width(png_ptr, info_ptr));
+  height = static_cast<int>(png_get_image_height(png_ptr, info_ptr));
   png_byte color_type = png_get_color_type(png_ptr, info_ptr);
   png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
 
@@ -198,13 +253,24 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
   png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
   png_read_update_info(png_ptr, info_ptr);
 
-  std::vector<uint8_t> rgba(static_cast<size_t>(height) * static_cast<size_t>(width) * 4);
-  std::vector<png_bytep> row_ptrs(static_cast<size_t>(height));
-  for (int y = 0; y < height; ++y) {
-    row_ptrs[static_cast<size_t>(y)] =
-        rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 4;
+  const size_t rgba_bytes = static_cast<size_t>(height) * static_cast<size_t>(width) * 4;
+  rgba_raw = static_cast<uint8_t*>(std::malloc(std::max<size_t>(rgba_bytes, 1)));
+  row_ptrs_raw = static_cast<png_bytep*>(
+      std::malloc(std::max<size_t>(static_cast<size_t>(height), 1) * sizeof(png_bytep)));
+  if (!rgba_raw || !row_ptrs_raw) {
+    std::free(row_ptrs_raw);
+    std::free(rgba_raw);
+    png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+    std::fclose(fp);
+    throw std::runtime_error("Out of memory decoding PNG: " + path);
   }
-  png_read_image(png_ptr, row_ptrs.data());
+  for (int y = 0; y < height; ++y) {
+    row_ptrs_raw[static_cast<size_t>(y)] =
+        rgba_raw + static_cast<size_t>(y) * static_cast<size_t>(width) * 4;
+  }
+  png_read_image(png_ptr, row_ptrs_raw);
+  std::free(row_ptrs_raw);
+  row_ptrs_raw = nullptr;
   png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
   std::fclose(fp);
 
@@ -214,21 +280,22 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
   img.rgb.resize(static_cast<size_t>(height) * static_cast<size_t>(width) * 3);
   const size_t n_px = static_cast<size_t>(height) * static_cast<size_t>(width);
   for (size_t i = 0; i < n_px; ++i) {
-    uint32_t r = rgba[i * 4 + 0];
-    uint32_t g = rgba[i * 4 + 1];
-    uint32_t b = rgba[i * 4 + 2];
-    uint32_t a = rgba[i * 4 + 3];
+    uint32_t r = rgba_raw[i * 4 + 0];
+    uint32_t g = rgba_raw[i * 4 + 1];
+    uint32_t b = rgba_raw[i * 4 + 2];
+    uint32_t a = rgba_raw[i * 4 + 3];
     if (a == 255) {
       img.rgb[i * 3 + 0] = static_cast<uint8_t>(r);
       img.rgb[i * 3 + 1] = static_cast<uint8_t>(g);
       img.rgb[i * 3 + 2] = static_cast<uint8_t>(b);
     } else {
-      // Alpha-composite onto background (white 255 for Qwen3-VL, 0 for raw RGB convert).
+      // Alpha-composite onto background (white 255 matching Python _to_rgb_pil).
       img.rgb[i * 3 + 0] = static_cast<uint8_t>((r * a + bg_value * (255U - a) + 127U) / 255U);
       img.rgb[i * 3 + 1] = static_cast<uint8_t>((g * a + bg_value * (255U - a) + 127U) / 255U);
       img.rgb[i * 3 + 2] = static_cast<uint8_t>((b * a + bg_value * (255U - a) + 127U) / 255U);
     }
   }
+  std::free(rgba_raw);
   return img;
 }
 
@@ -309,7 +376,8 @@ inline RgbImage resize_rgb(const RgbImage& src, int out_w, int out_h, ResampleMo
 
   // Horizontal pass -> float intermediate (src.height x out_w x 3)
   std::vector<float> horiz(static_cast<size_t>(src.height) * static_cast<size_t>(out_w) * 3);
-#pragma omp parallel for schedule(static) num_threads(4) if (src.height * out_w >= 262144)
+#pragma omp parallel for schedule(static) num_threads(4) \
+    if (static_cast<int64_t>(src.height) * static_cast<int64_t>(out_w) >= 262144)
   for (int y = 0; y < src.height; ++y) {
     const uint8_t* srow = src.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(src.width) * 3;
     float* drow = horiz.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 3;
@@ -334,7 +402,8 @@ inline RgbImage resize_rgb(const RgbImage& src, int out_w, int out_h, ResampleMo
   dst.width = out_w;
   dst.height = out_h;
   dst.rgb.resize(static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3);
-#pragma omp parallel for schedule(static) num_threads(4) if (out_h * out_w >= 262144)
+#pragma omp parallel for schedule(static) num_threads(4) \
+    if (static_cast<int64_t>(out_h) * static_cast<int64_t>(out_w) >= 262144)
   for (int oy = 0; oy < out_h; ++oy) {
     const auto& sp = y_taps[static_cast<size_t>(oy)];
     uint8_t* drow = dst.rgb.data() + static_cast<size_t>(oy) * static_cast<size_t>(out_w) * 3;

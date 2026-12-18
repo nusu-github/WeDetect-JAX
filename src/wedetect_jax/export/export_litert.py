@@ -28,7 +28,7 @@ import numpy as np
 import qwix
 from jax import export as jexport
 
-from wedetect_jax.models.convnext import set_convnext_approx_gelu
+from wedetect_jax.models.convnext import ConvNeXtBlock, set_convnext_approx_gelu
 from wedetect_jax.models.wedetect import WeDetectProposalTower, WeDetectVisionTower
 from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower, create_roberta_position_ids
 from wedetect_jax.postprocess import static_padded_nms
@@ -270,6 +270,27 @@ def export_text_tower_to_litert(
             lyr.approx_gelu = prev
 
 
+def _snapshot_convnext_approx_gelu(module: nnx.Module) -> list[tuple[ConvNeXtBlock, bool]]:
+    pairs: list[tuple[ConvNeXtBlock, bool]] = []
+
+    def _walk(obj: nnx.Module | nnx.List) -> None:
+        if isinstance(obj, ConvNeXtBlock):
+            pairs.append((obj, obj.approx_gelu))
+            return
+        if isinstance(obj, nnx.List):
+            for item in obj:
+                if isinstance(item, (nnx.Module, nnx.List)):
+                    _walk(item)
+            return
+        if isinstance(obj, nnx.Module):
+            for attr, child in vars(obj).items():
+                if not attr.startswith("_") and isinstance(child, (nnx.Module, nnx.List)):
+                    _walk(child)
+
+    _walk(module)
+    return pairs
+
+
 def export_vision_with_nms_to_litert(
     vision_model: WeDetectVisionTower | WeDetectProposalTower,
     out_tflite_path: str | Path,
@@ -284,6 +305,7 @@ def export_vision_with_nms_to_litert(
 ) -> Path:
     """Export an end-to-end ``.tflite`` with in-graph ``static_padded_nms`` (zero host NMS)."""
     img_size = vision_model.cfg.img_size
+    orig_vis_approx = _snapshot_convnext_approx_gelu(vision_model)
     if approx_gelu:
         set_convnext_approx_gelu(vision_model, True)
 
@@ -327,13 +349,17 @@ def export_vision_with_nms_to_litert(
 
     out_names = ["det_bboxes", "det_scores", "det_labels", "det_valid"]
     out_path = Path(out_tflite_path)
-    if quantize_recipe is None:
-        return export_jax_fn_to_litert(_fn, specs, out_names, out_path)
+    try:
+        if quantize_recipe is None:
+            return export_jax_fn_to_litert(_fn, specs, out_names, out_path)
 
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td) / "e2e_fp32.tflite"
-        export_jax_fn_to_litert(_fn, specs, out_names, tmp)
-        return quantize_litert_model(tmp, out_path, recipe_name=quantize_recipe)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "e2e_fp32.tflite"
+            export_jax_fn_to_litert(_fn, specs, out_names, tmp)
+            return quantize_litert_model(tmp, out_path, recipe_name=quantize_recipe)
+    finally:
+        for blk, prev in orig_vis_approx:
+            blk.approx_gelu = prev
 
 
 def export_whole_ov_to_litert(
@@ -346,10 +372,17 @@ def export_whole_ov_to_litert(
     score_thr: float = 0.25,
     iou_thr: float = 0.7,
     max_dets: int = 100,
-    quantize_recipe: str | None = "accurate_wi8_afp32",
+    quantize_recipe: str | None = "accurate_qd8_afp32",
+    approx_gelu: bool = True,
 ) -> Path:
     """Export unified ``--mode whole`` ``.tflite`` taking ``(image, input_ids, attention_mask)``."""
     img_size = vision_model.cfg.img_size
+    orig_vis_approx = _snapshot_convnext_approx_gelu(vision_model)
+    orig_txt_approx = [lyr.approx_gelu for lyr in text_model.layers]
+    if approx_gelu:
+        set_convnext_approx_gelu(vision_model, True)
+        for lyr in text_model.layers:
+            lyr.approx_gelu = True
     w_emb = text_model.embeddings.word_embeddings.embedding[...].astype(jnp.float32)
     w_sc = jnp.maximum(jnp.max(jnp.abs(w_emb), axis=-1, keepdims=True), 1e-8) / 127.0
     w_q8 = jnp.clip(jnp.round(w_emb / w_sc), -127.0, 127.0).astype(jnp.int8)
@@ -392,12 +425,18 @@ def export_whole_ov_to_litert(
     ]
     out_names = ["det_bboxes", "det_scores", "det_labels", "det_valid"]
     out_path = Path(out_tflite_path)
-    if quantize_recipe is None:
-        return export_jax_fn_to_litert(_whole_fn, specs, out_names, out_path)
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td) / "whole_fp32.tflite"
-        export_jax_fn_to_litert(_whole_fn, specs, out_names, tmp)
-        return quantize_litert_model(tmp, out_path, recipe_name=quantize_recipe)
+    try:
+        if quantize_recipe is None:
+            return export_jax_fn_to_litert(_whole_fn, specs, out_names, out_path)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "whole_fp32.tflite"
+            export_jax_fn_to_litert(_whole_fn, specs, out_names, tmp)
+            return quantize_litert_model(tmp, out_path, recipe_name=quantize_recipe)
+    finally:
+        for blk, prev in orig_vis_approx:
+            blk.approx_gelu = prev
+        for lyr, prev_t in zip(text_model.layers, orig_txt_approx, strict=True):
+            lyr.approx_gelu = prev_t
 
 
 def export_odml_qat_to_litert(

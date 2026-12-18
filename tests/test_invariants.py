@@ -1006,3 +1006,106 @@ def test_convnext_mlp_tiling_and_quantized_vision_roundtrip(tmp_path: Path) -> N
     vis2.backbone.stages[0][0].mlp_tile_min_bytes = 0  # force H-strip scan path on 16x16 stage 0
     b3, s3 = vis2(img, tf)
     chex.assert_trees_all_close((b2, s2), (b3, s3), atol=1e-5, rtol=1e-5)
+
+
+def test_nvfp4_zero_block_no_nan_row_invariance_and_w_scale_preservation(tmp_path: Path) -> None:
+    """Verify NVFP4 zero-padded blocks never emit NaN, decouple rows, and Vision INT8 keeps FP32 w_scale."""
+    from jax import export as jexport
+
+    lin = nnx.Linear(64, 64, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=nnx.Rngs(19))
+    # Force an exact 16-element zero weight block as well as zero-padded activation rows.
+    lin.kernel[...] = lin.kernel[...].at[:16, :4].set(0)
+    nv4 = NVFP4Linear.from_linear(lin, out_dtype=jnp.bfloat16)
+    assert float(jnp.min(nv4.w_block_scale[...].astype(jnp.float32))) > 0.0
+
+    x_active = jax.random.normal(jax.random.key(91), (1, 2, 64), dtype=jnp.bfloat16)
+    x_padded = jnp.concatenate([x_active, jnp.zeros((1, 2, 64), dtype=jnp.bfloat16)], axis=1)
+    y_padded = nv4(x_padded)
+    y_active = nv4(x_active)
+    chex.assert_tree_all_finite(y_padded)
+    chex.assert_trees_all_close(y_padded[:, :2, :], y_active, atol=0.0, rtol=0.0)
+
+    # Cross-platform CPU export must succeed regardless of host backend.
+    exp_cpu = jexport.export(jax.jit(lambda z: nv4(z).astype(jnp.float32)), platforms=("cpu",))(
+        jax.ShapeDtypeStruct((1, 4, 64), jnp.float32)
+    )
+    assert len(exp_cpu.mlir_module_serialized) > 0
+
+    # Verify Vision QuantizedLinear round-trip preserves FP32 w_scale even when loaded with dtype=float16.
+    base_cfg = WeDetectConfig.from_variant("tiny")
+    cfg = WeDetectConfig(
+        variant="tiny-test",
+        depths=(1, 1, 1, 1),
+        dims=base_cfg.dims,
+        neck_scale_factor=base_cfg.neck_scale_factor,
+        neck_num_repeats=(1, 1, 1, 1),
+        head_in_channels=base_cfg.head_in_channels,
+        img_size=64,
+    )
+    vis = WeDetectVisionTower(
+        cfg, dtype=jnp.float16, param_dtype=jnp.float16, fused=True, rngs=nnx.Rngs(3)
+    )
+    quantize_linears_int8(
+        vis, include_regex=CONVNEXT_PWCONV_QUANT_REGEX, mode="w8a8", out_dtype=jnp.float16
+    )
+    sf_int8 = save_nnx_safetensors(vis, tmp_path / "tiny_vis_int8.safetensors")
+    reloaded_vis = load_vision_safetensors(cfg, sf_int8, dtype=jnp.float16, fused=True)
+    pw1 = reloaded_vis.backbone.stages[0][0].pwconv1
+    assert isinstance(pw1, QuantizedLinear)
+    assert pw1.w_scale[...].dtype == jnp.float32
+
+
+def test_ref_remat_and_explicit_sharding_train_step() -> None:
+    """Verify WeDetectRefModel use_remat=True + donate_state=True works on Shardy AxisType.Explicit mesh."""
+    from wedetect_jax.training.optim import build_ref_optimizer
+    from wedetect_jax.training.trainer_ref import make_ref_train_step
+    from wedetect_jax.training.trainer_wedetect import (
+        make_data_mesh,
+        replicate_nnx_on_mesh,
+        shard_batch_on_mesh,
+    )
+
+    mesh = make_data_mesh()
+    n_dev = len(mesh.devices)
+    cfg = _make_tiny_ref_cfg()
+    batch_np = {
+        "input_ids": np.ones((n_dev, 16), dtype=np.int32),
+        "attention_mask": np.ones((n_dev, 16), dtype=np.int32),
+        "pixel_values": np.ones((n_dev, 16, 1536), dtype=np.float32) * 0.1,
+        "interp_indices": np.zeros((n_dev, 16, 4), dtype=np.int32),
+        "interp_weights": np.full((n_dev, 16, 4), 0.25, dtype=np.float32),
+        "vision_pos_ids": np.zeros((n_dev, 16, 2), dtype=np.int32),
+        "text_pos_ids": np.zeros((n_dev, 3, 16), dtype=np.int32),
+        "bboxes": np.tile(
+            np.array([[[10.0, 10.0, 50.0, 50.0], [20.0, 20.0, 80.0, 80.0]]], dtype=np.float32),
+            (n_dev, 1, 1),
+        ),
+        "proposal_valid_mask": np.ones((n_dev, 2), dtype=np.int32),
+        "ori_wh": np.tile(np.array([[100.0, 100.0]], dtype=np.float32), (n_dev, 1)),
+        "image_token_indices": np.tile(np.array([[1, 2, 3, 4]], dtype=np.int32), (n_dev, 1)),
+        "object_token_indices": np.tile(np.array([[8, 10]], dtype=np.int32), (n_dev, 1)),
+        "target_scores": np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (n_dev, 1)),
+    }
+
+    with jax.set_mesh(mesh):
+        for use_scan in (False, True):
+            model = WeDetectRefModel(
+                cfg,
+                dtype=jnp.float32,
+                param_dtype=jnp.float32,
+                attn_impl="xla",
+                prune_last_layer=True,
+                use_scan=use_scan,
+                use_remat=True,
+                rngs=nnx.Rngs(5),
+            )
+            opt, _ = build_ref_optimizer(
+                model, stage=3, total_steps=4, grad_accum_steps=1, freeze_vision=False
+            )
+            replicate_nnx_on_mesh(model, mesh)
+            replicate_nnx_on_mesh(opt, mesh)
+            dev_batch = shard_batch_on_mesh(batch_np, mesh)
+            step_fn = make_ref_train_step(stage=3, grid_hm=2, grid_wm=2, donate_state=True)
+            m1 = step_fn(model, opt, dev_batch)
+            m2 = step_fn(model, opt, dev_batch)
+            chex.assert_tree_all_finite((m1.loss_total, m2.loss_total))

@@ -90,10 +90,16 @@ def _load_calib_samples(
     return {signature: samples}
 
 
+# Protects YOLOWorldHead cls_preds[lvl].proj (256 * 768 = 196,608 elements, holding folded
+# BNContrastiveHead) and reg_preds convs (4,096..110,592 elements) in FP32 across Tiny/Base/Large
+# while quantizing heavy ConvNeXt Stage 2/3 pwconvs (589K..6.29M) and neck 3x3 convs (>=221K).
+_DETECTOR_HEAD_PROTECT_MIN_WEIGHT_ELEMS: int = 200_000
+
+
 def _add_accurate_detector_wi8(
     qt: Any,
     aeq: Any,
-    min_weight_elements: int = 16384,
+    min_weight_elements: int = _DETECTOR_HEAD_PROTECT_MIN_WEIGHT_ELEMS,
     *,
     dynamic_int8: bool = False,
 ) -> None:
@@ -152,13 +158,19 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
 
     recipe = args.recipe
     if recipe == "accurate_wi8_afp32":
-        in_mb = Path(args.input).stat().st_size / 1e6
-        min_elems = 200000 if in_mb > 250.0 else 16384
-        _add_accurate_detector_wi8(qt, aeq, min_weight_elements=min_elems, dynamic_int8=False)
+        _add_accurate_detector_wi8(
+            qt,
+            aeq,
+            min_weight_elements=_DETECTOR_HEAD_PROTECT_MIN_WEIGHT_ELEMS,
+            dynamic_int8=False,
+        )
     elif recipe == "accurate_qd8_afp32":
-        in_mb = Path(args.input).stat().st_size / 1e6
-        min_elems = 200000 if in_mb > 250.0 else 16384
-        _add_accurate_detector_wi8(qt, aeq, min_weight_elements=min_elems, dynamic_int8=True)
+        _add_accurate_detector_wi8(
+            qt,
+            aeq,
+            min_weight_elements=_DETECTOR_HEAD_PROTECT_MIN_WEIGHT_ELEMS,
+            dynamic_int8=True,
+        )
     elif recipe == "weight_only_fp16":
         _add_fp16_weight_only(qt, aeq)
     elif recipe == "weight_only_wi8_afp32":

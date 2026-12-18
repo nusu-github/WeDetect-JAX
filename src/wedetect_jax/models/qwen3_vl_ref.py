@@ -27,10 +27,19 @@ from wedetect_jax.models.qwen3_vl_preprocess import (
     load_qwen3_vl_tokenizer,
 )
 from wedetect_jax.models.roi_align import roi_align_nhwc
+from wedetect_jax.runtime.quantize_int8 import _explicit_safe_gather
 from wedetect_jax.types import RefKVCache, RefVisualCache
 
 AttnImpl = Literal["cudnn", "xla", "turing_chunked"] | None
 KVQuantMode = Literal["none", "fp8", "int8"]
+
+
+def _embed_lookup(emb_mod: Any, indices: jax.Array) -> jax.Array:
+    """Lookup embeddings from ``nnx.Embed`` or ``QuantizedEmbed`` safely under ``AxisType.Explicit``."""
+    if isinstance(emb_mod, nnx.Embed):
+        out = _explicit_safe_gather(emb_mod.embedding[...], indices)
+        return out.astype(emb_mod.dtype) if emb_mod.dtype is not None else out
+    return emb_mod(indices)
 
 
 def _quantize_kv(x: jax.Array, mode: KVQuantMode) -> tuple[jax.Array, jax.Array | None]:
@@ -59,13 +68,39 @@ def _infer_kv_quant_mode(kv_cache: RefKVCache) -> KVQuantMode:
     raise ValueError(f"Unsupported quantized KV cache dtype: {kv_cache.k.dtype}")
 
 
-def _resolve_dpa_impl(attn_impl: AttnImpl) -> Literal["cudnn", "xla"] | None:
-    """Resolve ``jax.nn.dot_product_attention`` backend safely across GPU and CPU."""
-    if attn_impl == "turing_chunked":
-        return "xla"
-    if attn_impl == "cudnn" and jax.default_backend() == "cpu":
-        return "xla"
-    return attn_impl
+def _dpa_with_impl(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    is_causal: bool,
+    attn_impl: AttnImpl,
+    seq_lens: jax.Array | None = None,
+) -> jax.Array:
+    """Run ``jax.nn.dot_product_attention`` with cross-platform CPU export fallback."""
+    resolved: Literal["cudnn", "xla"] | None = "xla" if attn_impl == "turing_chunked" else attn_impl
+    if resolved == "cudnn" and q.dtype == jnp.float32:
+        resolved = "xla"
+
+    def _call(impl: Literal["cudnn", "xla"] | None) -> jax.Array:
+        if seq_lens is not None:
+            return jax.nn.dot_product_attention(
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+                query_seq_lengths=seq_lens,
+                key_value_seq_lengths=seq_lens,
+                implementation=impl,
+            )
+        return jax.nn.dot_product_attention(q, k, v, is_causal=is_causal, implementation=impl)
+
+    if resolved == "cudnn":
+        return jax.lax.platform_dependent(
+            cpu=lambda: _call("xla"),
+            default=lambda: _call("cudnn"),
+        )
+    return _call(resolved)
 
 
 def compute_mrope_position_ids_single(
@@ -358,10 +393,9 @@ class Qwen3VLVisionBlock(nnx.Module):
                 q, k, v, key_valid_mask=key_valid_mask
             ).reshape(bsz, n_patches, -1)
         else:
-            dpa_impl = _resolve_dpa_impl(self.attn_impl)
-            attn_out = jax.nn.dot_product_attention(
-                q, k, v, is_causal=False, implementation=dpa_impl
-            ).reshape(bsz, n_patches, -1)
+            attn_out = _dpa_with_impl(q, k, v, is_causal=False, attn_impl=self.attn_impl).reshape(
+                bsz, n_patches, -1
+            )
         xb = xb + self.proj(attn_out)
 
         m = self.norm2(xb)
@@ -499,10 +533,11 @@ class Qwen3VLVisionEncoder(nnx.Module):
                     x = blk(x, cos, sin, key_valid_mask=key_valid_mask)
             return x
         gdefs, states = zip(*(nnx.split(b) for b in seg), strict=True)
-        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *states)
+        pure_states = [nnx.to_pure_dict(s) for s in states]
+        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *pure_states)
 
-        def _body(carry: jax.Array, st: Any) -> tuple[jax.Array, None]:
-            blk = nnx.merge(gdefs[0], st)
+        def _body(carry: jax.Array, pst: Any) -> tuple[jax.Array, None]:
+            blk = nnx.merge(gdefs[0], pst)
             return blk(carry, cos, sin, key_valid_mask=key_valid_mask), None
 
         body_fn = jax.checkpoint(_body) if self.use_remat else _body
@@ -520,7 +555,7 @@ class Qwen3VLVisionEncoder(nnx.Module):
         """Encode 2D image patches ``(N_patches, 1536)`` or 3D video ``(T_grid, N_patches, 1536)``."""
         x = self.patch_embed(pixel_values)
         pos = jnp.sum(
-            self.pos_embed(interp_indices).astype(jnp.float32)
+            _embed_lookup(self.pos_embed, interp_indices).astype(jnp.float32)
             * interp_weights.astype(jnp.float32)[:, :, None],
             axis=1,
         ).astype(x.dtype)
@@ -693,22 +728,14 @@ class Qwen3VLDecoderLayer(nnx.Module):
         if self.attn_impl == "turing_chunked":
             attn_out = q_chunked_causal_gqa_attention(q, k, v, attention_mask=attention_mask)
         else:
-            llm_impl = _resolve_dpa_impl(self.attn_impl)
-            if attention_mask is not None:
-                seq_lens = jnp.sum(attention_mask.astype(jnp.int32), axis=-1)
-                attn_out = jax.nn.dot_product_attention(
-                    q,
-                    k,
-                    v,
-                    is_causal=True,
-                    query_seq_lengths=seq_lens,
-                    key_value_seq_lengths=seq_lens,
-                    implementation=llm_impl,
-                )
-            else:
-                attn_out = jax.nn.dot_product_attention(
-                    q, k, v, is_causal=True, implementation=llm_impl
-                )
+            seq_lens = (
+                jnp.sum(attention_mask.astype(jnp.int32), axis=-1)
+                if attention_mask is not None
+                else None
+            )
+            attn_out = _dpa_with_impl(
+                q, k, v, is_causal=True, attn_impl=self.attn_impl, seq_lens=seq_lens
+            )
         attn_out = self.o_proj(attn_out.reshape(b, s, self.num_heads * self.head_dim))
         x = x + attn_out
         m = self.post_attention_layernorm(x)
@@ -781,11 +808,12 @@ class Qwen3VLDecoderLayer(nnx.Module):
             v_sc = jnp.swapaxes(layer_v_scale[..., 0], 1, 2)[:, :, None, None, :].astype(
                 jnp.float32
             )
-            probs_v = (probs * v_sc).astype(h_dtype)
+            # Keep probs * v_sc in FP32 when h_dtype is float16 to avoid FP16 subnormal underflow.
+            pv_dt = jnp.float32 if jnp.dtype(h_dtype) == jnp.float16 else h_dtype
             ctx = jnp.einsum(
                 "bhgqs,bshd->bqhgd",
-                probs_v,
-                layer_v_cache.astype(h_dtype),
+                (probs * v_sc).astype(pv_dt),
+                layer_v_cache.astype(pv_dt),
                 preferred_element_type=jnp.float32,
             ).astype(h_dtype)
         else:
@@ -1055,6 +1083,20 @@ class WeDetectRefModel(nnx.Module):
         sin = _recompose(sin_all)[:, :, None, :].astype(dtype)
         return cos, sin
 
+    def _call_decoder_layer(
+        self,
+        lyr: Qwen3VLDecoderLayer,
+        hidden: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        attention_mask: jax.Array | None,
+    ) -> jax.Array:
+        if self.use_remat:
+            return nnx.remat(lambda mod, inp, c, s, m: mod(inp, c, s, attention_mask=m))(
+                lyr, hidden, cos, sin, attention_mask
+            )
+        return lyr(hidden, cos, sin, attention_mask=attention_mask)
+
     def _run_decoder_range(
         self,
         hidden: jax.Array,
@@ -1067,18 +1109,14 @@ class WeDetectRefModel(nnx.Module):
         sub = [self.layers[i] for i in range(start, end)]
         if not self.use_scan or len(sub) <= 1:
             for lyr in sub:
-                if self.use_remat:
-                    hidden = nnx.remat(lambda mod, inp, c, s, m: mod(inp, c, s, attention_mask=m))(
-                        lyr, hidden, cos, sin, attention_mask
-                    )
-                else:
-                    hidden = lyr(hidden, cos, sin, attention_mask=attention_mask)
+                hidden = self._call_decoder_layer(lyr, hidden, cos, sin, attention_mask)
             return hidden
         gdefs, states = zip(*(nnx.split(lyr) for lyr in sub), strict=True)
-        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *states)
+        pure_states = [nnx.to_pure_dict(s) for s in states]
+        stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *pure_states)
 
-        def _body(carry: jax.Array, st: Any) -> tuple[jax.Array, None]:
-            lyr = nnx.merge(gdefs[0], st)
+        def _body(carry: jax.Array, pst: Any) -> tuple[jax.Array, None]:
+            lyr = nnx.merge(gdefs[0], pst)
             return lyr(carry, cos, sin, attention_mask=attention_mask), None
 
         body_fn = jax.checkpoint(_body) if self.use_remat else _body
@@ -1190,7 +1228,7 @@ class WeDetectRefModel(nnx.Module):
         return_logits: bool = False,
     ) -> jax.Array:
         """Score ``B`` queries sharing ``visual_cache`` in a single batched LLM forward ``(B, R)``."""
-        inputs_embeds = self.embed_tokens(input_ids)  # (B, S, D)
+        inputs_embeds = _embed_lookup(self.embed_tokens, input_ids)  # (B, S, D)
         b = inputs_embeds.shape[0]
         model_dtype = inputs_embeds.dtype
         batch_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
@@ -1225,7 +1263,9 @@ class WeDetectRefModel(nnx.Module):
 
         if self.prune_last_layer and num_layers > len(deepstack_embeds):
             for layer_idx in range(ds_len):
-                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                hidden = self._call_decoder_layer(
+                    self.layers[layer_idx], hidden, cos, sin, attention_mask
+                )
                 ds_b = jnp.broadcast_to(
                     deepstack_embeds[layer_idx].astype(hidden.dtype)[None, :, :],
                     (b, img_idx.shape[1], hidden.shape[-1]),
@@ -1241,7 +1281,9 @@ class WeDetectRefModel(nnx.Module):
             obj_hidden = self.norm(obj_hidden)  # (B, R, D)
         else:
             for layer_idx in range(ds_len):
-                hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+                hidden = self._call_decoder_layer(
+                    self.layers[layer_idx], hidden, cos, sin, attention_mask
+                )
                 ds_b = jnp.broadcast_to(
                     deepstack_embeds[layer_idx].astype(hidden.dtype)[None, :, :],
                     (b, img_idx.shape[1], hidden.shape[-1]),
@@ -1380,7 +1422,7 @@ class WeDetectRefModel(nnx.Module):
         video_token_indices: jax.Array | None = None,
     ) -> tuple[jax.Array, list[tuple[jax.Array, tuple[jax.Array, ...]]]]:
         """Build token embeddings with scattered image, ``<object>`` RoI, and/or video tokens."""
-        inputs_embeds = self.embed_tokens(input_ids)  # (1, S, D)
+        inputs_embeds = _embed_lookup(self.embed_tokens, input_ids)  # (1, S, D)
         model_dtype = inputs_embeds.dtype
         deepstack_targets: list[tuple[jax.Array, tuple[jax.Array, ...]]] = []
 
@@ -1484,7 +1526,9 @@ class WeDetectRefModel(nnx.Module):
         ds_len = min(ds_len, num_layers)
 
         for layer_idx in range(ds_len):
-            hidden = self.layers[layer_idx](hidden, cos, sin, attention_mask=attention_mask)
+            hidden = self._call_decoder_layer(
+                self.layers[layer_idx], hidden, cos, sin, attention_mask
+            )
             for tok_indices, ds_tuple in deepstack_targets:
                 if layer_idx < len(ds_tuple):
                     hidden = hidden.at[0, tok_indices, :].add(
@@ -1655,7 +1699,7 @@ class WeDetectRefModel(nnx.Module):
     ) -> tuple[jax.Array, RefKVCache]:
         """Single-step autoregressive decode updating 5D ``RefKVCache`` in-place (zero-copy with ``donate_argnums``)."""
         bsz = token_ids.shape[0]
-        hidden = self.embed_tokens(token_ids)  # (B, 1, D)
+        hidden = _embed_lookup(self.embed_tokens, token_ids)  # (B, 1, D)
         model_dtype = hidden.dtype
 
         pos_val = kv_cache.cache_pos + kv_cache.rope_delta

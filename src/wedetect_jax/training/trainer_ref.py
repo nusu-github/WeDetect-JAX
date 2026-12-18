@@ -7,12 +7,13 @@ across arbitrary batch sizes ``B >= 1`` and ``AxisType.Explicit`` Shardy device 
 """
 
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal, cast
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import optax
+from jax.sharding import PartitionSpec as P
 
 from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
 from wedetect_jax.training.losses import ref_causal_lm_loss, ref_stage3_focal_loss
@@ -38,10 +39,11 @@ def make_ref_train_step(
         optimizer: nnx.Optimizer,
         batch: dict[str, jax.Array],
     ) -> TrainMetrics:
-        def _loss_fn(m: WeDetectRefModel) -> jax.Array:
+        def _compute_loss(m: WeDetectRefModel, b: dict[str, jax.Array]) -> jax.Array:
             if stage == 3:
 
                 def _single_stage3(
+                    mod: WeDetectRefModel,
                     ids: jax.Array,
                     amask: jax.Array,
                     pv: jax.Array,
@@ -55,7 +57,7 @@ def make_ref_train_step(
                     img_idx: jax.Array,
                     obj_idx: jax.Array,
                 ) -> jax.Array:
-                    return m.forward_train_referring(
+                    return mod.forward_train_referring(
                         input_ids=ids[None, :],
                         pixel_values=pv,
                         interp_indices=ii,
@@ -72,28 +74,33 @@ def make_ref_train_step(
                         proposal_valid_mask=pvalid,
                     )
 
-                pred_logits = jax.vmap(_single_stage3)(
-                    batch["input_ids"],
-                    batch["attention_mask"],
-                    batch["pixel_values"],
-                    batch["interp_indices"],
-                    batch["interp_weights"],
-                    batch["vision_pos_ids"],
-                    batch["text_pos_ids"],
-                    batch["bboxes"],
-                    batch["proposal_valid_mask"],
-                    batch["ori_wh"],
-                    batch["image_token_indices"],
-                    batch["object_token_indices"],
+                pred_logits = nnx.vmap(
+                    _single_stage3,
+                    in_axes=(None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                )(
+                    m,
+                    b["input_ids"],
+                    b["attention_mask"],
+                    b["pixel_values"],
+                    b["interp_indices"],
+                    b["interp_weights"],
+                    b["vision_pos_ids"],
+                    b["text_pos_ids"],
+                    b["bboxes"],
+                    b["proposal_valid_mask"],
+                    b["ori_wh"],
+                    b["image_token_indices"],
+                    b["object_token_indices"],
                 )
                 return ref_stage3_focal_loss(
                     pred_logits,
-                    batch["target_scores"],
-                    proposal_valid_mask=batch["proposal_valid_mask"],
+                    b["target_scores"],
+                    proposal_valid_mask=b["proposal_valid_mask"],
                 )
 
             # Stage 1 / Stage 2 generative region VLM causal LM SFT
             def _single_lm(
+                mod: WeDetectRefModel,
                 ids: jax.Array,
                 amask: jax.Array,
                 pv: jax.Array,
@@ -106,7 +113,7 @@ def make_ref_train_step(
                 img_idx: jax.Array,
                 obj_idx: jax.Array,
             ) -> jax.Array:
-                return m.forward_train_lm(
+                return mod.forward_train_lm(
                     input_ids=ids[None, :],
                     text_pos_ids=tpos[:, None, :],
                     attention_mask=amask[None, :],
@@ -122,24 +129,40 @@ def make_ref_train_step(
                     grid_wm=grid_wm,
                 )[0]
 
-            seq_logits = jax.vmap(_single_lm)(
-                batch["input_ids"],
-                batch["attention_mask"],
-                batch["pixel_values"],
-                batch["interp_indices"],
-                batch["interp_weights"],
-                batch["vision_pos_ids"],
-                batch["text_pos_ids"],
-                batch["bboxes"],
-                batch["ori_wh"],
-                batch["image_token_indices"],
-                batch["object_token_indices"],
+            seq_logits = nnx.vmap(
+                _single_lm,
+                in_axes=(None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            )(
+                m,
+                b["input_ids"],
+                b["attention_mask"],
+                b["pixel_values"],
+                b["interp_indices"],
+                b["interp_weights"],
+                b["vision_pos_ids"],
+                b["text_pos_ids"],
+                b["bboxes"],
+                b["ori_wh"],
+                b["image_token_indices"],
+                b["object_token_indices"],
             )
             return ref_causal_lm_loss(
                 seq_logits,
-                batch["input_ids"],
-                attention_mask=batch["attention_mask"],
+                b["input_ids"],
+                attention_mask=b["attention_mask"],
             )
+
+        def _loss_fn(m: WeDetectRefModel) -> jax.Array:
+            mesh = jax.typeof(batch["input_ids"]).sharding.mesh
+            if not mesh.empty:
+                gdef, m_state = nnx.split(m)
+                pure_state = nnx.to_pure_dict(m_state)
+                auto_fn = cast(Any, jax.sharding.auto_axes)(
+                    lambda pst, b: _compute_loss(nnx.merge(gdef, pst), b),
+                    out_sharding=P(),
+                )
+                return cast(jax.Array, auto_fn(pure_state, batch))
+            return _compute_loss(m, batch)
 
         loss_val, grads = nnx.value_and_grad(_loss_fn)(model)
         gnorm = optax.global_norm(grads)

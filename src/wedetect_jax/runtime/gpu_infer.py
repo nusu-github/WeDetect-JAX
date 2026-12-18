@@ -7,6 +7,7 @@ RTN with classifier/norm/embedding exclusion and Qwix 0.1.10 FP16+INT8 bug guard
 calibrated benchmarking utilities.
 """
 
+import os
 import subprocess
 import time
 from collections.abc import Callable, Sequence
@@ -145,10 +146,14 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
 
 
 def enable_xla_persistent_cache(
-    cache_dir: str | Path = "/content/wedetect-jax/.jax_cache",
+    cache_dir: str | Path | None = None,
 ) -> Path:
     """Enable persistent XLA compilation caching for sub-second cold restarts."""
-    path = Path(cache_dir)
+    path = Path(
+        cache_dir
+        if cache_dir is not None
+        else os.environ.get("WEDETECT_JAX_CACHE_DIR", ".jax_cache")
+    )
     path.mkdir(parents=True, exist_ok=True)
     jax.config.update("jax_compilation_cache_dir", str(path))
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)

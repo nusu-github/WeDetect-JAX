@@ -7,6 +7,7 @@ name = "wedetect-jax"
 version = "0.2.0"
 description = "Complete pure JAX 0.12 / Flax NNX port of WeDetect, WeDetect-Uni/Anything, and WeDetect-Ref (training, evaluation, NVIDIA Turing-Blackwell GPU, zero-Python Direct PJRT C++, and LiteRT edge inference)."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "jax>=0.12.1",

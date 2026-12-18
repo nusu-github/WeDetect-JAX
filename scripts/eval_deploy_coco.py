@@ -11,7 +11,9 @@ Evaluates on a deterministic N-image slice of real COCO ``val2017`` (default 500
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,20 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _discover_cuda_pjrt_plugin() -> Path:
+    """Locate xla_cuda_plugin.so from WEDETECT_PJRT_PLUGIN or the active Python env."""
+    env_path = os.environ.get("WEDETECT_PJRT_PLUGIN")
+    if env_path:
+        return Path(env_path)
+    spec = importlib.util.find_spec("jax_plugins")
+    if spec and spec.submodule_search_locations:
+        for base in spec.submodule_search_locations:
+            matches = sorted(Path(base).glob("**/xla_cuda_plugin.so"))
+            if matches:
+                return matches[0]
+    return Path("xla_cuda_plugin.so")
 
 
 def _litert_worker_main(worker_json_path: str) -> None:
@@ -120,10 +136,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Evaluate Edge LiteRT & Direct PJRT on real COCO val2017."
     )
-    parser.add_argument(
-        "--ann-file", default="/content/datasets/coco/annotations/instances_val2017.json"
-    )
-    parser.add_argument("--img-dir", default="/content/datasets/coco/val2017")
+    parser.add_argument("--ann-file", default="datasets/coco/annotations/instances_val2017.json")
+    parser.add_argument("--img-dir", default="datasets/coco/val2017")
+    parser.add_argument("--plugin", default=None, help="Path to xla_cuda_plugin.so")
     parser.add_argument("--num-images", type=int, default=500)
     parser.add_argument("--num-procs", type=int, default=12)
     parser.add_argument("--threads-per-proc", type=int, default=4)
@@ -142,6 +157,7 @@ def main() -> None:
     )
     from wedetect_jax.export.export_litert import export_jax_fn_to_litert, quantize_litert_model
     from wedetect_jax.export.export_pjrt import export_nnx_module_for_pjrt, run_pjrt_cpp_binary
+    from wedetect_jax.models.convnext import set_convnext_approx_gelu
     from wedetect_jax.postprocess import letterbox_pil
     from wedetect_jax.runtime import enable_xla_persistent_cache
     from wedetect_jax.weights import load_text_safetensors, load_vision_safetensors
@@ -156,9 +172,7 @@ def main() -> None:
 
     report: dict[str, Any] = {"num_coco_val2017_images": len(img_ids), "variants": {}}
     runner_bin = ROOT / "cpp_pjrt/wedetect_pjrt_runner"
-    plugin_so = Path(
-        "/usr/local/lib/python3.13/dist-packages/jax_plugins/xla_cuda13/xla_cuda_plugin.so"
-    )
+    plugin_so = Path(args.plugin) if args.plugin else _discover_cuda_pjrt_plugin()
 
     for variant in ("tiny", "base", "large"):
         cfg = WeDetectConfig.from_variant(variant)
@@ -187,7 +201,7 @@ def main() -> None:
             quiet=True,
         )
 
-        # 2. 4-bit LUT XLM-RoBERTa Text Tower (.tflite) + INT8 Vision (.tflite accurate_wi8_afp32)
+        # 2. 4-bit LUT XLM-RoBERTa Text Tower (.tflite) + Native GELU + QD8 Vision (.tflite accurate_qd8_afp32)
         txt_g4_tflite = ROOT / f"exports/litert/wedetect_{variant}_text_wi8_g4.tflite"
         txt_feats_lrt = _encode_80_coco_prompts_via_litert_4bit(txt_g4_tflite, cfg.language_variant)
         txt_cos = float(
@@ -197,10 +211,11 @@ def main() -> None:
         )
 
         vis_fp32 = load_vision_safetensors(variant, vis_ckpt, dtype=jnp.float32, fused=True)
+        set_convnext_approx_gelu(vis_fp32, True)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             fp32_tflite = td_path / f"wedetect_{variant}_coco80_fp32.tflite"
-            wi8_tflite = td_path / f"wedetect_{variant}_coco80_wi8.tflite"
+            wi8_tflite = td_path / f"wedetect_{variant}_coco80_qd8.tflite"
             export_jax_fn_to_litert(
                 lambda im, tf, m=vis_fp32: m(im, tf, normalize_text=False),
                 input_specs=[
@@ -213,7 +228,7 @@ def main() -> None:
                 output_names=["bboxes", "scores"],
                 out_tflite_path=fp32_tflite,
             )
-            quantize_litert_model(fp32_tflite, wi8_tflite, recipe_name="accurate_wi8_afp32")
+            quantize_litert_model(fp32_tflite, wi8_tflite, recipe_name="accurate_qd8_afp32")
             wi8_mb = round(wi8_tflite.stat().st_size / 1e6, 2)
             txt_g4_mb = round(txt_g4_tflite.stat().st_size / 1e6, 2)
 
@@ -306,29 +321,53 @@ def main() -> None:
                 iters=20,
             )
             max_pjrt_diff = 0.0
+            pjrt_boxes: np.ndarray | None = None
+            pjrt_scores: np.ndarray | None = None
+            gold_boxes: np.ndarray | None = None
+            gold_scores: np.ndarray | None = None
             for pjrt_out_p, gold_arr in zip(
                 exp_info["pjrt_out_paths"], exp_info["jax_outputs"], strict=True
             ):
                 got = np.frombuffer(pjrt_out_p.read_bytes(), dtype=gold_arr.dtype).reshape(
                     gold_arr.shape
                 )
+                if gold_arr.shape[-1] == 4:
+                    pjrt_boxes = got.astype(np.float32)
+                    gold_boxes = gold_arr.astype(np.float32)
+                else:
+                    pjrt_scores = got.astype(np.float32)
+                    gold_scores = gold_arr.astype(np.float32)
                 max_pjrt_diff = max(
                     max_pjrt_diff,
                     float(np.max(np.abs(got.astype(np.float32) - gold_arr.astype(np.float32)))),
                 )
+            assert (
+                pjrt_boxes is not None
+                and pjrt_scores is not None
+                and gold_boxes is not None
+                and gold_scores is not None
+            )
+            fg_m = np.max(gold_scores[0], axis=-1) >= 0.25
+            fg_box_diff = (
+                float(np.max(np.abs(pjrt_boxes[0, fg_m] - gold_boxes[0, fg_m])))
+                if bool(np.any(fg_m))
+                else 0.0
+            )
+            score_diff = float(np.max(np.abs(pjrt_scores - gold_scores)))
 
         print(
             f"[{variant.upper()} | COCO val2017 N={len(img_ids)}] "
             f"JAX GPU FP16 mAP={jax_metrics['mAP'] * 100:.2f}% (AP50={jax_metrics['mAP_50'] * 100:.2f}%) | "
-            f"LiteRT INT8 ({wi8_mb}MB) + 4-bit Text ({txt_g4_mb}MB) mAP={lrt_metrics['mAP'] * 100:.2f}% "
+            f"LiteRT GELU+QD8 ({wi8_mb}MB) + 4-bit Text ({txt_g4_mb}MB) mAP={lrt_metrics['mAP'] * 100:.2f}% "
             f"(AP50={lrt_metrics['mAP_50'] * 100:.2f}%, delta={((lrt_metrics['mAP'] - jax_metrics['mAP']) * 100):+.2f} AP, "
             f"txt_cos={txt_cos:.5f}, {lrt_dt:.1f}s) | "
-            f"C++ Direct PJRT max_diff={max_pjrt_diff:.5f}"
+            f"C++ Direct PJRT fg_box_diff={fg_box_diff:.4f}px score_diff={score_diff:.5f}"
         )
         report["variants"][variant] = {
             "jax_gpu_fp16": jax_metrics,
             "litert_wi8_plus_4bit_text": {
                 **lrt_metrics,
+                "recipe": "approx_gelu + accurate_qd8_afp32",
                 "vision_wi8_size_mb": wi8_mb,
                 "text_wi8_g4_size_mb": txt_g4_mb,
                 "text_min_cosine_sim_80cls": round(txt_cos, 6),
@@ -336,7 +375,9 @@ def main() -> None:
                 "eval_wall_seconds": round(lrt_dt, 2),
             },
             "cpp_direct_pjrt_sm120": {
-                "max_tensor_abs_diff_vs_jax_fp16": round(max_pjrt_diff, 6),
+                "score_max_abs_diff_vs_jax_fp16": round(score_diff, 6),
+                "fg_box_max_abs_diff_px": round(fg_box_diff, 6),
+                "all_anchor_box_max_abs_diff_px": round(max_pjrt_diff, 6),
                 "runner_output": pjrt_stdout.strip(),
             },
         }
