@@ -4,6 +4,7 @@ import json
 import struct
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import flax.nnx as nnx
 import jax
@@ -29,10 +30,17 @@ def test_cpp_tokenizers_exact_parity_vs_rust() -> None:
     assert RUNNER_BIN.is_file(), f"Missing compiled C++ runner at {RUNNER_BIN}"
     q_dir = ROOT / "assets/tokenizers/qwen3-vl"
     x_dir = ROOT / "assets/tokenizers/xlm-roberta-base"
-    q_tok = Tokenizer.from_file(str(q_dir / "tokenizer.json"))
-    x_tok = Tokenizer.from_file(str(x_dir / "tokenizer.json"))
-    x_tok.no_padding()
-    x_tok.no_truncation()
+    q_tok: Any = Tokenizer.from_file(str(q_dir / "tokenizer.json"))
+    if hasattr(q_tok, "compile") and not hasattr(q_tok, "encode"):
+        q_tok = q_tok.compile()
+    x_tok: Any = Tokenizer.from_file(str(x_dir / "tokenizer.json"))
+    if hasattr(x_tok, "no_padding"):
+        x_tok.no_padding()
+        x_tok.no_truncation()
+    else:
+        x_tok.padding = None
+        x_tok.truncation = None
+        x_tok = x_tok.compile()
 
     samples = [
         '<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|>Please detect the "bedside lamp, 2 pillows, and 椅子" in the image<|im_end|>\n<|im_start|>assistant\n<object><object><|im_end|>\n',

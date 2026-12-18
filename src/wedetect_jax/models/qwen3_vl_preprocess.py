@@ -56,14 +56,15 @@ DEFAULT_QWEN3_VL_TOKENIZER_PATH = (
 
 
 @lru_cache(maxsize=4)
-def load_qwen3_vl_tokenizer(tokenizer_path: str | None = None) -> Tokenizer:
+def load_qwen3_vl_tokenizer(tokenizer_path: str | None = None) -> Any:
     """Load the bundled Qwen3-VL Rust BPE tokenizer without ``transformers``."""
     p = Path(tokenizer_path) if tokenizer_path is not None else DEFAULT_QWEN3_VL_TOKENIZER_PATH
     if p.is_dir():
         p = p / "tokenizer.json"
     if not p.is_file():
         raise FileNotFoundError(f"Qwen3-VL tokenizer.json not found at {p}")
-    return Tokenizer.from_file(str(p))
+    tok: Any = Tokenizer.from_file(str(p))
+    return tok.compile() if hasattr(tok, "compile") and not hasattr(tok, "encode") else tok
 
 
 def round_by_factor(number: int | float, factor: int) -> int:

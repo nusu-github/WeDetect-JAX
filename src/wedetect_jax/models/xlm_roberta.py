@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import flax.nnx as nnx
 import jax
@@ -17,12 +18,16 @@ from wedetect_jax.runtime.quantize_int8 import _explicit_safe_gather
 
 
 @lru_cache(maxsize=4)
-def _load_xlmr_tokenizer(tokenizer_dir: str) -> Tokenizer:
+def _load_xlmr_tokenizer(tokenizer_dir: str) -> Any:
     p = Path(tokenizer_dir) / "tokenizer.json"
-    tok = Tokenizer.from_file(str(p))
-    tok.no_padding()
-    tok.no_truncation()
-    return tok
+    tok: Any = Tokenizer.from_file(str(p))
+    if hasattr(tok, "no_padding"):
+        tok.no_padding()
+        tok.no_truncation()
+        return tok
+    tok.padding = None
+    tok.truncation = None
+    return tok.compile()
 
 
 def tokenize_xlmr_prompts(
