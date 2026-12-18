@@ -47,7 +47,7 @@ OBJECT_TOKEN_ID: int = 151669
 EOS_TOKEN_IDS: tuple[int, int] = (IM_END_TOKEN_ID, ENDOFTEXT_TOKEN_ID)
 
 PROPOSAL_BUCKETS: tuple[int, ...] = (64, 100, 128, 256, 300)
-SEQ_BUCKETS: tuple[int, ...] = (512, 1024, 1536, 2048, 3072, 4096, 5120)
+SEQ_BUCKETS: tuple[int, ...] = (512, 768, 1024, 1280, 1536, 2048, 3072, 4096, 5120)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_QWEN3_VL_TOKENIZER_PATH = (

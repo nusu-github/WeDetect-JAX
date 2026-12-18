@@ -22,6 +22,9 @@ _DTYPE_TO_STR = {
     jnp.dtype(jnp.int8): "S8",
     jnp.dtype(jnp.bool_): "BOOL",
     jnp.dtype(jnp.float8_e4m3fn): "F8_E4M3",
+    jnp.dtype(jnp.float8_e8m0fnu): "F8_E8M0",
+    jnp.dtype(jnp.int4): "S4",
+    jnp.dtype(jnp.float4_e2m1fn): "F4_E2M1",
 }
 
 
@@ -49,6 +52,7 @@ def export_nnx_module_for_pjrt(
     model_name: str,
     platform: str = "cuda",
     allow_cudnn_fmha: bool = True,
+    allow_block_scaled_dot: bool = False,
     metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export an NNX module to portable StableHLO VHLO + relocatable Direct PJRT manifest + golden I/O.
@@ -86,14 +90,19 @@ def export_nnx_module_for_pjrt(
     # 1. Export portable StableHLO VHLO bytecode via top-level jax.export.
     # For Turing SM 7.5+ portable exports, pass allow_cudnn_fmha=False so jax.export
     # guarantees zero SM 80+ __cudnn$fmha custom calls in the exported VHLO graph.
-    disabled_checks: tuple[Any, ...] = ()
+    disabled_list: list[Any] = []
     if platform == "cuda" and allow_cudnn_fmha:
-        disabled_checks = (
-            jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaSoftmax"),
-            jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaScaleBiasSoftmax"),
-            jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaSoftmaxDropout"),
-            jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaScaleBiasMaskSoftmax"),
+        disabled_list.extend(
+            [
+                jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaSoftmax"),
+                jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaScaleBiasSoftmax"),
+                jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaSoftmaxDropout"),
+                jexport.DisabledSafetyCheck.custom_call("__cudnn$fmhaScaleBiasMaskSoftmax"),
+            ]
         )
+    if platform == "cuda" and allow_block_scaled_dot:
+        disabled_list.append(jexport.DisabledSafetyCheck.custom_call("__op$block_scaled_dot"))
+    disabled_checks = tuple(disabled_list)
     exported = jexport.export(flat_forward, platforms=(platform,), disabled_checks=disabled_checks)(
         *weight_specs, *input_specs
     )

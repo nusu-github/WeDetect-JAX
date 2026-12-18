@@ -126,6 +126,9 @@ def main() -> None:
     parser.add_argument("--unfreeze-vision", action="store_true")
     parser.add_argument("--use-lora", action="store_true")
     parser.add_argument("--lora-rank", type=int, default=16)
+    parser.add_argument(
+        "--remat", action="store_true", help="Enable nnx.remat gradient checkpointing."
+    )
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--output-dir", type=str, default="work_dirs/wedetect_ref_jax")
@@ -182,8 +185,12 @@ def main() -> None:
                 dtype=jnp.bfloat16,
                 param_dtype=jnp.bfloat16,
                 prune_last_layer=(stage == 3),
+                use_remat=args.remat,
                 rngs=nnx.Rngs(0),
             )
+        if args.remat:
+            model.use_remat = True
+            model.visual.use_remat = True
 
         if args.synthetic_smoke:
             src = _make_synthetic_ref_source(

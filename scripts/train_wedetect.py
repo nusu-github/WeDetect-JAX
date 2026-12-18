@@ -101,6 +101,9 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=1000)
     parser.add_argument("--use-mlp-adapter", action="store_true")
     parser.add_argument("--freeze-text", action="store_true")
+    parser.add_argument(
+        "--remat", action="store_true", help="Enable nnx.remat gradient checkpointing."
+    )
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--output-dir", type=str, default="work_dirs/wedetect_jax")
@@ -159,6 +162,8 @@ def main() -> None:
                     rngs=nnx.Rngs(0),
                 )
             train_pair = WeDetectTrainPair(vision=prop, text=None)
+        if args.remat:
+            train_pair.vision.backbone.use_remat = True
 
         if args.synthetic_smoke:
             syn = _make_synthetic_source(

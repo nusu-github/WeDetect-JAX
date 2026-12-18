@@ -60,12 +60,18 @@ def make_wedetect_train_step(
     mode: WeDetectTrainMode,
     num_classes: int,
     global_batch_size: int,
+    donate_state: bool = True,
 ) -> Callable[[WeDetectTrainPair, nnx.Optimizer, dict[str, jax.Array]], TrainMetrics]:
-    """Build a pure ``@nnx.jit`` training step for any WeDetect training mode."""
+    """Build a pure ``@nnx.jit`` training step for any WeDetect training mode.
+
+    When ``donate_state=True`` (default), ``train_pair`` and ``optimizer`` buffers are donated
+    in-place via ``donate_argnums=(0, 1)``, avoiding duplicate parameter + AdamW moment copies
+    in GPU VRAM during each update step.
+    """
     freeze_flags = get_wedetect_freeze_flags(mode)
     is_open_vocab = mode in ("ov_full", "ov_mask_refine")
 
-    @nnx.jit
+    @nnx.jit(donate_argnums=(0, 1) if donate_state else ())
     def _train_step(
         train_pair: WeDetectTrainPair,
         optimizer: nnx.Optimizer,

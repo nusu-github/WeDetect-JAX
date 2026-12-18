@@ -28,6 +28,7 @@ import numpy as np
 import qwix
 from jax import export as jexport
 
+from wedetect_jax.models.convnext import set_convnext_approx_gelu
 from wedetect_jax.models.wedetect import WeDetectProposalTower, WeDetectVisionTower
 from wedetect_jax.models.xlm_roberta import XLMRobertaTextTower, create_roberta_position_ids
 from wedetect_jax.postprocess import static_padded_nms
@@ -184,6 +185,7 @@ def export_text_tower_to_litert(
     seq_len: int = 16,
     embed_bits: Literal[4, 8, 32] = 8,
     quantize_fc: bool = True,
+    approx_gelu: bool = True,
 ) -> Path:
     """Export ``XLMRobertaTextTower`` with 4-bit or 8-bit ``GATHER`` vocabulary compression.
 
@@ -191,6 +193,10 @@ def export_text_tower_to_litert(
     ``192 MB`` (8-bit) or ``96 MB`` (4-bit nibble-packed) while preserving ``cos > 0.999``.
     """
     out_path = Path(out_tflite_path)
+    orig_approx = [lyr.approx_gelu for lyr in text_model.layers]
+    if approx_gelu:
+        for lyr in text_model.layers:
+            lyr.approx_gelu = True
     w_emb = text_model.embeddings.word_embeddings.embedding[...].astype(jnp.float32)
 
     if embed_bits == 32:
@@ -251,13 +257,17 @@ def export_text_tower_to_litert(
         ("input_ids", jax.ShapeDtypeStruct((num_prompts, seq_len), jnp.int32)),
         ("attention_mask", jax.ShapeDtypeStruct((num_prompts, seq_len), jnp.int32)),
     ]
-    if not quantize_fc:
-        return export_jax_fn_to_litert(fn, specs, ["txt_feats"], out_path)
+    try:
+        if not quantize_fc:
+            return export_jax_fn_to_litert(fn, specs, ["txt_feats"], out_path)
 
-    with tempfile.TemporaryDirectory() as td:
-        tmp_fp32 = Path(td) / "text_tmp.tflite"
-        export_jax_fn_to_litert(fn, specs, ["txt_feats"], tmp_fp32)
-        return quantize_litert_model(tmp_fp32, out_path, recipe_name="text_fc_dyn_wi8")
+        with tempfile.TemporaryDirectory() as td:
+            tmp_fp32 = Path(td) / "text_tmp.tflite"
+            export_jax_fn_to_litert(fn, specs, ["txt_feats"], tmp_fp32)
+            return quantize_litert_model(tmp_fp32, out_path, recipe_name="text_fc_dyn_wi8")
+    finally:
+        for lyr, prev in zip(text_model.layers, orig_approx, strict=True):
+            lyr.approx_gelu = prev
 
 
 def export_vision_with_nms_to_litert(
@@ -269,10 +279,13 @@ def export_vision_with_nms_to_litert(
     iou_thr: float = 0.7,
     pre_nms_topk: int = 1024,
     max_dets: int = 100,
-    quantize_recipe: str | None = "accurate_wi8_afp32",
+    quantize_recipe: str | None = "accurate_qd8_afp32",
+    approx_gelu: bool = True,
 ) -> Path:
     """Export an end-to-end ``.tflite`` with in-graph ``static_padded_nms`` (zero host NMS)."""
     img_size = vision_model.cfg.img_size
+    if approx_gelu:
+        set_convnext_approx_gelu(vision_model, True)
 
     if isinstance(vision_model, WeDetectVisionTower):
 

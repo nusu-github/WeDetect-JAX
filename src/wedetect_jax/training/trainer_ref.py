@@ -24,10 +24,15 @@ def make_ref_train_step(
     stage: Literal[1, 2, 3],
     grid_hm: int,
     grid_wm: int,
+    donate_state: bool = True,
 ) -> Callable[[WeDetectRefModel, nnx.Optimizer, dict[str, jax.Array]], TrainMetrics]:
-    """Build a pure ``@nnx.jit`` SFT training step for ``WeDetect-Ref`` Stage 1, 2, or 3."""
+    """Build a pure ``@nnx.jit`` SFT training step for ``WeDetect-Ref`` Stage 1, 2, or 3.
 
-    @nnx.jit
+    When ``donate_state=True`` (default), ``model`` and ``optimizer`` buffers are donated
+    in-place via ``donate_argnums=(0, 1)``, cutting training peak VRAM significantly.
+    """
+
+    @nnx.jit(donate_argnums=(0, 1) if donate_state else ())
     def _train_step(
         model: WeDetectRefModel,
         optimizer: nnx.Optimizer,

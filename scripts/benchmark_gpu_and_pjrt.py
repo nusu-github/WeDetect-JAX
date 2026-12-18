@@ -32,11 +32,18 @@ from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs
 from wedetect_jax.models.xlm_roberta import tokenize_xlmr_prompts
 from wedetect_jax.postprocess import extract_uni_proposals, letterbox_pil, rescale_bboxes
 from wedetect_jax.runtime.gpu_infer import (
-    apply_qwix_fp8_ptq,
     benchmark_jax_fn,
     enable_xla_persistent_cache,
 )
-from wedetect_jax.runtime.quantize_int8 import DEFAULT_REF_QUANT_REGEX, quantize_linears_int8
+from wedetect_jax.runtime.quantize_int8 import (
+    FULL_REF_QUANT_REGEX,
+    quantize_embed,
+    quantize_linears_fp8,
+    quantize_linears_int4,
+    quantize_linears_int8,
+    quantize_linears_mxfp8,
+    quantize_linears_nvfp4,
+)
 from wedetect_jax.weights.convert_ref import load_ref_safetensors
 from wedetect_jax.weights.convert_wedetect import (
     load_proposal_safetensors,
@@ -106,6 +113,7 @@ def _export_and_run_pjrt(
     output_names: list[str],
     model_name: str,
     allow_cudnn_fmha: bool,
+    allow_block_scaled_dot: bool = False,
     metadata: dict[str, Any] | None = None,
     warmup: int = 3,
     iters: int = 20,
@@ -120,6 +128,7 @@ def _export_and_run_pjrt(
         out_dir=exp_dir,
         model_name=model_name,
         allow_cudnn_fmha=allow_cudnn_fmha,
+        allow_block_scaled_dot=allow_block_scaled_dot,
         metadata=metadata,
     )
     aot_file = exp_dir / f"{model_name}_sm120.pjrt"
@@ -152,7 +161,7 @@ def _export_and_run_pjrt(
             "aot_mb": round(aot_file.stat().st_size / 1e6, 2),
             "vhlo_mb": round(exp_info["vhlo"].stat().st_size / 1e6, 2),
             "weights_mb": round(sf_path.stat().st_size / 1e6, 1),
-            "vhlo_turing_sm75_portable": not allow_cudnn_fmha,
+            "vhlo_turing_sm75_portable": (not allow_cudnn_fmha) and (not allow_block_scaled_dot),
         },
     }
 
@@ -351,12 +360,13 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     assert proposals_for_ref is not None
     query = "床头灯"
+    seq_bucket = 1280
     prep = prepare_ref_inputs(
         demo_path,
         proposals_for_ref,
         query,
         pad_proposals_to=100,
-        pad_seq_to=2048,
+        pad_seq_to=seq_bucket,
     )
     grid_hm = int(prep["grid_hm"])
     grid_wm = int(prep["grid_wm"])
@@ -416,6 +426,7 @@ def main() -> None:
     rt_bf16 = tuple(a for _, a in inputs_bf16)
 
     ref2b_fp8_export: dict[str, Any] = {}
+    ref2b_nvfp4_export: dict[str, Any] = {}
     for var in ["2b", "4b"]:
         src_sf = CKPT_REF / f"wedetect_ref_{var}_jax_bf16.safetensors"
 
@@ -426,6 +437,7 @@ def main() -> None:
             attn_impl="cudnn",
             fused_proj=True,
             prune_last_layer=True,
+            roi_sampling_ratio=2,
         )
         m_bf16, out_ref_bf16 = benchmark_jax_fn(
             lambda *a, m=ref_bf16: _ref_call_mod(m, *a),
@@ -436,32 +448,21 @@ def main() -> None:
         ref_np = np.asarray(out_ref_bf16)
         ref_top1 = int(np.argmax(ref_np))
 
-        # (A) SM 8.9+ / Blackwell Qwix FP8 + cuDNN FlashAttention
-        ref_fp8 = apply_qwix_fp8_ptq(
-            ref_bf16,
-            rt_bf16[:10],
-            sample_kwargs={
-                "grid_hm": grid_hm,
-                "grid_wm": grid_wm,
-                "attention_mask": rt_bf16[10],
-                "proposal_valid_mask": rt_bf16[11],
-            },
-            module_path_regex=DEFAULT_REF_QUANT_REGEX,
-            weight_qtype="float8_e4m3fn",
-            act_qtype="float8_e4m3fn",
-        )
+        # (A) SM 8.9+ / Blackwell Fast 2D FP8 (FULL regex + INT8 embed) + cuDNN FlashAttention
+        quantize_linears_fp8(ref_bf16, FULL_REF_QUANT_REGEX, out_dtype=jnp.bfloat16)
+        quantize_embed(ref_bf16, "embed_tokens", bits=8, out_dtype=jnp.bfloat16)
         m_fp8, out_fp8 = benchmark_jax_fn(
-            lambda *a, m=ref_fp8: _ref_call_mod(m, *a),
+            lambda *a, m=ref_bf16: _ref_call_mod(m, *a),
             rt_bf16,
             warmup=3,
             iters=20,
         )
         o_fp8 = np.asarray(out_fp8)
         fp8_sf = _save_module_safetensors(
-            ref_fp8, CKPT_REF / f"wedetect_ref_{var}_jax_fused_fp8.safetensors"
+            ref_bf16, CKPT_REF / f"wedetect_ref_{var}_jax_fused_fp8.safetensors"
         )
         pjrt_fp8 = _export_and_run_pjrt(
-            ref_fp8,
+            ref_bf16,
             _ref_call_mod,
             sf_path=fp8_sf,
             sample_inputs=inputs_bf16,
@@ -474,56 +475,146 @@ def main() -> None:
         )
         if var == "2b":
             ref2b_fp8_export = pjrt_fp8
-        del ref_fp8, ref_bf16
+        del ref_bf16
 
-        # (B) Turing SM 7.5+ Portable FP16 VHLO (Q-chunked ViT, zero __cudnn$fmha custom calls)
-        ref_port_fp16 = load_ref_safetensors(
+        # (B) Blackwell SM 10.0/12.0 Native MXFP8 (FULL regex + INT8 embed) + cuDNN
+        ref_mxfp8 = load_ref_safetensors(
+            var,
+            src_sf,
+            dtype=jnp.bfloat16,
+            attn_impl="cudnn",
+            fused_proj=True,
+            prune_last_layer=True,
+            roi_sampling_ratio=2,
+        )
+        quantize_linears_mxfp8(ref_mxfp8, FULL_REF_QUANT_REGEX, out_dtype=jnp.bfloat16)
+        quantize_embed(ref_mxfp8, "embed_tokens", bits=8, out_dtype=jnp.bfloat16)
+        m_mxfp8, out_mxfp8 = benchmark_jax_fn(
+            lambda *a, m=ref_mxfp8: _ref_call_mod(m, *a),
+            rt_bf16,
+            warmup=3,
+            iters=20,
+        )
+        o_mxfp8 = np.asarray(out_mxfp8)
+        mxfp8_sf = _save_module_safetensors(
+            ref_mxfp8, CKPT_REF / f"wedetect_ref_{var}_jax_fused_mxfp8.safetensors"
+        )
+        pjrt_mxfp8 = _export_and_run_pjrt(
+            ref_mxfp8,
+            _ref_call_mod,
+            sf_path=mxfp8_sf,
+            sample_inputs=inputs_bf16,
+            output_names=["scores"],
+            model_name=f"wedetect_ref_{var}_fused_mxfp8_cudnn",
+            allow_cudnn_fmha=True,
+            allow_block_scaled_dot=True,
+            metadata=ref_meta,
+            warmup=3,
+            iters=20,
+        )
+        del ref_mxfp8
+
+        # (C) Blackwell SM 10.0/12.0 Native NVFP4 (FULL regex + INT4 embed) + cuDNN
+        ref_nvfp4 = load_ref_safetensors(
+            var,
+            src_sf,
+            dtype=jnp.bfloat16,
+            attn_impl="cudnn",
+            fused_proj=True,
+            prune_last_layer=True,
+            roi_sampling_ratio=2,
+        )
+        quantize_linears_nvfp4(ref_nvfp4, FULL_REF_QUANT_REGEX, out_dtype=jnp.bfloat16)
+        quantize_embed(ref_nvfp4, "embed_tokens", bits=4, out_dtype=jnp.bfloat16)
+        m_nvfp4, out_nvfp4 = benchmark_jax_fn(
+            lambda *a, m=ref_nvfp4: _ref_call_mod(m, *a),
+            rt_bf16,
+            warmup=3,
+            iters=20,
+        )
+        o_nvfp4 = np.asarray(out_nvfp4)
+        nvfp4_sf = _save_module_safetensors(
+            ref_nvfp4, CKPT_REF / f"wedetect_ref_{var}_jax_fused_nvfp4.safetensors"
+        )
+        pjrt_nvfp4 = _export_and_run_pjrt(
+            ref_nvfp4,
+            _ref_call_mod,
+            sf_path=nvfp4_sf,
+            sample_inputs=inputs_bf16,
+            output_names=["scores"],
+            model_name=f"wedetect_ref_{var}_fused_nvfp4_cudnn",
+            allow_cudnn_fmha=True,
+            allow_block_scaled_dot=True,
+            metadata=ref_meta,
+            warmup=3,
+            iters=20,
+        )
+        if var == "2b":
+            ref2b_nvfp4_export = pjrt_nvfp4
+        del ref_nvfp4
+
+        # (D) Turing SM 7.5+ Portable W4A16 INT4 (FULL regex + INT4 embed, 1D Q-chunked ViT & LLM)
+        ref_port_w4 = load_ref_safetensors(
             var,
             src_sf,
             dtype=jnp.float16,
             attn_impl="turing_chunked",
             fused_proj=True,
             prune_last_layer=True,
+            roi_sampling_ratio=2,
         )
-        m_tf16, out_tf16 = benchmark_jax_fn(
-            lambda *a, m=ref_port_fp16: _ref_call_mod(m, *a),
+        quantize_linears_int4(
+            ref_port_w4, FULL_REF_QUANT_REGEX, group_size=128, out_dtype=jnp.float16
+        )
+        quantize_embed(ref_port_w4, "embed_tokens", bits=4, out_dtype=jnp.float16)
+        m_tw4, out_tw4 = benchmark_jax_fn(
+            lambda *a, m=ref_port_w4: _ref_call_mod(m, *a),
             rt_f16,
             warmup=3,
             iters=20,
         )
-        o_tf16 = np.asarray(out_tf16)
-        tf16_sf = _save_module_safetensors(
-            ref_port_fp16, CKPT_REF / f"wedetect_ref_{var}_jax_fused_fp16.safetensors"
+        o_tw4 = np.asarray(out_tw4)
+        w4_sf = _save_module_safetensors(
+            ref_port_w4, CKPT_REF / f"wedetect_ref_{var}_jax_fused_w4a16_fp16.safetensors"
         )
-        pjrt_tf16 = _export_and_run_pjrt(
-            ref_port_fp16,
+        pjrt_tw4 = _export_and_run_pjrt(
+            ref_port_w4,
             _ref_call_mod,
-            sf_path=tf16_sf,
+            sf_path=w4_sf,
             sample_inputs=inputs_f16,
             output_names=["scores"],
-            model_name=f"wedetect_ref_{var}_portable_fp16",
+            model_name=f"wedetect_ref_{var}_portable_w4a16",
             allow_cudnn_fmha=False,
             metadata=ref_meta,
             warmup=3,
             iters=20,
         )
+        del ref_port_w4
 
-        # (C) Turing SM 7.5+ Portable W8A8 INT8 VHLO
-        quantize_linears_int8(
-            ref_port_fp16, DEFAULT_REF_QUANT_REGEX, mode="w8a8", out_dtype=jnp.float16
+        # (E) Turing SM 7.5+ Portable W8A8 INT8 (FULL regex + INT8 embed, 1D Q-chunked ViT & LLM)
+        ref_port_w8 = load_ref_safetensors(
+            var,
+            src_sf,
+            dtype=jnp.float16,
+            attn_impl="turing_chunked",
+            fused_proj=True,
+            prune_last_layer=True,
+            roi_sampling_ratio=2,
         )
+        quantize_linears_int8(ref_port_w8, FULL_REF_QUANT_REGEX, mode="w8a8", out_dtype=jnp.float16)
+        quantize_embed(ref_port_w8, "embed_tokens", bits=8, out_dtype=jnp.float16)
         m_tw8, out_tw8 = benchmark_jax_fn(
-            lambda *a, m=ref_port_fp16: _ref_call_mod(m, *a),
+            lambda *a, m=ref_port_w8: _ref_call_mod(m, *a),
             rt_f16,
             warmup=3,
             iters=20,
         )
         o_tw8 = np.asarray(out_tw8)
         w8_sf = _save_module_safetensors(
-            ref_port_fp16, CKPT_REF / f"wedetect_ref_{var}_jax_fused_w8a8_fp16.safetensors"
+            ref_port_w8, CKPT_REF / f"wedetect_ref_{var}_jax_fused_w8a8_fp16.safetensors"
         )
         pjrt_tw8 = _export_and_run_pjrt(
-            ref_port_fp16,
+            ref_port_w8,
             _ref_call_mod,
             sf_path=w8_sf,
             sample_inputs=inputs_f16,
@@ -534,9 +625,9 @@ def main() -> None:
             warmup=3,
             iters=20,
         )
-        del ref_port_fp16
+        del ref_port_w8
 
-        # (D) SM 8.0+ W8A8 INT8 + cuDNN FlashAttention (reusing w8_sf!)
+        # (F) SM 8.0+ W8A8 INT8 + cuDNN FlashAttention (reusing w8_sf!)
         ref_cudnn_w8 = load_ref_safetensors(
             var,
             w8_sf,
@@ -544,6 +635,7 @@ def main() -> None:
             attn_impl="cudnn",
             fused_proj=True,
             prune_last_layer=True,
+            roi_sampling_ratio=2,
         )
         m_cw8, out_cw8 = benchmark_jax_fn(
             lambda *a, m=ref_cudnn_w8: _ref_call_mod(m, *a),
@@ -578,12 +670,12 @@ def main() -> None:
 
         results["models"][f"wedetect_ref_{var}"] = {
             "proposal_bucket": 100,
-            "seq_bucket": 2048,
+            "seq_bucket": seq_bucket,
             "grid_hm_wm": [grid_hm, grid_wm],
             "jax_fused_bf16_cudnn": m_bf16,
-            "portable_sm75_fp16": {
-                "jax": {**m_tf16, **_acc(o_tf16)},
-                "pjrt_cpp_sm120_aot": pjrt_tf16["aot_sm120"],
+            "portable_sm75_w4a16": {
+                "jax": {**m_tw4, **_acc(o_tw4)},
+                "pjrt_cpp_sm120_aot": pjrt_tw4["aot_sm120"],
             },
             "portable_sm75_w8a8": {
                 "jax": {**m_tw8, **_acc(o_tw8)},
@@ -597,13 +689,22 @@ def main() -> None:
                 "jax": {**m_fp8, **_acc(o_fp8)},
                 "pjrt_cpp_sm120_aot": pjrt_fp8["aot_sm120"],
             },
+            "sm100_cudnn_mxfp8": {
+                "jax": {**m_mxfp8, **_acc(o_mxfp8)},
+                "pjrt_cpp_sm120_aot": pjrt_mxfp8["aot_sm120"],
+            },
+            "sm100_cudnn_nvfp4": {
+                "jax": {**m_nvfp4, **_acc(o_nvfp4)},
+                "pjrt_cpp_sm120_aot": pjrt_nvfp4["aot_sm120"],
+            },
         }
         print(
-            f"[BENCH] Ref-{var.upper()} (static bucket R=100, S=2048) | "
-            f"Portable-FP16={pjrt_tf16['aot_sm120']['p50_ms']:.2f}ms | "
-            f"Portable-W8A8={pjrt_tw8['aot_sm120']['p50_ms']:.2f}ms | "
-            f"cuDNN-W8A8={pjrt_cw8['aot_sm120']['p50_ms']:.2f}ms | "
-            f"cuDNN-FP8={pjrt_fp8['aot_sm120']['p50_ms']:.2f}ms ({pjrt_fp8['aot_sm120']['FPS']:.1f} FPS)"
+            f"[BENCH] Ref-{var.upper()} (static bucket R=100, S={seq_bucket}) | "
+            f"Portable-W4={pjrt_tw4['aot_sm120']['p50_ms']:.2f}ms ({pjrt_tw4['aot_sm120']['weights_mb']:.0f}MB) | "
+            f"Portable-W8={pjrt_tw8['aot_sm120']['p50_ms']:.2f}ms | "
+            f"FP8={pjrt_fp8['aot_sm120']['p50_ms']:.2f}ms | "
+            f"MXFP8={pjrt_mxfp8['aot_sm120']['p50_ms']:.2f}ms | "
+            f"NVFP4={pjrt_nvfp4['aot_sm120']['p50_ms']:.2f}ms ({pjrt_nvfp4['aot_sm120']['FPS']:.1f} FPS, {pjrt_nvfp4['aot_sm120']['weights_mb']:.0f}MB)"
         )
 
     # ------------------------------------------------------------------ #
@@ -682,16 +783,44 @@ def main() -> None:
             ],
         ).splitlines()[-1]
     )
+    cpp_ref_nvfp4_json = json.loads(
+        run_pjrt_cpp_pipeline(
+            RUNNER_BIN,
+            PLUGIN_SO,
+            "ref",
+            [
+                "--image",
+                str(demo_path),
+                "--query",
+                "床头灯",
+                "--uni-manifest",
+                str(base_uni_export["manifest"]),
+                "--uni-aot",
+                str(base_uni_export["aot_path"]),
+                "--ref-manifest",
+                str(ref2b_nvfp4_export["manifest"]),
+                "--ref-aot",
+                str(ref2b_nvfp4_export["aot_path"]),
+                "--tokenizer-dir",
+                str(ROOT / "assets/tokenizers/qwen3-vl"),
+                "--score-thr",
+                "0.3",
+            ],
+        ).splitlines()[-1]
+    )
     results["cpp_e2e_pipelines"] = {
         "wedetect_base_ov": cpp_wd_json,
         "wedetect_base_anything": cpp_any_json,
         "wedetect_ref_2b_fp8_2stage": cpp_ref_json,
+        "wedetect_ref_2b_nvfp4_2stage": cpp_ref_nvfp4_json,
     }
     print(
         f"[C++ E2E] wedetect={len(cpp_wd_json['detections'])} dets ({cpp_wd_json['e2e_ms']:.1f}ms) | "
         f"anything={len(cpp_any_json['detections'])} dets ({cpp_any_json['e2e_ms']:.1f}ms) | "
-        f"ref_2stage={len(cpp_ref_json['detections'])} dets "
-        f"(uni={cpp_ref_json['uni_gpu_ms']:.2f}ms + ref={cpp_ref_json['ref_gpu_ms']:.2f}ms)"
+        f"ref_fp8={len(cpp_ref_json['detections'])} dets "
+        f"(uni={cpp_ref_json['uni_gpu_ms']:.2f}ms + ref={cpp_ref_json['ref_gpu_ms']:.2f}ms) | "
+        f"ref_nvfp4={len(cpp_ref_nvfp4_json['detections'])} dets "
+        f"(uni={cpp_ref_nvfp4_json['uni_gpu_ms']:.2f}ms + ref={cpp_ref_nvfp4_json['ref_gpu_ms']:.2f}ms)"
     )
 
     out_json = EXPORT_DIR / "benchmarks_gpu_pjrt.json"

@@ -197,6 +197,7 @@ class XLMRobertaLayer(nnx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
+        self.approx_gelu = False
 
     def __call__(self, x: jax.Array, attention_bias: jax.Array) -> jax.Array:
         b, s, d = x.shape
@@ -213,7 +214,9 @@ class XLMRobertaLayer(nnx.Module):
         context = jnp.einsum("bhst,bthd->bshd", attn_probs, v).reshape(b, s, d)
 
         hidden = self.attn_ln(self.attn_out(context) + x)
-        ffn = self.output_dense(jax.nn.gelu(self.intermediate(hidden), approximate=False))
+        ffn = self.output_dense(
+            jax.nn.gelu(self.intermediate(hidden), approximate=self.approx_gelu)
+        )
         return self.output_ln(ffn + hidden)
 
 

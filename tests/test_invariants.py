@@ -18,6 +18,7 @@ from wedetect_jax.config import (
     WeDetectConfig,
     XLMRobertaConfig,
 )
+from wedetect_jax.models.convnext import ConvNeXtBackbone, set_convnext_approx_gelu
 from wedetect_jax.models.qwen3_vl_preprocess import (
     compute_mrope_position_ids,
     patchify_video_np,
@@ -30,6 +31,7 @@ from wedetect_jax.models.qwen3_vl_ref import (
     compute_mrope_position_ids_single,
     gen_sineembed_for_position,
     q_chunked_bidirectional_attention,
+    q_chunked_causal_gqa_attention,
 )
 from wedetect_jax.models.roi_align import roi_align_nhwc
 from wedetect_jax.models.wedetect import WeDetectVisionTower
@@ -43,7 +45,15 @@ from wedetect_jax.postprocess import (
 from wedetect_jax.runtime.gpu_infer import apply_qwix_fp8_ptq
 from wedetect_jax.runtime.quantize_int8 import (
     DEFAULT_REF_QUANT_REGEX,
+    FULL_REF_QUANT_REGEX,
+    FP8Linear,
+    Int4Linear,
+    MXFP8Linear,
+    NVFP4Linear,
+    QuantizedEmbed,
     QuantizedLinear,
+    quantize_embed,
+    quantize_linears_int4,
     quantize_linears_int8,
 )
 from wedetect_jax.weights.convert_ref import load_ref_safetensors
@@ -731,3 +741,120 @@ def test_quantized_linear_int8_fp16_invariants() -> None:
         chex.assert_tree_all_finite(y_q)
         rel_err = float(jnp.linalg.norm(y_q.astype(jnp.float32) - y_ref) / jnp.linalg.norm(y_ref))
         assert rel_err < 0.05, f"{mode} relative error too high: {rel_err}"
+
+
+def test_int4_mxfp8_nvfp4_fp8_and_quantized_embed_invariants() -> None:
+    """Verify Int4Linear, MXFP8Linear, NVFP4Linear, FP8Linear, and QuantizedEmbed accuracy & storage."""
+    lin = nnx.Linear(
+        128, 256, use_bias=True, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=nnx.Rngs(1)
+    )
+    x = jax.random.normal(jax.random.key(11), (2, 16, 128), dtype=jnp.bfloat16) * 0.5
+    y_ref = lin(x).astype(jnp.float32)
+
+    fp8 = FP8Linear.from_linear(lin, out_dtype=jnp.bfloat16)
+    y_fp8 = fp8(x).astype(jnp.float32)
+    assert float(jnp.linalg.norm(y_fp8 - y_ref) / jnp.linalg.norm(y_ref)) < 0.06
+
+    i4 = Int4Linear.from_linear(lin, group_size=64, out_dtype=jnp.bfloat16)
+    assert i4.w_q4_u8[...].dtype == jnp.uint8 and i4.w_q4_u8[...].shape == (128, 128)
+    y_i4 = i4(x).astype(jnp.float32)
+    assert float(jnp.linalg.norm(y_i4 - y_ref) / jnp.linalg.norm(y_ref)) < 0.14
+
+    mx8 = MXFP8Linear.from_linear(lin, out_dtype=jnp.bfloat16)
+    assert mx8.w_mxfp8[...].dtype == jnp.float8_e4m3fn
+    assert mx8.w_e8m0_u8[...].dtype == jnp.uint8
+    y_mx8 = mx8(x).astype(jnp.float32)
+    assert float(jnp.linalg.norm(y_mx8 - y_ref) / jnp.linalg.norm(y_ref)) < 0.06
+
+    nv4 = NVFP4Linear.from_linear(lin, out_dtype=jnp.bfloat16)
+    assert nv4.w_fp4_u8[...].dtype == jnp.uint8 and nv4.w_fp4_u8[...].shape == (256, 64)
+    y_nv4 = nv4(x).astype(jnp.float32)
+    assert float(jnp.linalg.norm(y_nv4 - y_ref) / jnp.linalg.norm(y_ref)) < 0.18
+
+    emb = nnx.Embed(64, 32, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=nnx.Rngs(2))
+    ids = jnp.array([[0, 5, 17, 63]], dtype=jnp.int32)
+    e_ref = emb(ids).astype(jnp.float32)
+    q_hidden = jax.random.normal(jax.random.key(12), (1, 4, 32), dtype=jnp.bfloat16)
+    logits_ref = jnp.einsum(
+        "...d,vd->...v", q_hidden.astype(jnp.float32), emb.embedding[...].astype(jnp.float32)
+    )
+    for bits, tol in ((8, 0.03), (4, 0.16)):
+        qe = QuantizedEmbed.from_embed(emb, bits=bits, out_dtype=jnp.bfloat16)
+        e_q = qe(ids).astype(jnp.float32)
+        assert float(jnp.linalg.norm(e_q - e_ref) / jnp.linalg.norm(e_ref)) < tol
+        logits_q = qe.attend(q_hidden)
+        assert float(jnp.linalg.norm(logits_q - logits_ref) / jnp.linalg.norm(logits_ref)) < tol
+
+
+def test_q_chunked_causal_gqa_attention_invariants() -> None:
+    """Verify 1D Q-chunked causal GQA attention matches XLA dense attention with zero NaNs on padding."""
+    k0, k1, k2 = jax.random.split(jax.random.key(31), 3)
+    s, valid_len = 80, 55
+    q = jax.random.normal(k0, (1, s, 8, 32), dtype=jnp.float32) * 0.5
+    k = jax.random.normal(k1, (1, s, 2, 32), dtype=jnp.float32) * 0.5
+    v = jax.random.normal(k2, (1, s, 2, 32), dtype=jnp.float32) * 0.5
+    am = (jnp.arange(s, dtype=jnp.int32) < valid_len)[None, :].astype(jnp.int32)
+    sl = jnp.sum(am, axis=-1)
+
+    ref = jax.nn.dot_product_attention(
+        q,
+        k,
+        v,
+        is_causal=True,
+        query_seq_lengths=sl,
+        key_value_seq_lengths=sl,
+        implementation="xla",
+    )
+    got = q_chunked_causal_gqa_attention(q, k, v, attention_mask=am, chunk_size=32)
+    chex.assert_tree_all_finite(got)
+    chex.assert_trees_all_close(got[:, :valid_len], ref[:, :valid_len], atol=1e-4, rtol=1e-4)
+
+
+def test_convnext_approx_gelu_and_remat_invariants() -> None:
+    """Verify set_convnext_approx_gelu toggle and nnx.remat exact gradient parity."""
+    cfg = WeDetectConfig(
+        variant="tiny-test",
+        depths=(1, 1, 1, 1),
+        dims=(16, 32, 64, 128),
+        neck_scale_factor=1.0,
+        neck_num_repeats=(1, 1, 1, 1),
+        head_in_channels=(32, 64, 128),
+        img_size=64,
+    )
+    bb_plain = ConvNeXtBackbone(cfg, fused_gamma=True, use_remat=False, rngs=nnx.Rngs(0))
+    bb_remat = ConvNeXtBackbone(cfg, fused_gamma=True, use_remat=True, rngs=nnx.Rngs(0))
+    x = jax.random.normal(jax.random.key(41), (1, 64, 64, 3), dtype=jnp.float32)
+
+    l_plain, g_plain = nnx.value_and_grad(lambda m: jnp.mean(m(x)[-1] ** 2))(bb_plain)
+    l_remat, g_remat = nnx.value_and_grad(lambda m: jnp.mean(m(x)[-1] ** 2))(bb_remat)
+    chex.assert_trees_all_close(l_plain, l_remat, atol=1e-5, rtol=1e-5)
+    chex.assert_trees_all_close(nnx.state(g_plain), nnx.state(g_remat), atol=1e-4, rtol=1e-4)
+
+    n_toggled = set_convnext_approx_gelu(bb_plain, True)
+    assert n_toggled == 4
+    y_approx = bb_plain(x)[-1]
+    chex.assert_tree_all_finite(y_approx)
+
+
+def test_ref_int4_and_quantized_embed_safetensors_roundtrip(tmp_path: Path) -> None:
+    """Verify Int4Linear + QuantizedEmbed checkpoints save and reload transparently."""
+    cfg = _make_tiny_ref_cfg()
+    model = WeDetectRefModel(
+        cfg, dtype=jnp.float32, param_dtype=jnp.float32, fused_proj=True, rngs=nnx.Rngs(0)
+    )
+    n_q = quantize_linears_int4(model, FULL_REF_QUANT_REGEX, group_size=16, out_dtype=jnp.float32)
+    assert n_q > 0
+    quantize_embed(model, "embed_tokens", bits=4, out_dtype=jnp.float32)
+
+    sf_path = tmp_path / "tiny_ref_w4.safetensors"
+    flat = {
+        ".".join(str(p) for p in path): jnp.asarray(leaf)
+        for path, leaf in nnx.to_flat_state(nnx.state(model))
+    }
+    save_flax_file(flat, str(sf_path))
+
+    reloaded = load_ref_safetensors(cfg, sf_path, dtype=jnp.float32, attn_impl="turing_chunked")
+    assert isinstance(reloaded.embed_tokens, QuantizedEmbed)
+    assert isinstance(reloaded.layers[0].qkv_proj, Int4Linear)
+    ids = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
+    chex.assert_trees_all_close(model.embed_tokens(ids), reloaded.embed_tokens(ids), atol=1e-6)

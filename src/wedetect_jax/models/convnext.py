@@ -16,6 +16,7 @@ class ConvNeXtBlock(nnx.Module):
         dim: int,
         layer_scale_init_value: float = 1e-6,
         fused_gamma: bool = False,
+        approx_gelu: bool = False,
         dtype: DTypeLike = jnp.float32,
         param_dtype: DTypeLike = jnp.float32,
         *,
@@ -43,6 +44,7 @@ class ConvNeXtBlock(nnx.Module):
         self.pwconv1 = nnx.Linear(dim, 4 * dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
         self.pwconv2 = nnx.Linear(4 * dim, dim, dtype=dtype, param_dtype=param_dtype, rngs=rngs)
         self.fused_gamma = fused_gamma
+        self.approx_gelu = approx_gelu
         self.gamma = (
             None
             if fused_gamma
@@ -54,11 +56,37 @@ class ConvNeXtBlock(nnx.Module):
         x = self.dwconv(x)
         x = self.norm(x)
         x = self.pwconv1(x)
-        x = jax.nn.gelu(x, approximate=False)
+        # Note: approx_gelu=True lowers to a single native TFLite `GELU` op in LiteRT
+        # (vs 47 ops + 2 XNNPACK delegate splits for `erf`), giving ~2x CPU speedup & -40% RAM.
+        x = jax.nn.gelu(x, approximate=self.approx_gelu)
         x = self.pwconv2(x)
         if self.gamma is not None:
             x = x * self.gamma[...].astype(x.dtype)
         return identity + x
+
+
+def set_convnext_approx_gelu(module: nnx.Module, enabled: bool = True) -> int:
+    """Toggle ``approx_gelu`` on all ``ConvNeXtBlock`` submodules in-place (e.g. for LiteRT)."""
+    count = 0
+
+    def _walk(obj: nnx.Module | nnx.List) -> None:
+        nonlocal count
+        if isinstance(obj, ConvNeXtBlock):
+            obj.approx_gelu = enabled
+            count += 1
+            return
+        if isinstance(obj, nnx.List):
+            for item in obj:
+                if isinstance(item, (nnx.Module, nnx.List)):
+                    _walk(item)
+            return
+        if isinstance(obj, nnx.Module):
+            for attr, child in vars(obj).items():
+                if not attr.startswith("_") and isinstance(child, (nnx.Module, nnx.List)):
+                    _walk(child)
+
+    _walk(module)
+    return count
 
 
 class ConvNeXtBackbone(nnx.Module):
@@ -68,11 +96,13 @@ class ConvNeXtBackbone(nnx.Module):
         self,
         cfg: WeDetectConfig,
         fused_gamma: bool = False,
+        use_remat: bool = False,
         dtype: DTypeLike = jnp.float32,
         param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
+        self.use_remat = use_remat
         depths = cfg.depths
         dims = cfg.dims
 
@@ -154,13 +184,13 @@ class ConvNeXtBackbone(nnx.Module):
         outputs = []
         x = self.stem_norm(self.stem_conv(x))
         for block in self.stages[0]:
-            x = block(x)
+            x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if self.use_remat else block(x)
         outputs.append(x)
 
         for i in range(3):
             x = self.downsample_convs[i](self.downsample_norms[i](x))
             for block in self.stages[i + 1]:
-                x = block(x)
+                x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if self.use_remat else block(x)
             outputs.append(x)
 
         return (outputs[0], outputs[1], outputs[2], outputs[3])

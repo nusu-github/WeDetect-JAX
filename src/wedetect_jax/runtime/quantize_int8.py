@@ -1,28 +1,48 @@
-"""Pure Flax NNX INT8 (W8A8 / W8A16) & FP8 (E4M3FN) quantization for Turing through Blackwell GPUs.
+"""Pure Flax NNX inference quantization for Turing (SM 7.5) through Blackwell (SM 12.0).
 
-Why dedicated NNX modules for inference quantization:
-  1. Qwix 0.1.10 has an upstream bug where ``PtqProvider`` zeroes out ``qvalue`` when
-     input/weight dtype is ``jnp.float16`` (verified on JAX 0.12.1 + Qwix 0.1.10).
-  2. Rescaling ``int32`` Tensor Core accumulations in ``float32`` before casting to
-     ``float16`` eliminates FP16 overflow (max 65504) while exploiting native INT8 IMMA
-     Tensor Cores on Turing (SM 7.5, e.g. T4 130 TOPS) through Blackwell (SM 12.0).
-  3. ``FP8Linear`` preserves exact Qwix ``*.kernel.array.{qvalue,scale}`` state-dict compatibility
-     so Qwix-saved ``*_fp8.safetensors`` checkpoints load directly without dummy PTQ tracing
-     and run on both Hopper/Blackwell FP8 Tensor Cores and CPU dequantize fallback.
-  4. Emits 100% portable StableHLO ops for Direct PJRT C++ AOT compilation.
+Supports six 100%-Safetensors-compatible, Direct-PJRT-exportable quantization modules:
+  1. ``QuantizedLinear`` (INT8 ``W8A8`` / ``W8A16``): native INT8 IMMA Tensor Cores on SM 7.5+.
+  2. ``FP8Linear`` (E4M3FN FP8): Qwix ``*.kernel.array.{qvalue,scale}`` compatible; uses 2D
+     ``dot_general(..., preferred_element_type=out_dtype)`` so XLA emits fast Triton/TensorCore
+     FP8 GEMMs (~350 TFLOP/s on Blackwell instead of the slow FP32-output cuBLAS fallback).
+  3. ``Int4Linear`` (Group-wise W4A16): packed ``uint8`` storage bitcast to native ``jnp.int4``
+     inside XLA — 3.9× smaller weights, 100% portable StableHLO across SM 7.5–12.0 & CPU.
+  4. ``MXFP8Linear`` (Blackwell SM 10.0/12.0): native ``jax.nn.scaled_matmul`` with block-32
+     ``float8_e8m0fnu`` scales (stored as standard ``uint8`` in Safetensors, ~450 TFLOP/s).
+  5. ``NVFP4Linear`` (Blackwell SM 10.0/12.0): native ``jax.nn.scaled_matmul`` with 4-bit
+     ``float4_e2m1fn`` (stored as packed ``uint8``) + block-16 ``float8_e4m3fn`` scales +
+     global ``float32`` scale (~550–710 TFLOP/s and 4× smaller weights).
+  6. ``QuantizedEmbed`` (Per-row INT8 or packed-U8 INT4 embedding): compresses the 622–778 MB
+     ``embed_tokens`` table by 2×–4× while supporting both lookup and tied ``lm_head`` ``attend``.
 """
 
 import re
+from collections.abc import Callable
+from typing import Any
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
-# Excludes out_proj classifier, embeddings, lm_head, norms, ConvTranspose, and small RoI projectors.
+# Core Transformer layers only (backward-compatible default).
 DEFAULT_REF_QUANT_REGEX: str = (
     r"^(layers/\d+/(q_proj|k_proj|v_proj|qkv_proj|o_proj|gate_proj|up_proj|gate_up_proj|down_proj)"
     r"|visual/blocks/\d+/(qkv|proj|mlp_fc1|mlp_fc2))$"
+)
+
+# Full WeDetect-Ref coverage: also quantizes the 419–655 MB object_vision_projector,
+# 201–218 MB visual mergers/deepstack_mergers, pos projectors, and merge linear,
+# while preserving the tiny out_proj classifier head, patch_embed, norms, and ConvTranspose.
+FULL_REF_QUANT_REGEX: str = (
+    r"^(layers/\d+/(q_proj|k_proj|v_proj|qkv_proj|o_proj|gate_proj|up_proj|gate_up_proj|down_proj)"
+    r"|visual/blocks/\d+/(qkv|proj|mlp_fc1|mlp_fc2)"
+    r"|visual/merger/(fc1|fc2)"
+    r"|visual/deepstack_mergers/\d+/(fc1|fc2)"
+    r"|object_vision_projector/(fc1|fc2)"
+    r"|image_pos_projector/(fc1|fc2)"
+    r"|object_pos_projector/(fc1|fc2)"
+    r"|merge)$"
 )
 
 
@@ -146,37 +166,413 @@ class FP8Linear(nnx.Module):
     def __call__(self, x: jax.Array) -> jax.Array:
         w_q = self.kernel.array.qvalue[...]
         w_scale = self.kernel.array.scale[...].astype(jnp.float32)
+        in_f, out_f = w_q.shape
+        orig_lead = x.shape[:-1]
+        x2 = x.reshape(-1, in_f)
+
         if self.act_fp8 and jax.default_backend() != "cpu":
-            xf = x.astype(jnp.float32)
+            xf = x2.astype(jnp.float32)
             a_scale = (
                 jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), 1e-8) / self._FP8_MAX
             )
             x_q = jnp.clip(xf / a_scale, -self._FP8_MAX, self._FP8_MAX).astype(jnp.float8_e4m3fn)
+            # Flattened 2D FP8 dot with BF16/FP16 epilogue avoids XLA's slow FP32-output
+            # cuBLAS fallback (1.8x faster on Blackwell: 350 vs 194 TFLOP/s) while keeping
+            # Tensor Core FP32 internal accumulation.
+            epilogue_dt = jnp.bfloat16 if self.out_dtype == jnp.bfloat16 else jnp.float16
             acc = jax.lax.dot_general(
                 x_q,
                 w_q,
-                dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=epilogue_dt,
             )
-            y = (acc * (a_scale * w_scale)).astype(self.out_dtype)
+            y2 = (acc.astype(jnp.float32) * (a_scale * w_scale)).astype(self.out_dtype)
         else:
             w_deq = (w_q.astype(jnp.float32) * w_scale).astype(self.out_dtype)
-            y = jax.lax.dot_general(
-                x.astype(self.out_dtype),
+            y2 = jax.lax.dot_general(
+                x2.astype(self.out_dtype),
                 w_deq,
-                dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
+                dimension_numbers=(((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             ).astype(self.out_dtype)
+
+        y = y2.reshape(*orig_lead, out_f)
+        if self.bias is not None:
+            y = y + self.bias[...].astype(self.out_dtype)
+        return y
+
+
+def _choose_group_size(in_features: int, preferred: int = 128) -> int:
+    for cand in (preferred, 128, 64, 32, 16):
+        if cand <= preferred and in_features % cand == 0:
+            return cand
+    raise ValueError(f"in_features={in_features} is not divisible by any valid int4 group size")
+
+
+class Int4Linear(nnx.Module):
+    """Portable group-wise W4A16 INT4 Linear (Turing SM 7.5 through Blackwell SM 12.0 & CPU).
+
+    Stores weights as standard Safetensors ``uint8`` of shape ``(in_features, out_features // 2)``
+    packing two signed ``int4`` values per byte, and bitcasts to native ``jnp.int4`` inside XLA
+    so Triton fuses sub-byte dequantization into the GEMM (~240-280 TFLOP/s, 3.9x smaller).
+    """
+
+    def __init__(
+        self,
+        w_q4_u8: jax.Array,
+        w_scale: jax.Array,
+        bias: jax.Array | None = None,
+        out_dtype: DTypeLike = jnp.float16,
+    ):
+        self.w_q4_u8 = nnx.Param(w_q4_u8)
+        self.w_scale = nnx.Param(w_scale)
+        self.bias = nnx.Param(bias) if bias is not None else None
+        self.out_dtype = jnp.dtype(out_dtype)
+
+    @classmethod
+    def from_linear(
+        cls,
+        lin: nnx.Linear,
+        group_size: int = 128,
+        out_dtype: DTypeLike = jnp.float16,
+    ) -> "Int4Linear":
+        """Deterministically RTN-quantize an ``nnx.Linear`` weight to symmetric group-wise INT4."""
+        w = lin.kernel[...].astype(jnp.float32)  # (K, N)
+        k_dim, n_dim = w.shape
+        if n_dim % 2 != 0:
+            raise ValueError(f"Int4Linear requires even out_features, got {n_dim}")
+        g = _choose_group_size(k_dim, preferred=group_size)
+        w_g = w.reshape(k_dim // g, g, n_dim)
+        absmax = jnp.maximum(jnp.max(jnp.abs(w_g), axis=1, keepdims=True), 1e-8)
+        scale_f32 = absmax / 7.0
+        w_i4 = jnp.clip(jnp.round(w_g / scale_f32), -7.0, 7.0).astype(jnp.int4)
+        w_u8 = jax.lax.bitcast_convert_type(w_i4.reshape(k_dim, n_dim // 2, 2), jnp.uint8)
+        w_scale = scale_f32.astype(out_dtype)
+        bias = lin.bias[...].astype(out_dtype) if lin.bias is not None else None
+        return cls(w_q4_u8=w_u8, w_scale=w_scale, bias=bias, out_dtype=out_dtype)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        wu8 = self.w_q4_u8[...]
+        w_scale = self.w_scale[...].astype(self.out_dtype)  # (num_groups, 1, N)
+        k_dim = wu8.shape[0]
+        n_dim = wu8.shape[1] * 2
+        num_groups = w_scale.shape[0]
+        g = k_dim // num_groups
+
+        orig_lead = x.shape[:-1]
+        x2 = x.reshape(-1, k_dim).astype(self.out_dtype)
+        # Note: preferred_element_type=out_dtype enables fused Triton W4A16 GEMM on GPU
+        # while Tensor Cores accumulate internally in FP32.
+        pref_dt = jnp.float32 if jax.default_backend() == "cpu" else self.out_dtype
+
+        # Guard giant K matrices (e.g. object_vision_projector.fc1: 100,352 x 2,048 = 411 MB in FP16)
+        # from materializing a single huge dequantized weight tensor in XLA temp VRAM when M is small.
+        if k_dim * n_dim * 2 > 64_000_000 and num_groups >= 7:
+            chunk_g = next((c for c in (7, 8, 4, 2) if num_groups % c == 0), 1)
+        else:
+            chunk_g = 1
+
+        if chunk_g > 1:
+            g_per_c = num_groups // chunk_g
+            k_per_c = g_per_c * g
+            x_c = x2.reshape(-1, chunk_g, k_per_c)
+            wu8_c = wu8.reshape(chunk_g, k_per_c, n_dim // 2)
+            wsc_c = w_scale.reshape(chunk_g, g_per_c, 1, n_dim)
+
+            def _accum_chunk(acc: jax.Array, inputs: tuple[jax.Array, jax.Array, jax.Array]):
+                xc_i, wu8_i, wsc_i = inputs
+                wi4 = jax.lax.bitcast_convert_type(wu8_i, jnp.int4).reshape(g_per_c, g, n_dim)
+                w_deq_i = (wi4.astype(self.out_dtype) * wsc_i).reshape(k_per_c, n_dim)
+                part = jax.lax.dot_general(
+                    xc_i,
+                    w_deq_i,
+                    dimension_numbers=(((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                return acc + part, None
+
+            init_acc = jnp.zeros((x2.shape[0], n_dim), dtype=jnp.float32)
+            y2_f32, _ = jax.lax.scan(
+                _accum_chunk,
+                init_acc,
+                (jnp.swapaxes(x_c, 0, 1), wu8_c, wsc_c),
+            )
+            y2 = y2_f32.astype(self.out_dtype)
+        else:
+            w_i4 = jax.lax.bitcast_convert_type(wu8, jnp.int4).reshape(num_groups, g, n_dim)
+            w_deq = (w_i4.astype(self.out_dtype) * w_scale).reshape(k_dim, n_dim)
+            y2 = jax.lax.dot_general(
+                x2,
+                w_deq,
+                dimension_numbers=(((1,), (0,)), ((), ())),
+                preferred_element_type=pref_dt,
+            ).astype(self.out_dtype)
+        y = y2.reshape(*orig_lead, n_dim)
+        if self.bias is not None:
+            y = y + self.bias[...].astype(self.out_dtype)
+        return y
+
+
+class MXFP8Linear(nnx.Module):
+    """Blackwell SM 10.0/12.0 native block-32 MXFP8 Linear via ``jax.nn.scaled_matmul``.
+
+    Stores ``w_mxfp8: (N, K) float8_e4m3fn`` and ``w_e8m0_u8: (N, K // 32) uint8`` (bitcast to
+    ``float8_e8m0fnu`` inside XLA) so checkpoints remain 100% standard Safetensors.
+    """
+
+    _BLOCK: int = 32
+    _FP8_MAX: float = 448.0
+
+    def __init__(
+        self,
+        w_mxfp8: jax.Array,
+        w_e8m0_u8: jax.Array,
+        bias: jax.Array | None = None,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ):
+        self.w_mxfp8 = nnx.Param(w_mxfp8)
+        self.w_e8m0_u8 = nnx.Param(w_e8m0_u8)
+        self.bias = nnx.Param(bias) if bias is not None else None
+        self.out_dtype = jnp.dtype(out_dtype)
+
+    @classmethod
+    def from_linear(
+        cls,
+        lin: nnx.Linear,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ) -> "MXFP8Linear":
+        """Quantize ``nnx.Linear`` to block-32 MXFP8 with power-of-two ``float8_e8m0fnu`` scales."""
+        w_t = lin.kernel[...].astype(jnp.float32).T  # (N, K)
+        n_dim, k_dim = w_t.shape
+        if k_dim % cls._BLOCK != 0:
+            raise ValueError(f"MXFP8Linear requires K % 32 == 0, got K={k_dim}")
+        w_g = w_t.reshape(n_dim, k_dim // cls._BLOCK, cls._BLOCK)
+        bmax = jnp.maximum(jnp.max(jnp.abs(w_g), axis=-1), 1e-12) / cls._FP8_MAX
+        e8m0 = (2.0 ** jnp.ceil(jnp.log2(bmax))).astype(jnp.float8_e8m0fnu)
+        w_q = jnp.clip(
+            w_g / e8m0.astype(jnp.float32)[..., None], -cls._FP8_MAX, cls._FP8_MAX
+        ).astype(jnp.float8_e4m3fn)
+        w_e8m0_u8 = jax.lax.bitcast_convert_type(e8m0, jnp.uint8)
+        bias = lin.bias[...].astype(out_dtype) if lin.bias is not None else None
+        return cls(
+            w_mxfp8=w_q.reshape(n_dim, k_dim),
+            w_e8m0_u8=w_e8m0_u8,
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        w_q = self.w_mxfp8[...]  # (N, K)
+        w_sc = jax.lax.bitcast_convert_type(self.w_e8m0_u8[...], jnp.float8_e8m0fnu)  # (N, K//32)
+        n_dim, k_dim = w_q.shape
+        orig_lead = x.shape[:-1]
+
+        if jax.default_backend() != "cpu":
+            xf = x.reshape(1, -1, k_dim).astype(jnp.float32)
+            xg = xf.reshape(1, -1, k_dim // self._BLOCK, self._BLOCK)
+            xbmax = jnp.maximum(jnp.max(jnp.abs(xg), axis=-1), 1e-12) / self._FP8_MAX
+            x_sc = (2.0 ** jnp.ceil(jnp.log2(xbmax))).astype(jnp.float8_e8m0fnu)
+            x_q = jnp.clip(
+                xg / x_sc.astype(jnp.float32)[..., None], -self._FP8_MAX, self._FP8_MAX
+            ).astype(jnp.float8_e4m3fn)
+            y2 = jax.nn.scaled_matmul(
+                x_q.reshape(1, -1, k_dim),
+                w_q[None, :, :],
+                x_sc,
+                w_sc[None, :, :],
+                preferred_element_type=self.out_dtype,
+            )
+            y = y2.reshape(*orig_lead, n_dim).astype(self.out_dtype)
+        else:
+            w_deq = (
+                w_q.reshape(n_dim, k_dim // self._BLOCK, self._BLOCK).astype(jnp.float32)
+                * w_sc.astype(jnp.float32)[..., None]
+            ).reshape(n_dim, k_dim)
+            y2 = jax.lax.dot_general(
+                x.reshape(-1, k_dim).astype(jnp.float32),
+                w_deq,
+                dimension_numbers=(((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(self.out_dtype)
+            y = y2.reshape(*orig_lead, n_dim)
 
         if self.bias is not None:
             y = y + self.bias[...].astype(self.out_dtype)
         return y
 
 
+class NVFP4Linear(nnx.Module):
+    """Blackwell SM 10.0/12.0 native block-16 NVFP4 Linear via ``jax.nn.scaled_matmul``.
+
+    Uses two-level scaling (per-16-element ``float8_e4m3fn`` block scales + scalar ``float32``
+    tensor scale) with ``float4_e2m1fn`` weights packed as standard Safetensors ``uint8`` of
+    shape ``(N, K // 2)`` (~550–710 TFLOP/s on Blackwell and 3.6× smaller than BF16).
+    """
+
+    _BLOCK: int = 16
+    _FP4_MAX: float = 6.0
+    _FP8_MAX: float = 448.0
+
+    def __init__(
+        self,
+        w_fp4_u8: jax.Array,
+        w_block_scale: jax.Array,
+        w_global_scale: jax.Array,
+        bias: jax.Array | None = None,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ):
+        self.w_fp4_u8 = nnx.Param(w_fp4_u8)
+        self.w_block_scale = nnx.Param(w_block_scale)
+        self.w_global_scale = nnx.Param(w_global_scale)
+        self.bias = nnx.Param(bias) if bias is not None else None
+        self.out_dtype = jnp.dtype(out_dtype)
+
+    @classmethod
+    def from_linear(
+        cls,
+        lin: nnx.Linear,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ) -> "NVFP4Linear":
+        """Quantize ``nnx.Linear`` to two-level NVFP4 (``float4_e2m1fn`` + ``float8_e4m3fn``)."""
+        w_t = lin.kernel[...].astype(jnp.float32).T  # (N, K)
+        n_dim, k_dim = w_t.shape
+        if k_dim % cls._BLOCK != 0:
+            raise ValueError(f"NVFP4Linear requires K % 16 == 0, got K={k_dim}")
+        w_g = w_t.reshape(n_dim, k_dim // cls._BLOCK, cls._BLOCK)
+        w_global = jnp.maximum(jnp.max(jnp.abs(w_t)), 1e-8) / (cls._FP4_MAX * cls._FP8_MAX)
+        w_bmax = jnp.maximum(jnp.max(jnp.abs(w_g), axis=-1), 1e-8) / cls._FP4_MAX
+        w_bsc = jnp.clip(w_bmax / w_global, 1e-4, cls._FP8_MAX).astype(jnp.float8_e4m3fn)
+        w_eff = (w_bsc.astype(jnp.float32) * w_global)[..., None]
+        w_fp4 = jnp.clip(w_g / w_eff, -cls._FP4_MAX, cls._FP4_MAX).astype(jnp.float4_e2m1fn)
+        w_fp4_u8 = jax.lax.bitcast_convert_type(w_fp4.reshape(n_dim, k_dim // 2, 2), jnp.uint8)
+        bias = lin.bias[...].astype(out_dtype) if lin.bias is not None else None
+        return cls(
+            w_fp4_u8=w_fp4_u8,
+            w_block_scale=w_bsc,
+            w_global_scale=w_global.astype(jnp.float32),
+            bias=bias,
+            out_dtype=out_dtype,
+        )
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        wu8 = self.w_fp4_u8[...]  # (N, K // 2) uint8
+        w_bsc = self.w_block_scale[...]  # (N, K // 16) float8_e4m3fn
+        w_glob = self.w_global_scale[...].astype(jnp.float32)
+        n_dim = wu8.shape[0]
+        k_dim = wu8.shape[1] * 2
+        orig_lead = x.shape[:-1]
+
+        w_fp4 = jax.lax.bitcast_convert_type(wu8, jnp.float4_e2m1fn).reshape(n_dim, k_dim)
+        if jax.default_backend() != "cpu":
+            xf = x.reshape(1, -1, k_dim).astype(jnp.float32)
+            xg = jnp.maximum(jnp.max(jnp.abs(xf)), 1e-8) / (self._FP4_MAX * self._FP8_MAX)
+            xg16 = xf.reshape(1, -1, k_dim // self._BLOCK, self._BLOCK)
+            xbmax = jnp.maximum(jnp.max(jnp.abs(xg16), axis=-1), 1e-8) / self._FP4_MAX
+            x_bsc = jnp.clip(xbmax / xg, 1e-4, self._FP8_MAX).astype(jnp.float8_e4m3fn)
+            x_eff = (x_bsc.astype(jnp.float32) * xg)[..., None]
+            x_fp4 = jnp.clip(xg16 / x_eff, -self._FP4_MAX, self._FP4_MAX).astype(jnp.float4_e2m1fn)
+            y2 = jax.nn.scaled_matmul(
+                x_fp4.reshape(1, -1, k_dim),
+                w_fp4[None, :, :],
+                x_bsc,
+                w_bsc[None, :, :],
+                preferred_element_type=self.out_dtype,
+            )
+            y = (y2.astype(jnp.float32) * (xg * w_glob)).astype(self.out_dtype)
+            y = y.reshape(*orig_lead, n_dim)
+        else:
+            w_deq = (
+                w_fp4.reshape(n_dim, k_dim // self._BLOCK, self._BLOCK).astype(jnp.float32)
+                * (w_bsc.astype(jnp.float32) * w_glob)[..., None]
+            ).reshape(n_dim, k_dim)
+            y2 = jax.lax.dot_general(
+                x.reshape(-1, k_dim).astype(jnp.float32),
+                w_deq,
+                dimension_numbers=(((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ).astype(self.out_dtype)
+            y = y2.reshape(*orig_lead, n_dim)
+
+        if self.bias is not None:
+            y = y + self.bias[...].astype(self.out_dtype)
+        return y
+
+
+class QuantizedEmbed(nnx.Module):
+    """Per-row quantized Embedding (INT8 or packed-U8 INT4) with tied ``attend`` support.
+
+    Compresses ``embed_tokens`` (622 MB on Ref-2B, 778 MB on Ref-4B) by 2× (8-bit) or 4× (4-bit)
+    using 100% standard Safetensors dtypes (``I8`` or packed ``U8``) and pure StableHLO ops.
+    """
+
+    def __init__(
+        self,
+        w_q: jax.Array,
+        w_scale: jax.Array,
+        bits: int = 8,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ):
+        if bits not in (4, 8):
+            raise ValueError(f"QuantizedEmbed supports bits in (4, 8), got {bits}")
+        self.bits = bits
+        self.out_dtype = jnp.dtype(out_dtype)
+        if bits == 8:
+            self.w_q: nnx.Param[jax.Array] | None = nnx.Param(w_q)
+            self.w_q4_u8: nnx.Param[jax.Array] | None = None
+        else:
+            self.w_q = None
+            self.w_q4_u8 = nnx.Param(w_q)
+        self.w_scale = nnx.Param(w_scale)
+
+    @classmethod
+    def from_embed(
+        cls,
+        emb: nnx.Embed,
+        bits: int = 8,
+        out_dtype: DTypeLike = jnp.bfloat16,
+    ) -> "QuantizedEmbed":
+        """Deterministically RTN-quantize an ``nnx.Embed`` table per vocabulary row."""
+        w = emb.embedding[...].astype(jnp.float32)  # (V, D)
+        v_dim, d_dim = w.shape
+        if bits == 8:
+            scale_f32 = jnp.maximum(jnp.max(jnp.abs(w), axis=-1, keepdims=True), 1e-8) / 127.0
+            w_q = jnp.clip(jnp.round(w / scale_f32), -127.0, 127.0).astype(jnp.int8)
+            return cls(w_q=w_q, w_scale=scale_f32.astype(out_dtype), bits=8, out_dtype=out_dtype)
+        if bits == 4:
+            if d_dim % 2 != 0:
+                raise ValueError(f"4-bit QuantizedEmbed requires even dim, got {d_dim}")
+            scale_f32 = jnp.maximum(jnp.max(jnp.abs(w), axis=-1, keepdims=True), 1e-8) / 7.0
+            w_i4 = jnp.clip(jnp.round(w / scale_f32), -7.0, 7.0).astype(jnp.int4)
+            w_u8 = jax.lax.bitcast_convert_type(w_i4.reshape(v_dim, d_dim // 2, 2), jnp.uint8)
+            return cls(w_q=w_u8, w_scale=scale_f32.astype(out_dtype), bits=4, out_dtype=out_dtype)
+        raise ValueError(f"Unsupported bits={bits}")
+
+    def _dequant_rows(self, q_rows: jax.Array, sc_rows: jax.Array) -> jax.Array:
+        if self.bits == 8:
+            return (q_rows.astype(self.out_dtype) * sc_rows.astype(self.out_dtype)).astype(
+                self.out_dtype
+            )
+        # 4-bit packed uint8 -> int4 -> out_dtype
+        lead = q_rows.shape[:-1]
+        d_dim = q_rows.shape[-1] * 2
+        i4 = jax.lax.bitcast_convert_type(q_rows, jnp.int4).reshape(*lead, d_dim)
+        return (i4.astype(self.out_dtype) * sc_rows.astype(self.out_dtype)).astype(self.out_dtype)
+
+    def __call__(self, inputs: jax.Array) -> jax.Array:
+        q_table = self.w_q[...] if self.bits == 8 else self.w_q4_u8[...]  # type: ignore[index]
+        return self._dequant_rows(q_table[inputs], self.w_scale[...][inputs])
+
+    def attend(self, query: jax.Array) -> jax.Array:
+        """Tied ``lm_head`` projection ``(..., D) @ (V, D)^T -> (..., V)`` in float32."""
+        q_table = self.w_q[...] if self.bits == 8 else self.w_q4_u8[...]  # type: ignore[index]
+        w_deq = self._dequant_rows(q_table, self.w_scale[...]).astype(query.dtype)
+        return jnp.einsum("...d,vd->...v", query, w_deq, preferred_element_type=jnp.float32)
+
+
 def _replace_matching_linears(
     module: nnx.Module,
     include_regex: str,
-    replacer,
+    replacer: Callable[[nnx.Linear], Any],
 ) -> int:
     pattern = re.compile(include_regex)
     count = 0
@@ -235,3 +631,56 @@ def quantize_linears_fp8(
         include_regex,
         lambda child: FP8Linear.from_linear(child, out_dtype=out_dtype, act_fp8=act_fp8),
     )
+
+
+def quantize_linears_int4(
+    module: nnx.Module,
+    include_regex: str = FULL_REF_QUANT_REGEX,
+    group_size: int = 128,
+    out_dtype: DTypeLike = jnp.float16,
+) -> int:
+    """In-place replace matching ``nnx.Linear`` submodules with portable W4A16 ``Int4Linear``."""
+    return _replace_matching_linears(
+        module,
+        include_regex,
+        lambda child: Int4Linear.from_linear(child, group_size=group_size, out_dtype=out_dtype),
+    )
+
+
+def quantize_linears_mxfp8(
+    module: nnx.Module,
+    include_regex: str = FULL_REF_QUANT_REGEX,
+    out_dtype: DTypeLike = jnp.bfloat16,
+) -> int:
+    """In-place replace matching ``nnx.Linear`` submodules with Blackwell ``MXFP8Linear``."""
+    return _replace_matching_linears(
+        module,
+        include_regex,
+        lambda child: MXFP8Linear.from_linear(child, out_dtype=out_dtype),
+    )
+
+
+def quantize_linears_nvfp4(
+    module: nnx.Module,
+    include_regex: str = FULL_REF_QUANT_REGEX,
+    out_dtype: DTypeLike = jnp.bfloat16,
+) -> int:
+    """In-place replace matching ``nnx.Linear`` submodules with Blackwell ``NVFP4Linear``."""
+    return _replace_matching_linears(
+        module,
+        include_regex,
+        lambda child: NVFP4Linear.from_linear(child, out_dtype=out_dtype),
+    )
+
+
+def quantize_embed(
+    module: nnx.Module,
+    attr: str = "embed_tokens",
+    bits: int = 8,
+    out_dtype: DTypeLike = jnp.bfloat16,
+) -> None:
+    """In-place replace an ``nnx.Embed`` attribute on ``module`` with ``QuantizedEmbed``."""
+    child = getattr(module, attr)
+    if not isinstance(child, nnx.Embed):
+        raise TypeError(f"Expected nnx.Embed at {attr!r}, got {type(child).__name__}")
+    setattr(module, attr, QuantizedEmbed.from_embed(child, bits=bits, out_dtype=out_dtype))

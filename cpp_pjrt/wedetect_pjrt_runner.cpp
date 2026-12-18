@@ -83,7 +83,16 @@ PJRT_Buffer_Type parse_dtype(const std::string& s) {
   if (s == "I8" || s == "S8" || s == "int8") return PJRT_Buffer_Type_S8;
   if (s == "BOOL" || s == "bool" || s == "PRED") return PJRT_Buffer_Type_PRED;
   if (s == "F8_E4M3" || s == "float8_e4m3fn") return PJRT_Buffer_Type_F8E4M3FN;
+  if (s == "F8_E8M0" || s == "float8_e8m0fnu") return PJRT_Buffer_Type_F8E8M0FNU;
+  if (s == "S4" || s == "I4" || s == "int4") return PJRT_Buffer_Type_S4;
+  if (s == "U4" || s == "uint4") return PJRT_Buffer_Type_U4;
+  if (s == "F4_E2M1" || s == "float4_e2m1fn") return PJRT_Buffer_Type_F4E2M1FN;
   throw std::runtime_error("Unsupported dtype string: " + s);
+}
+
+bool is_subbyte_4bit_dtype(PJRT_Buffer_Type dt) {
+  return dt == PJRT_Buffer_Type_S4 || dt == PJRT_Buffer_Type_U4 ||
+         dt == PJRT_Buffer_Type_F4E2M1FN;
 }
 
 size_t dtype_byte_size(PJRT_Buffer_Type dt) {
@@ -100,6 +109,7 @@ size_t dtype_byte_size(PJRT_Buffer_Type dt) {
     case PJRT_Buffer_Type_S8:
     case PJRT_Buffer_Type_PRED:
     case PJRT_Buffer_Type_F8E4M3FN:
+    case PJRT_Buffer_Type_F8E8M0FNU:
       return 1;
     default:
       throw std::runtime_error("Unsupported PJRT_Buffer_Type enum in dtype_byte_size");
@@ -108,16 +118,23 @@ size_t dtype_byte_size(PJRT_Buffer_Type dt) {
 
 // Overflow-checked byte size calculation (J-FFI-BOUNDARY).
 size_t checked_expected_bytes(PJRT_Buffer_Type dt, const std::vector<int64_t>& dims) {
-  size_t total = dtype_byte_size(dt);
+  size_t numel = 1;
   for (int64_t d : dims) {
     if (d < 0) {
       throw std::runtime_error("Negative tensor dimension in manifest/safetensors: " +
                                std::to_string(d));
     }
     size_t ud = static_cast<size_t>(d);
-    if (__builtin_mul_overflow(total, ud, &total)) {
-      throw std::runtime_error("Integer overflow computing tensor byte size");
+    if (__builtin_mul_overflow(numel, ud, &numel)) {
+      throw std::runtime_error("Integer overflow computing tensor element count");
     }
+  }
+  if (is_subbyte_4bit_dtype(dt)) {
+    return (numel + 1) / 2;
+  }
+  size_t total = 0;
+  if (__builtin_mul_overflow(numel, dtype_byte_size(dt), &total)) {
+    throw std::runtime_error("Integer overflow computing tensor byte size");
   }
   return total;
 }
@@ -558,13 +575,54 @@ std::vector<char> download_buffer_to_host(const PJRT_Api* api, PJRT_Buffer* buf)
 //  Reusable PJRT Context & Loaded Model Session                               //
 // --------------------------------------------------------------------------- //
 
+struct PjrtClientOptions {
+  // Default preallocate=false prevents xla_cuda_plugin.so from grabbing 75% of GPU VRAM
+  // (e.g. 73.5 GB on a 98 GB RTX PRO 6000) when running a 75 MB–3 GB inference model.
+  bool preallocate = false;
+  std::string allocator = "default";  // "default" (BFC on-demand), "cuda_async", "platform"
+  float memory_fraction = -1.0f;      // > 0 sets memory_fraction create_option
+};
+
+PJRT_NamedValue make_nv_str(const char* name, const std::string& val) {
+  PJRT_NamedValue nv{};
+  nv.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+  nv.name = name;
+  nv.name_size = std::strlen(name);
+  nv.type = PJRT_NamedValue_kString;
+  nv.string_value = val.c_str();
+  nv.value_size = val.size();
+  return nv;
+}
+
+PJRT_NamedValue make_nv_bool(const char* name, bool val) {
+  PJRT_NamedValue nv{};
+  nv.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+  nv.name = name;
+  nv.name_size = std::strlen(name);
+  nv.type = PJRT_NamedValue_kBool;
+  nv.bool_value = val;
+  nv.value_size = 1;
+  return nv;
+}
+
+PJRT_NamedValue make_nv_float(const char* name, float val) {
+  PJRT_NamedValue nv{};
+  nv.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+  nv.name = name;
+  nv.name_size = std::strlen(name);
+  nv.type = PJRT_NamedValue_kFloat;
+  nv.float_value = val;
+  nv.value_size = 1;
+  return nv;
+}
+
 struct PjrtContext {
   void* handle = nullptr;
   const PJRT_Api* api = nullptr;
   PJRT_Client* client = nullptr;
   PJRT_Device* device = nullptr;
 
-  explicit PjrtContext(const std::string& plugin_path) {
+  explicit PjrtContext(const std::string& plugin_path, const PjrtClientOptions& opts = {}) {
     handle = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) throw std::runtime_error(std::string("dlopen failed: ") + dlerror());
     using GetPjRtApiFn = const PJRT_Api* (*)();
@@ -577,8 +635,37 @@ struct PjrtContext {
     init_args.struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE;
     check_pjrt(api, api->PJRT_Plugin_Initialize(&init_args), "Plugin_Initialize");
 
+    // Forward explicit GPU allocator options via PJRT_Client_Create_Args.create_options
+    // because xla_cuda_plugin.so ignores XLA_PYTHON_CLIENT_* env vars unless translated here.
+    std::string platform_name = "cuda";
+    std::string allocator_name = opts.allocator;
+    bool prealloc = opts.preallocate;
+    float mem_frac = opts.memory_fraction;
+    if (const char* env_alloc = std::getenv("XLA_PYTHON_CLIENT_ALLOCATOR")) {
+      if (allocator_name == "default" && std::strlen(env_alloc) > 0) {
+        allocator_name = env_alloc;
+      }
+    }
+    if (const char* env_pre = std::getenv("XLA_PYTHON_CLIENT_PREALLOCATE")) {
+      std::string v(env_pre);
+      if (v == "true" || v == "1" || v == "TRUE") prealloc = true;
+      else if (v == "false" || v == "0" || v == "FALSE") prealloc = false;
+    }
+
+    std::vector<PJRT_NamedValue> create_opts;
+    create_opts.reserve(5);
+    create_opts.push_back(make_nv_str("platform_name", platform_name));
+    create_opts.push_back(make_nv_str("allocator", allocator_name));
+    create_opts.push_back(make_nv_bool("preallocate", prealloc));
+    if (mem_frac > 0.0f) {
+      create_opts.push_back(make_nv_float("memory_fraction", mem_frac));
+    }
+    create_opts.push_back(make_nv_bool("abort_collectives_on_failure", false));
+
     PJRT_Client_Create_Args client_args{};
     client_args.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+    client_args.create_options = create_opts.data();
+    client_args.num_options = create_opts.size();
     check_pjrt(api, api->PJRT_Client_Create(&client_args), "Client_Create");
     client = client_args.client;
 
@@ -1426,6 +1513,7 @@ int main(int argc, char** argv) {
     float score_thr = -1.0f;
     float match_thr = 0.4f;
     float iou_thr = 0.7f;
+    PjrtClientOptions client_opts{};
 
     for (int i = 1; i < argc; ++i) {
       std::string arg = argv[i];
@@ -1435,6 +1523,10 @@ int main(int argc, char** argv) {
       };
       if (arg == "--pipeline") pipeline = need(arg);
       else if (arg == "--plugin") plugin_path = need(arg);
+      else if (arg == "--preallocate") client_opts.preallocate = true;
+      else if (arg == "--no-preallocate") client_opts.preallocate = false;
+      else if (arg == "--allocator") client_opts.allocator = need(arg);
+      else if (arg == "--memory-fraction") client_opts.memory_fraction = std::stof(need(arg));
       else if (arg == "--manifest") manifest_path = need(arg);
       else if (arg == "--vhlo") vhlo_path = need(arg);
       else if (arg == "--aot") aot_path = need(arg);
@@ -1506,7 +1598,7 @@ int main(int argc, char** argv) {
       if (plugin_path.empty() || image_path.empty()) {
         throw std::runtime_error("--pipeline requires --plugin and --image");
       }
-      PjrtContext ctx(plugin_path);
+      PjrtContext ctx(plugin_path, client_opts);
       if (pipeline == "ref") {
         return run_pipeline_ref(
             ctx,
@@ -1576,7 +1668,7 @@ int main(int argc, char** argv) {
     }
 
     auto t_start = std::chrono::steady_clock::now();
-    PjrtContext ctx(plugin_path);
+    PjrtContext ctx(plugin_path, client_opts);
     PjrtModelSession sess(
         ctx, manifest_path, vhlo_path, aot_path, aot_cache_path, save_aot_path, weights_override);
 

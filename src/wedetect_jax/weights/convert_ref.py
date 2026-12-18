@@ -22,7 +22,14 @@ from safetensors import safe_open
 
 from wedetect_jax.config import Qwen3VLRefConfig
 from wedetect_jax.models.qwen3_vl_ref import AttnImpl, WeDetectRefModel
-from wedetect_jax.runtime.quantize_int8 import FP8Linear, QuantizedLinear
+from wedetect_jax.runtime.quantize_int8 import (
+    FP8Linear,
+    Int4Linear,
+    MXFP8Linear,
+    NVFP4Linear,
+    QuantizedEmbed,
+    QuantizedLinear,
+)
 
 _SAFETENSORS_DTYPE_MAP: dict[str, jnp.dtype] = {
     "BF16": jnp.dtype(jnp.bfloat16),
@@ -237,38 +244,93 @@ def _install_quantized_placeholders(
     module: nnx.Module,
     int8_prefixes: set[str],
     fp8_prefixes: dict[str, jnp.dtype],
+    int4_prefixes: dict[str, tuple[int, jnp.dtype]],
+    mxfp8_prefixes: set[str],
+    nvfp4_prefixes: set[str],
+    embed_quant_map: dict[str, tuple[int, jnp.dtype]],
     out_dtype: jnp.dtype,
     int8_mode: str,
 ) -> None:
-    """Replace abstract ``nnx.Linear`` submodules matching quantized checkpoint keys."""
-    if not int8_prefixes and not fp8_prefixes:
+    """Replace abstract ``nnx.Linear`` / ``nnx.Embed`` submodules matching quantized keys."""
+    if not (
+        int8_prefixes
+        or fp8_prefixes
+        or int4_prefixes
+        or mxfp8_prefixes
+        or nvfp4_prefixes
+        or embed_quant_map
+    ):
         return
+
+    def _make_replacement(child: nnx.Module, cpath: str) -> nnx.Module | None:
+        if isinstance(child, nnx.Embed) and cpath in embed_quant_map:
+            bits, sc_dt = embed_quant_map[cpath]
+            v_dim, d_dim = child.embedding[...].shape
+            if bits == 8:
+                return QuantizedEmbed(
+                    w_q=jnp.zeros((v_dim, d_dim), dtype=jnp.int8),
+                    w_scale=jnp.ones((v_dim, 1), dtype=sc_dt),
+                    bits=8,
+                    out_dtype=out_dtype,
+                )
+            return QuantizedEmbed(
+                w_q=jnp.zeros((v_dim, d_dim // 2), dtype=jnp.uint8),
+                w_scale=jnp.ones((v_dim, 1), dtype=sc_dt),
+                bits=4,
+                out_dtype=out_dtype,
+            )
+        if not isinstance(child, nnx.Linear):
+            return None
+        in_f, out_f = child.kernel[...].shape
+        b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
+        if cpath in int8_prefixes:
+            return QuantizedLinear(
+                w_q=jnp.zeros((in_f, out_f), dtype=jnp.int8),
+                w_scale=jnp.ones((1, out_f), dtype=jnp.float32),
+                bias=b,
+                mode=int8_mode,
+                out_dtype=out_dtype,
+            )
+        if cpath in fp8_prefixes:
+            return FP8Linear(
+                qvalue=jnp.zeros((in_f, out_f), dtype=jnp.float8_e4m3fn),
+                scale=jnp.ones((1, out_f), dtype=fp8_prefixes[cpath]),
+                bias=b,
+                out_dtype=out_dtype,
+            )
+        if cpath in int4_prefixes:
+            num_groups, sc_dt = int4_prefixes[cpath]
+            return Int4Linear(
+                w_q4_u8=jnp.zeros((in_f, out_f // 2), dtype=jnp.uint8),
+                w_scale=jnp.ones((num_groups, 1, out_f), dtype=sc_dt),
+                bias=b,
+                out_dtype=out_dtype,
+            )
+        if cpath in mxfp8_prefixes:
+            return MXFP8Linear(
+                w_mxfp8=jnp.zeros((out_f, in_f), dtype=jnp.float8_e4m3fn),
+                w_e8m0_u8=jnp.zeros((out_f, in_f // 32), dtype=jnp.uint8),
+                bias=b,
+                out_dtype=out_dtype,
+            )
+        if cpath in nvfp4_prefixes:
+            return NVFP4Linear(
+                w_fp4_u8=jnp.zeros((out_f, in_f // 2), dtype=jnp.uint8),
+                w_block_scale=jnp.ones((out_f, in_f // 16), dtype=jnp.float8_e4m3fn),
+                w_global_scale=jnp.ones((), dtype=jnp.float32),
+                bias=b,
+                out_dtype=out_dtype,
+            )
+        return None
 
     def _walk(obj: nnx.Module | nnx.List, prefix: str) -> None:
         if isinstance(obj, nnx.List):
             for idx in range(len(obj)):
                 child = obj[idx]
                 cpath = f"{prefix}.{idx}" if prefix else str(idx)
-                if isinstance(child, nnx.Linear) and cpath in int8_prefixes:
-                    in_f, out_f = child.kernel[...].shape
-                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
-                    obj[idx] = QuantizedLinear(
-                        w_q=jnp.zeros((in_f, out_f), dtype=jnp.int8),
-                        w_scale=jnp.ones((1, out_f), dtype=jnp.float32),
-                        bias=b,
-                        mode=int8_mode,
-                        out_dtype=out_dtype,
-                    )
-                elif isinstance(child, nnx.Linear) and cpath in fp8_prefixes:
-                    in_f, out_f = child.kernel[...].shape
-                    sc_dt = fp8_prefixes[cpath]
-                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
-                    obj[idx] = FP8Linear(
-                        qvalue=jnp.zeros((in_f, out_f), dtype=jnp.float8_e4m3fn),
-                        scale=jnp.ones((1, out_f), dtype=sc_dt),
-                        bias=b,
-                        out_dtype=out_dtype,
-                    )
+                rep = _make_replacement(child, cpath) if isinstance(child, nnx.Module) else None
+                if rep is not None:
+                    obj[idx] = rep
                 elif isinstance(child, (nnx.Module, nnx.List)):
                     _walk(child, cpath)
             return
@@ -278,34 +340,9 @@ def _install_quantized_placeholders(
                 if attr.startswith("_"):
                     continue
                 cpath = f"{prefix}.{attr}" if prefix else attr
-                if isinstance(child, nnx.Linear) and cpath in int8_prefixes:
-                    in_f, out_f = child.kernel[...].shape
-                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
-                    setattr(
-                        obj,
-                        attr,
-                        QuantizedLinear(
-                            w_q=jnp.zeros((in_f, out_f), dtype=jnp.int8),
-                            w_scale=jnp.ones((1, out_f), dtype=jnp.float32),
-                            bias=b,
-                            mode=int8_mode,
-                            out_dtype=out_dtype,
-                        ),
-                    )
-                elif isinstance(child, nnx.Linear) and cpath in fp8_prefixes:
-                    in_f, out_f = child.kernel[...].shape
-                    sc_dt = fp8_prefixes[cpath]
-                    b = jnp.zeros((out_f,), dtype=out_dtype) if child.bias is not None else None
-                    setattr(
-                        obj,
-                        attr,
-                        FP8Linear(
-                            qvalue=jnp.zeros((in_f, out_f), dtype=jnp.float8_e4m3fn),
-                            scale=jnp.ones((1, out_f), dtype=sc_dt),
-                            bias=b,
-                            out_dtype=out_dtype,
-                        ),
-                    )
+                rep = _make_replacement(child, cpath) if isinstance(child, nnx.Module) else None
+                if rep is not None:
+                    setattr(obj, attr, rep)
                 elif isinstance(child, (nnx.Module, nnx.List)):
                     _walk(child, cpath)
 
@@ -343,16 +380,46 @@ def load_ref_safetensors(
             cfg = replace(cfg, text=replace(cfg.text, tie_word_embeddings=False))
 
         ckpt_is_fused = any(".qkv_proj." in k for k in avail_keys)
-        int8_prefixes = {k[: -len(".w_q")] for k in avail_keys if k.endswith(".w_q")}
+        embed_quant_map: dict[str, tuple[int, jnp.dtype]] = {}
+        int8_prefixes: set[str] = set()
         fp8_prefixes: dict[str, jnp.dtype] = {}
+        int4_prefixes: dict[str, tuple[int, jnp.dtype]] = {}
+        mxfp8_prefixes: set[str] = set()
+        nvfp4_prefixes: set[str] = set()
+
         for k in avail_keys:
-            if k.endswith(".kernel.array.qvalue"):
+            if k.endswith(".w_q"):
+                pref = k[: -len(".w_q")]
+                if pref == "embed_tokens":
+                    sc_dt = _SAFETENSORS_DTYPE_MAP.get(
+                        f.get_dtype_str(f"{pref}.w_scale"), jnp.dtype(jnp.bfloat16)
+                    )
+                    embed_quant_map[pref] = (8, sc_dt)
+                else:
+                    int8_prefixes.add(pref)
+            elif k.endswith(".w_q4_u8"):
+                pref = k[: -len(".w_q4_u8")]
+                sc_key = f"{pref}.w_scale"
+                sc_dt = _SAFETENSORS_DTYPE_MAP.get(f.get_dtype_str(sc_key), jnp.dtype(jnp.float16))
+                if pref == "embed_tokens":
+                    embed_quant_map[pref] = (4, sc_dt)
+                else:
+                    sc_shape = f.tensors_meta[sc_key]["shape"]
+                    assert isinstance(sc_shape, list)
+                    int4_prefixes[pref] = (sc_shape[0], sc_dt)
+            elif k.endswith(".w_mxfp8"):
+                mxfp8_prefixes.add(k[: -len(".w_mxfp8")])
+            elif k.endswith(".w_fp4_u8"):
+                nvfp4_prefixes.add(k[: -len(".w_fp4_u8")])
+            elif k.endswith(".kernel.array.qvalue"):
                 pref = k[: -len(".kernel.array.qvalue")]
                 sc_key = f"{pref}.kernel.array.scale"
                 sc_st_dt = f.get_dtype_str(sc_key)
                 fp8_prefixes[pref] = _SAFETENSORS_DTYPE_MAP.get(sc_st_dt, jnp.dtype(jnp.bfloat16))
 
-        is_quantized = bool(int8_prefixes or fp8_prefixes)
+        is_quantized = bool(
+            int8_prefixes or fp8_prefixes or int4_prefixes or mxfp8_prefixes or nvfp4_prefixes
+        )
         if fused_proj is None or (is_quantized and fused_proj != ckpt_is_fused):
             resolved_fused = ckpt_is_fused
         else:
@@ -380,6 +447,10 @@ def load_ref_safetensors(
                 m,
                 int8_prefixes=int8_prefixes,
                 fp8_prefixes=fp8_prefixes,
+                int4_prefixes=int4_prefixes,
+                mxfp8_prefixes=mxfp8_prefixes,
+                nvfp4_prefixes=nvfp4_prefixes,
+                embed_quant_map=embed_quant_map,
                 out_dtype=resolved_dtype,
                 int8_mode=int8_mode,
             )

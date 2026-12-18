@@ -12,13 +12,14 @@
     - Pure Python + NumPy `qwen3_vl_preprocess.py` (`smart_resize`, RGBA white composite, Bicubic `patchify_image_np` & multi-frame `patchify_video_np`, 3D M-RoPE, static bucket padding with `R == 0` empty-proposal support).
     - Stage 3 single-pass `<object>` referring classifier (`out_proj`, ViT+RoI caching `encode_image_and_rois` + `score_proposals_from_cached`, exact last-layer `<object>` pruning).
     - Stage 1/2 generative region-aware VLM (`qwen3vl_grounding.py` port with tied/untied `lm_head` and static-shape `RefKVCache` autoregressive decoding `generate_text`).
-  - **Auto-Detecting Checkpoint Loaders**: `load_vision_safetensors`, `load_proposal_safetensors`, and `load_ref_safetensors` transparently load unfused training weights, FP64-folded FP16 weights, `QuantizedLinear` W8A8 INT8, and `FP8Linear` Qwix FP8 `.safetensors` (plus zero-warning `orbax.checkpoint.experimental.v1` `CheckpointLayout.SAFETENSORS`).
+  - **Auto-Detecting Checkpoint Loaders**: `load_vision_safetensors`, `load_proposal_safetensors`, and `load_ref_safetensors` transparently load unfused training weights, FP64-folded FP16 weights, `QuantizedLinear` W8A8/W8A16 INT8, fast 2D `FP8Linear`, portable `Int4Linear` (group-wise W4A16 packed `U8` -> `jnp.int4`), Blackwell `MXFP8Linear` & `NVFP4Linear` (`jax.nn.scaled_matmul`), and `QuantizedEmbed` (8-bit/4-bit `embed_tokens`) `.safetensors` (plus zero-warning `orbax.checkpoint.experimental.v1` `CheckpointLayout.SAFETENSORS`).
 - **Complete Training & Evaluation Suites**:
-  - **Training (`src/wedetect_jax/training/`)**: `BatchTaskAlignedAssigner`, YOLOv5 CIoU + Soft-BCE + DFL (`yolo_world_loss`), `WeDetect` 4 modes (`ov_full`, `ov_mask_refine` with 1,000-vertex polygon resampling & `merge_multi_segment`, `closed_set`, `uni_*` 3 freeze levels), `WeDetect-Ref` Stage 1/2 visual-masked causal LM SFT & Stage 3 proposal-injection focal SFT (`nnx.LoRALinear`, `optax.MultiSteps`, Qwix `OdmlQatProvider`), Shardy `AxisType.Explicit` data parallelism, and atomic Orbax v1 + Grain iterator checkpointing.
+  - **Training (`src/wedetect_jax/training/`)**: `BatchTaskAlignedAssigner`, YOLOv5 CIoU + Soft-BCE + DFL (`yolo_world_loss`), `WeDetect` 4 modes (`ov_full`, `ov_mask_refine` with 1,000-vertex polygon resampling & `merge_multi_segment`, `closed_set`, `uni_*` 3 freeze levels), `WeDetect-Ref` Stage 1/2 visual-masked causal LM SFT & Stage 3 proposal-injection focal SFT (`nnx.LoRALinear`, `optax.MultiSteps`, Qwix `OdmlQatProvider`), Shardy `AxisType.Explicit` data parallelism, `nnx.remat` (`--remat`) + in-place `donate_argnums=(0, 1)` buffer donation (**-68.4% peak training VRAM**: `7.75 GB -> 2.45 GB` on `WeDetect-Base B=4`), and atomic Orbax v1 + Grain iterator checkpointing.
   - **Evaluation (`src/wedetect_jax/eval/`)**: COCO `val2017` mAP (`--tta` horizontal flip), Proposal `AR@100`/`AR@300` (COCO/LVIS/PACO), Object Retrieval `extract` + `metric` (COCO 80 & LVIS 1,203 canonical categories), and all 7 `WeDetect-Ref` benchmarks (`coco`, `refcoco`, `grefcoco`, `d3`, `humanref`, `odinw13`, `odinw35`).
   - **Visualization & UI**: Chinese typography (`assets/simsun.ttc`) in `vis.py` and 3-tab Gradio Web UI (`scripts/wedetect_unified_app.py`).
 - **True Zero-Python C++20 Direct PJRT GPU Engine (`cpp_pjrt/wedetect_pjrt_runner`)**:
   - Vendored `pjrt_c_api.h` + `libjpeg`/`libpng` C++ image decoding + PIL-compatible Bilinear/Bicubic resize + C++ Qwen3-VL Byte-Level BPE & XLM-RoBERTa Unigram Viterbi tokenizers + strict overflow-checked `J-FFI-BOUNDARY` Safetensors validation.
+  - Explicit `PJRT_Client_Create` `preallocate=false` on-demand allocator (eliminating default 75% GPU VRAM preallocation: **73.5 GB -> 1.12 GB** for `Base-Uni`, **2.68 GB** for E2E `Uni + Ref-2B NVFP4`, and **4.73 GB** for E2E `Uni + Ref-4B NVFP4`!).
   - Runs full end-to-end `--pipeline ref`, `--pipeline wedetect`, and `--pipeline anything` with zero Python, supporting `--aot-cache` automatic local compilation from Turing SM 7.5+ portable `.vhlo` graphs and precompiled `*_sm120.pjrt` Blackwell executables.
 
 ---
@@ -37,24 +38,24 @@
 | **WeDetect-Base-Uni** | `640×640` | — | **4.16 ms (240 FPS)** | 4.24 ms (236 FPS) | 214.6 MB |
 | **WeDetect-Large-Uni** | `1280×1280` | — | **15.31 ms (65 FPS)** | **15.31 ms (65 FPS)** | 470.7 MB |
 
-#### WeDetect-Ref 2B & 4B (Static Bucket `R_pad=100, S_pad=2048`, Fused QKV/Gate+Up + Last-Layer `<object>` Pruning)
+#### WeDetect-Ref 2B & 4B (Zero-Python C++20 Direct PJRT AOT, Static Bucket `R_pad=100, S_pad=1280`, Full Quantization + Quantized Embeddings + 1D Q-Chunk Causal Attention)
 
-| Model | Turing SM 7.5+ Portable FP16 | Turing SM 7.5+ Portable W8A8 INT8 | SM 8.0+ W8A8 INT8 (`cudnn`) | SM 8.9+ Qwix FP8 (`cudnn`) | W8A8 / FP8 Weights |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **WeDetect-Ref-2B** | 57.45 ms (`cos=0.99993`) | 57.16 ms (`cos=0.99911`) | 31.00 ms (`cos=0.99676`) | **29.16 ms (34.3 FPS)** (`cos=0.99871`) | **3.05 GB** |
-| **WeDetect-Ref-4B** | 109.66 ms (`cos=0.99994`) | 102.08 ms (`cos=0.99828`) | 56.29 ms (`cos=0.99443`) | **51.24 ms (19.5 FPS)** (`cos=0.99950`) | **5.73 GB** |
+| Model | Turing SM 7.5+ Portable `W4A16` | Turing SM 7.5+ Portable `W8A8` | SM 8.9+ `FP8-Fast` (`cudnn`) | Blackwell `MXFP8` (`cudnn`) | Blackwell `NVFP4` (`cudnn`) | Peak GPU VRAM (`NVFP4` / `W4A16`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **WeDetect-Ref-2B** | 50.13 ms (**1.26 GB**) | 42.84 ms (2.41 GB) | 24.27 ms (41.2 FPS, 2.41 GB) | 22.92 ms (43.6 FPS, 2.47 GB) | **20.45 ms (48.9 FPS, 1.35 GB)** | **2.66 GB** (E2E + Uni: **2.68 GB**) |
+| **WeDetect-Ref-4B** | 88.41 ms (**2.54 GB**) | 60.54 ms (4.87 GB) | 39.54 ms (25.3 FPS, 4.87 GB) | 37.83 ms (26.4 FPS, 5.00 GB) | **30.54 ms (32.7 FPS, 2.74 GB)** | **4.71 GB** (E2E + Uni: **4.73 GB**) |
 
-### 2. Edge LiteRT (`.tflite`, `ai_edge_litert` XNNPACK CPU, 8 threads, Verified Sub-Pixel Accuracy)
+### 2. Edge LiteRT (`.tflite`, `ai_edge_litert` XNNPACK CPU, 8 threads, Native `GELU` + `accurate_qd8_afp32`)
 
-| Model | FP32 Size | FP16 (`ML Drift`) | `accurate_wi8` Size | `accurate_wi8` Foreground Box Diff | Notes |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **WeDetect-Tiny Vision** | 149.4 MB | 75.0 MB | **39.9 MB** (3.7×) | 2.41 px | + `npu_w8a8` (39.0 MB) & `e2e_nms_wi8` (40.1 MB) |
-| **WeDetect-Base Vision** | 428.9 MB | 215.0 MB | **133.3 MB** (3.2×) | **0.59 px** (`score_diff=0.054`) | Eliminates legacy 58.7 px / 0.91 collapse |
-| **WeDetect-Large Vision** | 941.1 MB | 471.3 MB | **255.9 MB** (3.7×) | **1.19 px** | Eliminates legacy 43.0 px / 0.86 collapse |
-| **WeDetect-Base-Uni** | 431.2 MB | — | **135.7 MB** (3.2×) | **0.64 px** (`score_diff=0.082`) | Universal proposal network |
-| **WeDetect-Large-Uni** | 943.5 MB | — | **258.2 MB** (3.7×) | **1.19 px** | 1280px universal proposal network |
-| **Tiny / Base Text (`XLM-R-Base`)** | 1112.4 MB | — | **281.8 MB (G8) / 185.8 MB (G4)** | `cos = 0.9998 / 0.9997` | **4.0×–6.0× smaller** via 8/4-bit `GATHER` LUT |
-| **Large Text (`XLM-R-Large`)** | ~1470 MB | — | **566.2 MB (G8) / 438.2 MB (G4)** | `cos = 0.9983 / 0.9984` | 24-layer `XLM-RoBERTa-Large` |
+| Model | FP32 Size | FP16 (`ML Drift`) | `QD8` Size | `QD8` CPU p50 (8T) | Peak RAM (`VmHWM`) | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **WeDetect-Tiny Vision** | 149.2 MB | 74.9 MB | **39.8 MB** (3.7×) | **78.8 ms (12.7 FPS, 2.8×)** | **459 MiB (-48%)** | 630 ops; E2E+NMS **81.1 ms (12.3 FPS)** |
+| **WeDetect-Base Vision** | 428.6 MB | 214.8 MB | **133.1 MB** (3.2×) | **204.5 ms (4.9 FPS, 2.8×)** | **708 MiB (-59%)** | 1,050 ops; COCO `mAP=53.20` (`+0.58` vs WI8) |
+| **WeDetect-Large Vision** | 940.9 MB | 471.1 MB | **255.7 MB** (3.7×) | **1,336.9 ms (0.75 FPS, 3.4×)** | **1,697 MiB (-63%)** | 1280px; saves **2.83 GB RAM** vs legacy |
+| **WeDetect-Base-Uni** | 431.0 MB | — | **135.5 MB** (3.2×) | **237.4 ms (4.2 FPS, 2.4×)** | **772 MiB (-57%)** | Universal proposal network |
+| **WeDetect-Large-Uni** | 943.2 MB | — | **258.0 MB** (3.7×) | **1,689.4 ms (0.59 FPS, 2.7×)** | **1,899 MiB (-60%)** | 1280px universal proposal network |
+| **Tiny / Base Text (`XLM-R-Base`)** | 1112.4 MB | — | **281.7 MB (G8) / 185.7 MB (G4)** | **9.1 ms (110 FPS, 1.9×)** | **388 MiB** | `cos = 0.9999 / 0.9983`, 629 ops |
+| **Large Text (`XLM-R-Large`)** | ~1470 MB | — | **566.1 MB (G8) / 438.1 MB (G4)** | **24.5 ms (41 FPS, 1.9×)** | **811 MiB** | `cos = 0.9984 / 0.9984`, 1,205 ops |
 
 ### 3. Real-Dataset Accuracy & Multi-Runtime Parity vs CVPR 2026 Paper (`arXiv:2512.12309`)
 
