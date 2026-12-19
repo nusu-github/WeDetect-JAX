@@ -383,10 +383,11 @@ struct SafeTensorsFile {
     st.path = file_path;
     std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Failed to open safetensors: " + file_path);
-    const auto file_sz = static_cast<uint64_t>(ifs.tellg());
-    if (file_sz < sizeof(uint64_t)) {
+    const std::streamoff raw_sz = ifs.tellg();
+    if (raw_sz < static_cast<std::streamoff>(sizeof(uint64_t))) {
       throw std::runtime_error("Truncated safetensors file (< 8 bytes): " + file_path);
     }
+    const auto file_sz = static_cast<uint64_t>(raw_sz);
     ifs.seekg(0, std::ios::beg);
 
     uint64_t header_len = 0;
@@ -414,17 +415,30 @@ struct SafeTensorsFile {
       if (start == pos) throw std::runtime_error("Safetensors JSON: expected integer");
       return std::stoull(hdr.substr(start, pos - start));
     };
-    auto skip_obj = [&]() {
-      int depth = 0;
-      bool in_str = false;
-      while (pos < hdr.size()) {
-        char c = hdr[pos++];
-        if (c == '"' && (pos < 2 || hdr[pos - 2] != '\\')) in_str = !in_str;
-        if (!in_str) {
-          if (c == '{') ++depth;
-          else if (c == '}') {
-            if (--depth == 0) break;
+    auto skip_json_value = [&]() {
+      skip_ws();
+      if (pos >= hdr.size()) return;
+      if (hdr[pos] == '"') {
+        (void)parse_json_string(hdr, pos);
+      } else if (hdr[pos] == '{' || hdr[pos] == '[') {
+        int depth = 0;
+        while (pos < hdr.size()) {
+          if (hdr[pos] == '"') {
+            (void)parse_json_string(hdr, pos);
+            continue;
           }
+          if (hdr[pos] == '{' || hdr[pos] == '[') ++depth;
+          else if (hdr[pos] == '}' || hdr[pos] == ']') {
+            if (--depth == 0) {
+              ++pos;
+              break;
+            }
+          }
+          ++pos;
+        }
+      } else {
+        while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']') {
+          ++pos;
         }
       }
     };
@@ -439,7 +453,7 @@ struct SafeTensorsFile {
       if (pos < hdr.size() && hdr[pos] == ':') ++pos;
       skip_ws();
       if (key == "__metadata__") {
-        skip_obj();
+        skip_json_value();
         continue;
       }
       if (pos >= hdr.size() || hdr[pos] != '{') {
@@ -476,6 +490,8 @@ struct SafeTensorsFile {
           entry.end = parse_uint();
           skip_ws();
           if (pos < hdr.size() && hdr[pos] == ']') ++pos;
+        } else {
+          skip_json_value();
         }
       }
       st.entries[key] = std::move(entry);
@@ -624,18 +640,29 @@ void destroy_buffer(const PJRT_Api* api, PJRT_Buffer* buf) {
   check_pjrt(api, api->PJRT_Buffer_Destroy(&args), "Buffer_Destroy");
 }
 
+void destroy_error_noexcept(const PJRT_Api* api, PJRT_Error* err) noexcept {
+  if (!api || !err) return;
+  PJRT_Error_Destroy_Args da{};
+  da.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
+  da.error = err;
+  api->PJRT_Error_Destroy(&da);
+}
+
 void destroy_buffer_noexcept(const PJRT_Api* api, PJRT_Buffer* buf) noexcept {
   if (!api || !buf) return;
   PJRT_Buffer_Destroy_Args args{};
   args.struct_size = PJRT_Buffer_Destroy_Args_STRUCT_SIZE;
   args.buffer = buf;
-  if (PJRT_Error* err = api->PJRT_Buffer_Destroy(&args)) {
-    PJRT_Error_Destroy_Args da{};
-    da.struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE;
-    da.error = err;
-    api->PJRT_Error_Destroy(&da);
-  }
+  destroy_error_noexcept(api, api->PJRT_Buffer_Destroy(&args));
 }
+
+struct PjrtBufferVecGuard {
+  const PJRT_Api* api = nullptr;
+  std::vector<PJRT_Buffer*> bufs;
+  ~PjrtBufferVecGuard() {
+    for (PJRT_Buffer* b : bufs) destroy_buffer_noexcept(api, b);
+  }
+};
 
 void drain_events_noexcept(const PJRT_Api* api, std::vector<PJRT_Event*>& events) noexcept {
   if (!api) return;
@@ -779,14 +806,23 @@ struct PjrtContext {
     check_pjrt(api, api->PJRT_Client_Create(&client_args), "Client_Create");
     client = client_args.client;
 
-    PJRT_Client_AddressableDevices_Args dev_args{};
-    dev_args.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
-    dev_args.client = client;
-    check_pjrt(api, api->PJRT_Client_AddressableDevices(&dev_args), "AddressableDevices");
-    if (dev_args.num_addressable_devices == 0) {
-      throw std::runtime_error("No addressable PJRT GPU devices found");
+    try {
+      PJRT_Client_AddressableDevices_Args dev_args{};
+      dev_args.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
+      dev_args.client = client;
+      check_pjrt(api, api->PJRT_Client_AddressableDevices(&dev_args), "AddressableDevices");
+      if (dev_args.num_addressable_devices == 0) {
+        throw std::runtime_error("No addressable PJRT GPU devices found");
+      }
+      device = dev_args.addressable_devices[0];
+    } catch (...) {
+      PJRT_Client_Destroy_Args cd_args{};
+      cd_args.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+      cd_args.client = client;
+      destroy_error_noexcept(api, api->PJRT_Client_Destroy(&cd_args));
+      client = nullptr;
+      throw;
     }
-    device = dev_args.addressable_devices[0];
   }
 
   ~PjrtContext() {
@@ -794,7 +830,7 @@ struct PjrtContext {
       PJRT_Client_Destroy_Args cd_args{};
       cd_args.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
       cd_args.client = client;
-      api->PJRT_Client_Destroy(&cd_args);
+      destroy_error_noexcept(api, api->PJRT_Client_Destroy(&cd_args));
     }
   }
   PjrtContext(const PjrtContext&) = delete;
@@ -877,40 +913,50 @@ struct PjrtModelSession {
     auto t1 = std::chrono::steady_clock::now();
     load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    PJRT_LoadedExecutable_GetExecutable_Args get_exec_args{};
-    get_exec_args.struct_size = PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE;
-    get_exec_args.loaded_executable = loaded_exec;
-    check_pjrt(ctx->api, ctx->api->PJRT_LoadedExecutable_GetExecutable(&get_exec_args), "GetExecutable");
-    raw_exec = get_exec_args.executable;
-
-    std::string serialize_target = !save_aot_path.empty()
-                                       ? save_aot_path
-                                       : (compiled_from_vhlo ? aot_cache_path : std::string());
-    if (!serialize_target.empty()) {
-      PJRT_Executable_Serialize_Args ser_args{};
-      ser_args.struct_size = PJRT_Executable_Serialize_Args_STRUCT_SIZE;
-      ser_args.executable = raw_exec;
-      check_pjrt(ctx->api, ctx->api->PJRT_Executable_Serialize(&ser_args), "Executable_Serialize");
-      write_binary_file(serialize_target, ser_args.serialized_bytes, ser_args.serialized_bytes_size);
-      std::cout << "[PJRT] Saved AOT executable -> " << serialize_target << " ("
-                << (ser_args.serialized_bytes_size / 1e6) << " MB)\n";
-      ser_args.serialized_executable_deleter(ser_args.serialized_executable);
-    }
-
-    PJRT_Executable_NumOutputs_Args nout_args{};
-    nout_args.struct_size = PJRT_Executable_NumOutputs_Args_STRUCT_SIZE;
-    nout_args.executable = raw_exec;
-    check_pjrt(ctx->api, ctx->api->PJRT_Executable_NumOutputs(&nout_args), "Executable_NumOutputs");
-    num_outputs = nout_args.num_outputs;
-    if (num_outputs != manifest.outputs.size()) {
-      throw std::runtime_error("Output count mismatch: executable=" + std::to_string(num_outputs) +
-                               " manifest=" + std::to_string(manifest.outputs.size()));
-    }
-
-    // Strict J-FFI-BOUNDARY weight upload from Safetensors (RAII-guarded against async DMA UAF).
-    auto tw0 = std::chrono::steady_clock::now();
-    weight_buffers.reserve(manifest.weights.size());
     try {
+      PJRT_LoadedExecutable_GetExecutable_Args get_exec_args{};
+      get_exec_args.struct_size = PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE;
+      get_exec_args.loaded_executable = loaded_exec;
+      check_pjrt(ctx->api, ctx->api->PJRT_LoadedExecutable_GetExecutable(&get_exec_args), "GetExecutable");
+      raw_exec = get_exec_args.executable;
+
+      std::string serialize_target = !save_aot_path.empty()
+                                         ? save_aot_path
+                                         : (compiled_from_vhlo ? aot_cache_path : std::string());
+      if (!serialize_target.empty()) {
+        PJRT_Executable_Serialize_Args ser_args{};
+        ser_args.struct_size = PJRT_Executable_Serialize_Args_STRUCT_SIZE;
+        ser_args.executable = raw_exec;
+        check_pjrt(ctx->api, ctx->api->PJRT_Executable_Serialize(&ser_args), "Executable_Serialize");
+        try {
+          write_binary_file(
+              serialize_target, ser_args.serialized_bytes, ser_args.serialized_bytes_size);
+        } catch (...) {
+          if (ser_args.serialized_executable_deleter && ser_args.serialized_executable) {
+            ser_args.serialized_executable_deleter(ser_args.serialized_executable);
+          }
+          throw;
+        }
+        std::cerr << "[PJRT] Saved AOT executable -> " << serialize_target << " ("
+                  << (ser_args.serialized_bytes_size / 1e6) << " MB)\n";
+        if (ser_args.serialized_executable_deleter && ser_args.serialized_executable) {
+          ser_args.serialized_executable_deleter(ser_args.serialized_executable);
+        }
+      }
+
+      PJRT_Executable_NumOutputs_Args nout_args{};
+      nout_args.struct_size = PJRT_Executable_NumOutputs_Args_STRUCT_SIZE;
+      nout_args.executable = raw_exec;
+      check_pjrt(ctx->api, ctx->api->PJRT_Executable_NumOutputs(&nout_args), "Executable_NumOutputs");
+      num_outputs = nout_args.num_outputs;
+      if (num_outputs != manifest.outputs.size()) {
+        throw std::runtime_error("Output count mismatch: executable=" + std::to_string(num_outputs) +
+                                 " manifest=" + std::to_string(manifest.outputs.size()));
+      }
+
+      // Strict J-FFI-BOUNDARY weight upload from Safetensors (RAII-guarded against async DMA UAF).
+      auto tw0 = std::chrono::steady_clock::now();
+      weight_buffers.reserve(manifest.weights.size());
       if (!manifest.weights.empty()) {
         SafeTensorsFile st = SafeTensorsFile::open(manifest.weights_safetensors);
         MappedFile mf(st.path);
@@ -969,6 +1015,8 @@ struct PjrtModelSession {
           throw;
         }
       }
+      auto tw1 = std::chrono::steady_clock::now();
+      weight_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     } catch (...) {
       for (PJRT_Buffer* b : weight_buffers) destroy_buffer_noexcept(ctx->api, b);
       weight_buffers.clear();
@@ -976,42 +1024,34 @@ struct PjrtModelSession {
         PJRT_Executable_Destroy_Args ed_args{};
         ed_args.struct_size = PJRT_Executable_Destroy_Args_STRUCT_SIZE;
         ed_args.executable = raw_exec;
-        if (PJRT_Error* err = ctx->api->PJRT_Executable_Destroy(&ed_args)) {
-          PJRT_Error_Destroy_Args da{PJRT_Error_Destroy_Args_STRUCT_SIZE, nullptr, err};
-          ctx->api->PJRT_Error_Destroy(&da);
-        }
+        destroy_error_noexcept(ctx->api, ctx->api->PJRT_Executable_Destroy(&ed_args));
         raw_exec = nullptr;
       }
       if (loaded_exec) {
         PJRT_LoadedExecutable_Destroy_Args led_args{};
         led_args.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
         led_args.executable = loaded_exec;
-        if (PJRT_Error* err = ctx->api->PJRT_LoadedExecutable_Destroy(&led_args)) {
-          PJRT_Error_Destroy_Args da{PJRT_Error_Destroy_Args_STRUCT_SIZE, nullptr, err};
-          ctx->api->PJRT_Error_Destroy(&da);
-        }
+        destroy_error_noexcept(ctx->api, ctx->api->PJRT_LoadedExecutable_Destroy(&led_args));
         loaded_exec = nullptr;
       }
       throw;
     }
-    auto tw1 = std::chrono::steady_clock::now();
-    weight_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
   }
 
   ~PjrtModelSession() {
     if (!ctx || !ctx->api) return;
-    for (PJRT_Buffer* b : weight_buffers) destroy_buffer(ctx->api, b);
+    for (PJRT_Buffer* b : weight_buffers) destroy_buffer_noexcept(ctx->api, b);
     if (raw_exec) {
       PJRT_Executable_Destroy_Args ed_args{};
       ed_args.struct_size = PJRT_Executable_Destroy_Args_STRUCT_SIZE;
       ed_args.executable = raw_exec;
-      ctx->api->PJRT_Executable_Destroy(&ed_args);
+      destroy_error_noexcept(ctx->api, ctx->api->PJRT_Executable_Destroy(&ed_args));
     }
     if (loaded_exec) {
       PJRT_LoadedExecutable_Destroy_Args led_args{};
       led_args.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
       led_args.executable = loaded_exec;
-      ctx->api->PJRT_LoadedExecutable_Destroy(&led_args);
+      destroy_error_noexcept(ctx->api, ctx->api->PJRT_LoadedExecutable_Destroy(&led_args));
     }
   }
   PjrtModelSession(const PjrtModelSession&) = delete;
@@ -1568,7 +1608,8 @@ int run_pipeline_wedetect(
     if (num_user_prompts < k_compiled) {
       for (int a = 0; a < num_anchors; ++a) {
         for (int c = num_user_prompts; c < k_compiled; ++c) {
-          scores[static_cast<size_t>(a * k_compiled + c)] = 0.0f;
+          scores[static_cast<size_t>(a) * static_cast<size_t>(k_compiled) +
+                 static_cast<size_t>(c)] = 0.0f;
         }
       }
     }
@@ -1731,7 +1772,7 @@ int run_pipeline_anything(
   }
 
   auto t_all0 = std::chrono::steady_clock::now();
-  RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/0);
+  RgbImage rgb = load_image_rgb(image_path, /*rgba_bg=*/255);
   const auto& img_spec = uni.manifest.inputs.at(0);
   const int img_h = static_cast<int>(img_spec.dims.at(1));
   const int img_w = static_cast<int>(img_spec.dims.at(2));
@@ -1753,6 +1794,9 @@ int run_pipeline_anything(
   const int num_anchors = static_cast<int>(sc_spec.dims.at(1));
   const int num_prompts = static_cast<int>(sc_spec.dims.at(2));
   const int embed_dim = static_cast<int>(em_spec.dims.at(2));
+  if (num_prompts <= 0) {
+    throw std::runtime_error("Uni scores num_prompts must be > 0");
+  }
   if (embed_dim != vocab_dim) {
     throw std::runtime_error("Uni embed dim != vocab_npy dim");
   }
@@ -1775,7 +1819,9 @@ int run_pipeline_anything(
   std::vector<float> anchor_exp_scale(static_cast<size_t>(num_anchors), 1.0f);
   std::vector<float> anchor_bias(static_cast<size_t>(num_anchors), 0.0f);
   int offset_a = 0;
-  for (size_t lvl = 0; lvl < grid_sizes.size() && lvl < level_scales.size(); ++lvl) {
+  for (size_t lvl = 0;
+       lvl < grid_sizes.size() && lvl < level_scales.size() && lvl < level_biases.size();
+       ++lvl) {
     float es = level_scales[lvl];
     float bs = level_biases[lvl];
     for (int k = 0; k < grid_sizes[lvl] && offset_a < num_anchors; ++k, ++offset_a) {
@@ -1787,7 +1833,7 @@ int run_pipeline_anything(
   // Class-agnostic objectness + anchor tracking
   std::vector<float> obj_scores(static_cast<size_t>(num_anchors));
   for (int a = 0; a < num_anchors; ++a) {
-    const float* srow = scores.data() + static_cast<size_t>(a * num_prompts);
+    const float* srow = scores.data() + static_cast<size_t>(a) * static_cast<size_t>(num_prompts);
     obj_scores[static_cast<size_t>(a)] = *std::max_element(srow, srow + num_prompts);
   }
   // Encode anchor index by running NMS directly over anchors
@@ -1830,11 +1876,11 @@ int run_pipeline_anything(
   };
   std::vector<AnyDet> final_dets;
   for (int a : kept_anchors) {
-    const float* emb = embeds.data() + static_cast<size_t>(a * embed_dim);
+    const float* emb = embeds.data() + static_cast<size_t>(a) * static_cast<size_t>(embed_dim);
     int best_c = 0;
     float best_cos = -1e9f;
     for (int v = 0; v < vocab_rows; ++v) {
-      const float* vrow = vocab_bank.data() + static_cast<size_t>(v * vocab_dim);
+      const float* vrow = vocab_bank.data() + static_cast<size_t>(v) * static_cast<size_t>(vocab_dim);
       float dot = 0.0f;
       for (int d = 0; d < embed_dim; ++d) dot += emb[d] * vrow[d];
       if (dot > best_cos) {
@@ -2049,6 +2095,12 @@ int main(int argc, char** argv) {
             sequential_vram);
       }
       if (pipeline == "anything") {
+        if (!batch_jsonl.empty()) {
+          throw std::runtime_error("--pipeline anything does not support --batch-jsonl");
+        }
+        if (image_path.empty()) {
+          throw std::runtime_error("--pipeline anything requires --image");
+        }
         return run_pipeline_anything(
             ctx,
             image_path,
@@ -2080,13 +2132,17 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    if (iters < 1) {
+      throw std::runtime_error("--iters must be >= 1 in benchmark mode");
+    }
+
     auto t_start = std::chrono::steady_clock::now();
     PjrtContext ctx(plugin_path, client_opts);
     PjrtModelSession sess(
         ctx, manifest_path, vhlo_path, aot_path, aot_cache_path, save_aot_path, weights_override);
 
-    std::vector<PJRT_Buffer*> rt_input_bufs;
-    rt_input_bufs.reserve(sess.manifest.inputs.size());
+    PjrtBufferVecGuard rt_inputs_guard{ctx.api, {}};
+    rt_inputs_guard.bufs.reserve(sess.manifest.inputs.size());
     for (const auto& inp : sess.manifest.inputs) {
       auto bytes = read_binary_file(inp.path);
       const size_t expected = checked_expected_bytes(inp.dtype, inp.dims);
@@ -2095,30 +2151,28 @@ int main(int argc, char** argv) {
                                  std::to_string(bytes.size()) + ", expected " +
                                  std::to_string(expected));
       }
-      rt_input_bufs.push_back(
+      rt_inputs_guard.bufs.push_back(
           upload_buffer(ctx.api, ctx.client, ctx.device, bytes.data(), inp.dtype, inp.dims));
     }
 
-    std::vector<PJRT_Buffer*> final_outputs;
+    PjrtBufferVecGuard final_outputs_guard{ctx.api, {}};
     for (int i = 0; i < warmup; ++i) {
-      sess.execute_device_inputs(rt_input_bufs, false, final_outputs);
+      sess.execute_device_inputs(rt_inputs_guard.bufs, false, final_outputs_guard.bufs);
     }
 
     std::vector<double> lat_ms;
-    lat_ms.reserve(static_cast<size_t>(std::max(1, iters)));
+    lat_ms.reserve(static_cast<size_t>(iters));
     for (int i = 0; i < iters; ++i) {
       auto t0 = std::chrono::steady_clock::now();
-      sess.execute_device_inputs(rt_input_bufs, i == iters - 1, final_outputs);
+      sess.execute_device_inputs(rt_inputs_guard.bufs, i == iters - 1, final_outputs_guard.bufs);
       auto t1 = std::chrono::steady_clock::now();
       lat_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
 
-    for (size_t i = 0; i < final_outputs.size(); ++i) {
-      auto host_out = download_buffer_to_host(ctx.api, final_outputs[i]);
+    for (size_t i = 0; i < final_outputs_guard.bufs.size(); ++i) {
+      auto host_out = download_buffer_to_host(ctx.api, final_outputs_guard.bufs[i]);
       write_binary_file(sess.manifest.outputs[i].path, host_out.data(), host_out.size());
-      destroy_buffer(ctx.api, final_outputs[i]);
     }
-    for (PJRT_Buffer* b : rt_input_bufs) destroy_buffer(ctx.api, b);
 
     std::sort(lat_ms.begin(), lat_ms.end());
     double mean_ms = std::accumulate(lat_ms.begin(), lat_ms.end(), 0.0) / lat_ms.size();

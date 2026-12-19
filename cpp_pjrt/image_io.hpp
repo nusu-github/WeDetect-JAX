@@ -143,8 +143,8 @@ inline RgbImage load_jpeg_rgb(const std::string& path) {
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpeg_custom_error_exit;
 
-  // Plain raw buffer pointer declared before setjmp so longjmp never skips C++ destructors.
-  uint8_t* raw_rgb = nullptr;
+  // Plain raw buffer pointer declared volatile before setjmp per [csetjmp.syn].
+  uint8_t* volatile raw_rgb = nullptr;
   int out_w = 0;
   int out_h = 0;
 
@@ -168,6 +168,11 @@ inline RgbImage load_jpeg_rgb(const std::string& path) {
 
   out_w = static_cast<int>(cinfo.output_width);
   out_h = static_cast<int>(cinfo.output_height);
+  if (out_w <= 0 || out_h <= 0 || cinfo.output_width > 65535u || cinfo.output_height > 65535u) {
+    jpeg_destroy_decompress(&cinfo);
+    std::fclose(fp);
+    throw std::runtime_error("Unsupported JPEG dimensions in: " + path);
+  }
   const size_t row_stride = static_cast<size_t>(out_w) * 3;
   const size_t total_bytes = static_cast<size_t>(out_h) * row_stride;
   if (total_bytes > 0) {
@@ -220,9 +225,9 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
     throw std::runtime_error("png_create_info_struct failed");
   }
 
-  // Keep only POD pointers across setjmp/longjmp ([csetjmp.syn] UB-free cleanup).
-  uint8_t* rgba_raw = nullptr;
-  png_bytep* row_ptrs_raw = nullptr;
+  // Keep only volatile POD pointers across setjmp/longjmp ([csetjmp.syn] UB-free cleanup).
+  uint8_t* volatile rgba_raw = nullptr;
+  png_bytep* volatile row_ptrs_raw = nullptr;
   int width = 0;
   int height = 0;
 
@@ -238,8 +243,15 @@ inline RgbImage load_png_rgb(const std::string& path, uint8_t bg_value = 255) {
   png_set_sig_bytes(png_ptr, 8);
   png_read_info(png_ptr, info_ptr);
 
-  width = static_cast<int>(png_get_image_width(png_ptr, info_ptr));
-  height = static_cast<int>(png_get_image_height(png_ptr, info_ptr));
+  const png_uint_32 raw_w = png_get_image_width(png_ptr, info_ptr);
+  const png_uint_32 raw_h = png_get_image_height(png_ptr, info_ptr);
+  if (raw_w == 0 || raw_h == 0 || raw_w > 65535u || raw_h > 65535u) {
+    png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+    std::fclose(fp);
+    throw std::runtime_error("Unsupported PNG dimensions in: " + path);
+  }
+  width = static_cast<int>(raw_w);
+  height = static_cast<int>(raw_h);
   png_byte color_type = png_get_color_type(png_ptr, info_ptr);
   png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
 
@@ -453,8 +465,10 @@ inline LetterboxResult letterbox_image(
   res.ratio = std::min(
       static_cast<float>(target_h) / static_cast<float>(src.height),
       static_cast<float>(target_w) / static_cast<float>(src.width));
-  const int new_w = static_cast<int>(std::lround(static_cast<double>(src.width) * res.ratio));
-  const int new_h = static_cast<int>(std::lround(static_cast<double>(src.height) * res.ratio));
+  const int new_w = std::clamp(
+      static_cast<int>(std::lround(static_cast<double>(src.width) * res.ratio)), 1, target_w);
+  const int new_h = std::clamp(
+      static_cast<int>(std::lround(static_cast<double>(src.height) * res.ratio)), 1, target_h);
   const int dw = target_w - new_w;
   const int dh = target_h - new_h;
   const int left = dw / 2;
@@ -794,14 +808,15 @@ inline std::pair<std::vector<float>, std::pair<int, int>> load_npy_f32_2d(
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs) throw std::runtime_error("Failed to open .npy file: " + path);
 
-  char magic[6];
+  char magic[6]{};
   ifs.read(magic, 6);
-  if (std::memcmp(magic, "\x93NUMPY", 6) != 0) {
+  if (!ifs || ifs.gcount() != 6 || std::memcmp(magic, "\x93NUMPY", 6) != 0) {
     throw std::runtime_error("Invalid .npy magic header: " + path);
   }
   uint8_t major = 0, minor = 0;
   ifs.read(reinterpret_cast<char*>(&major), 1);
   ifs.read(reinterpret_cast<char*>(&minor), 1);
+  if (!ifs) throw std::runtime_error("Truncated .npy version header: " + path);
   uint32_t hdr_len = 0;
   if (major == 1) {
     uint16_t h16 = 0;
@@ -810,23 +825,37 @@ inline std::pair<std::vector<float>, std::pair<int, int>> load_npy_f32_2d(
   } else {
     ifs.read(reinterpret_cast<char*>(&hdr_len), 4);
   }
+  if (!ifs || hdr_len > (1u << 20)) {
+    throw std::runtime_error("Invalid or oversized .npy header: " + path);
+  }
   std::string hdr(hdr_len, '\0');
-  ifs.read(hdr.data(), hdr_len);
+  if (hdr_len > 0) ifs.read(hdr.data(), hdr_len);
+  if (!ifs) throw std::runtime_error("Truncated .npy header: " + path);
 
   if (hdr.find("<f4") == std::string::npos && hdr.find("float32") == std::string::npos) {
     throw std::runtime_error("Expected little-endian float32 (<f4) .npy file: " + path);
   }
+  if (hdr.find("'fortran_order': True") != std::string::npos ||
+      hdr.find("\"fortran_order\": true") != std::string::npos) {
+    throw std::runtime_error("Fortran-order .npy files are not supported: " + path);
+  }
   auto sp = hdr.find("'shape'");
   if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-  auto lp = hdr.find('(', sp);
-  auto rp = hdr.find(')', lp);
+  auto lp = (sp == std::string::npos) ? std::string::npos : hdr.find('(', sp);
+  auto rp = (lp == std::string::npos) ? std::string::npos : hdr.find(')', lp);
   if (sp == std::string::npos || lp == std::string::npos || rp == std::string::npos) {
     throw std::runtime_error("Failed to parse .npy shape header: " + path);
   }
   std::string shape_sub = hdr.substr(lp + 1, rp - lp - 1);
   auto comma = shape_sub.find(',');
+  if (comma == std::string::npos) {
+    throw std::runtime_error("Expected 2D .npy shape: " + path);
+  }
   int rows = std::stoi(shape_sub.substr(0, comma));
   int cols = std::stoi(shape_sub.substr(comma + 1));
+  if (rows <= 0 || cols <= 0) {
+    throw std::runtime_error("Invalid non-positive 2D .npy shape: " + path);
+  }
 
   std::vector<float> data(static_cast<size_t>(rows) * static_cast<size_t>(cols));
   ifs.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(float)));

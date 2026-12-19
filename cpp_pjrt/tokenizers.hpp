@@ -83,7 +83,8 @@ inline std::vector<Utf8Char> decode_utf8_spans(const std::string& s) {
 inline std::string read_text_file(const std::string& path) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs) throw std::runtime_error("Failed to open tokenizer file: " + path);
-  auto sz = ifs.tellg();
+  const std::streamoff sz = ifs.tellg();
+  if (sz < 0) throw std::runtime_error("Failed to determine tokenizer file size: " + path);
   ifs.seekg(0, std::ios::beg);
   std::string buf(static_cast<size_t>(sz), '\0');
   if (sz > 0 && !ifs.read(buf.data(), sz)) {
@@ -625,15 +626,17 @@ class XLMRobertaTokenizer {
     BatchEncoding out;
     out.num_prompts = static_cast<int>(prompts.size());
     out.seq_len = target_len;
-    out.input_ids.assign(static_cast<size_t>(out.num_prompts * target_len), kPadId);
-    out.attention_mask.assign(static_cast<size_t>(out.num_prompts * target_len), 0);
+    out.input_ids.assign(static_cast<size_t>(out.num_prompts) * static_cast<size_t>(target_len), kPadId);
+    out.attention_mask.assign(static_cast<size_t>(out.num_prompts) * static_cast<size_t>(target_len), 0);
 
     for (int r = 0; r < out.num_prompts; ++r) {
       const auto& ids = rows[static_cast<size_t>(r)];
       const int copy_n = std::min(target_len, static_cast<int>(ids.size()));
       for (int c = 0; c < copy_n; ++c) {
-        out.input_ids[static_cast<size_t>(r * target_len + c)] = ids[static_cast<size_t>(c)];
-        out.attention_mask[static_cast<size_t>(r * target_len + c)] = 1;
+        const size_t idx =
+            static_cast<size_t>(r) * static_cast<size_t>(target_len) + static_cast<size_t>(c);
+        out.input_ids[idx] = ids[static_cast<size_t>(c)];
+        out.attention_mask[idx] = 1;
       }
     }
     return out;
