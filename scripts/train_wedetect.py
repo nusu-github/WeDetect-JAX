@@ -91,7 +91,12 @@ def main() -> None:
     parser.add_argument("--ann-file", type=str, default="")
     parser.add_argument("--img-dir", type=str, default="")
     parser.add_argument("--class-texts", type=str, default="coco_zh")
-    parser.add_argument("--num-classes", type=int, default=80)
+    parser.add_argument(
+        "--num-classes",
+        type=int,
+        default=0,
+        help="Number of classes/prompts (0 -> 256 for uni_*, 80 otherwise).",
+    )
     parser.add_argument("--img-size", type=int, default=0)
     parser.add_argument("--batch-size-per-device", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=12)
@@ -124,13 +129,13 @@ def main() -> None:
     img_size = args.img_size if args.img_size > 0 else cfg.img_size
     if img_size != cfg.img_size:
         cfg = replace(cfg, img_size=img_size)
-    num_classes = 256 if is_uni else args.num_classes
+    num_classes = args.num_classes if args.num_classes > 0 else (256 if is_uni else 80)
 
     with jax.set_mesh(mesh):
         if is_open_vocab:
             if args.vision_checkpoint:
                 vis = load_vision_safetensors(
-                    args.variant, args.vision_checkpoint, dtype=jnp.float32, fused=False
+                    cfg, args.vision_checkpoint, dtype=jnp.float32, fused=False
                 )
             else:
                 vis = WeDetectVisionTower(cfg, fused=False, rngs=nnx.Rngs(0))
@@ -149,7 +154,7 @@ def main() -> None:
         else:
             if args.vision_checkpoint:
                 prop = load_proposal_safetensors(
-                    args.variant,
+                    cfg,
                     args.vision_checkpoint,
                     dtype=jnp.float32,
                     fused=False,
@@ -199,7 +204,7 @@ def main() -> None:
                 img_scale=(img_size, img_size),
                 max_num_samples=num_classes,
                 use_mask_refine=(mode == "ov_mask_refine"),
-                class_agnostic=is_uni,
+                class_agnostic=(is_uni and num_classes == 1),
                 close_mosaic=False,
             )
             stage2_source = COCOGrainSource(
@@ -209,14 +214,14 @@ def main() -> None:
                 img_scale=(img_size, img_size),
                 max_num_samples=num_classes,
                 use_mask_refine=(mode == "ov_mask_refine"),
-                class_agnostic=is_uni,
+                class_agnostic=(is_uni and num_classes == 1),
                 close_mosaic=True,
             )
             steps_per_epoch = max(len(src_stage1) // global_batch, 1)
             total_steps = (
                 args.max_steps if args.max_steps > 0 else steps_per_epoch * max(args.epochs, 1)
             )
-            grain_iter = build_wedetect_grain_iterator(src_stage1, batch_size=global_batch)
+            grain_iter = None
 
         optimizer, _, lr_sched = build_wedetect_optimizer(
             train_pair,
@@ -232,28 +237,43 @@ def main() -> None:
         replicate_nnx_on_mesh(train_pair, mesh)
         replicate_nnx_on_mesh(optimizer, mesh)
 
-        out_dir = Path(args.output_dir)
+        out_dir = Path(args.output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        switch_step = max(args.epochs - args.close_mosaic_epochs, 0) * steps_per_epoch
         start_step = 0
         if args.resume and (out_dir / "orbax").exists():
+            from orbax.checkpoint.experimental import v1 as ocp
+
+            with ocp.training.Checkpointer(str(out_dir / "orbax")) as ckptr:
+                resume_step = ckptr.latest.step if ckptr.latest is not None else 0
+            in_stage2 = stage2_source is not None and (
+                args.close_mosaic_epochs >= args.epochs or resume_step >= switch_step
+            )
+            if stage2_source is not None and in_stage2:
+                grain_iter = build_wedetect_grain_iterator(stage2_source, batch_size=global_batch)
+                switched_mosaic = True
+            else:
+                if grain_iter is None:
+                    grain_iter = build_wedetect_grain_iterator(src_stage1, batch_size=global_batch)
+                switched_mosaic = False
             start_step = restore_orbax_v1_checkpoint(
                 out_dir / "orbax", train_pair, optimizer, grain_iterator=grain_iter
             )
+        else:
+            if stage2_source is not None and args.close_mosaic_epochs >= args.epochs:
+                grain_iter = build_wedetect_grain_iterator(stage2_source, batch_size=global_batch)
+                switched_mosaic = True
+            else:
+                if grain_iter is None:
+                    grain_iter = build_wedetect_grain_iterator(src_stage1, batch_size=global_batch)
+                switched_mosaic = False
 
         step_fn = make_wedetect_train_step(
             mode=mode, num_classes=num_classes, global_batch_size=global_batch
         )
 
-        switch_step = max(args.epochs - args.close_mosaic_epochs, 0) * steps_per_epoch
-        switched_mosaic = False
-
         for step in range(start_step + 1, total_steps + 1):
-            if (
-                not switched_mosaic
-                and stage2_source is not None
-                and switch_step > 0
-                and step > switch_step
-            ):
+            if not switched_mosaic and stage2_source is not None and step > switch_step:
                 grain_iter = build_wedetect_grain_iterator(stage2_source, batch_size=global_batch)
                 switched_mosaic = True
 
@@ -275,6 +295,15 @@ def main() -> None:
                 save_orbax_v1_checkpoint(
                     out_dir / "orbax", step, train_pair, optimizer, grain_iterator=grain_iter
                 )
+
+        if (
+            mode == "closed_set"
+            and isinstance(train_pair.vision, WeDetectProposalTower)
+            and train_pair.vision.adapter is None
+        ):
+            emb = train_pair.vision.embeddings[...]
+            norm = jnp.maximum(jnp.linalg.norm(emb, axis=-1, keepdims=True), 1e-12)
+            train_pair.vision.embeddings[...] = emb / norm
 
         save_nnx_safetensors(
             train_pair.vision, out_dir / f"wedetect_{args.variant}_{mode}_vision.safetensors"

@@ -160,11 +160,17 @@ def main() -> None:
     from wedetect_jax.models.convnext import set_convnext_approx_gelu
     from wedetect_jax.postprocess import letterbox_pil
     from wedetect_jax.runtime import enable_xla_persistent_cache
-    from wedetect_jax.weights import load_text_safetensors, load_vision_safetensors
+    from wedetect_jax.weights import (
+        load_text_safetensors,
+        load_vision_safetensors,
+        save_nnx_safetensors,
+    )
 
     enable_xla_persistent_cache(ROOT / ".jax_cache")
     coco_gt = COCO(args.ann_file)
-    img_ids = sorted(coco_gt.getImgIds())[: args.num_images]
+    img_ids = sorted(coco_gt.getImgIds())
+    if args.num_images > 0:
+        img_ids = img_ids[: args.num_images]
     img_root = Path(args.img_dir)
     records: list[tuple[int, str]] = [
         (iid, str(img_root / coco_gt.loadImgs([iid])[0]["file_name"])) for iid in img_ids
@@ -290,10 +296,17 @@ def main() -> None:
             first_im = Image.open(records[0][1]).convert("RGB")
             nhwc_0, _, _, _ = letterbox_pil(first_im, (cfg.img_size, cfg.img_size))
             pjrt_dir = td_path / f"pjrt_{variant}_coco80"
+            pjrt_sf = (
+                vis_fp16_sf
+                if vis_fp16_sf.is_file()
+                else save_nnx_safetensors(
+                    vis_fp16, td_path / f"wedetect_{variant}_vision_jax_fused_fp16.safetensors"
+                )
+            )
             exp_info = export_nnx_module_for_pjrt(
                 vis_fp16,
                 lambda m, im, tf: m(im, tf, normalize_text=False),
-                safetensors_path=vis_fp16_sf,
+                safetensors_path=pjrt_sf,
                 sample_inputs=[
                     ("image", jnp.asarray(nhwc_0, dtype=jnp.float16)),
                     ("txt_feats", txt_feats_jax.astype(jnp.float16)),

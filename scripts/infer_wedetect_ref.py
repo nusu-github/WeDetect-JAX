@@ -20,10 +20,16 @@ from wedetect_jax.weights import load_proposal_safetensors, load_ref_safetensors
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _default_ref_ckpt(variant: str) -> Path:
-    fp8 = ROOT / f"checkpoints_jax/ref/wedetect_ref_{variant}_jax_fused_fp8.safetensors"
-    bf16 = ROOT / f"checkpoints_jax/ref/wedetect_ref_{variant}_jax_bf16.safetensors"
-    return bf16 if bf16.is_file() else fp8
+def _default_ref_ckpt(variant: str, compute_capability: tuple[int, int]) -> Path:
+    ref_dir = ROOT / "checkpoints_jax/ref"
+    w4 = ref_dir / f"wedetect_ref_{variant}_jax_fused_w4a16_fp16.safetensors"
+    fp8 = ref_dir / f"wedetect_ref_{variant}_jax_fused_fp8.safetensors"
+    bf16 = ref_dir / f"wedetect_ref_{variant}_jax_bf16.safetensors"
+    cands = (w4, bf16, fp8) if compute_capability < (8, 9) else (fp8, bf16, w4)
+    for p in cands:
+        if p.is_file():
+            return p
+    return bf16
 
 
 def main() -> None:
@@ -86,7 +92,11 @@ def main() -> None:
         )
         proposals = rescale_bboxes(props["bboxes"], ratio, offset, ori)
 
-    ref_ckpt = Path(args.ref_checkpoint) if args.ref_checkpoint else _default_ref_ckpt(args.variant)
+    ref_ckpt = (
+        Path(args.ref_checkpoint)
+        if args.ref_checkpoint
+        else _default_ref_ckpt(args.variant, prof.compute_capability)
+    )
     ref_model = load_ref_safetensors(
         args.variant,
         ref_ckpt,
@@ -97,6 +107,11 @@ def main() -> None:
 
     if args.generative:
         num_obj_tokens = args.query.count("<object>")
+        if num_obj_tokens > proposals.shape[0]:
+            raise ValueError(
+                f"Query contains {num_obj_tokens} <object> tokens, "
+                f"but only {proposals.shape[0]} proposals were provided/found."
+            )
         gen_boxes = (
             proposals[:num_obj_tokens] if num_obj_tokens > 0 else np.zeros((0, 4), np.float32)
         )

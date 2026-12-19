@@ -19,8 +19,9 @@ import numpy as np
 from PIL import Image
 
 from wedetect_jax.config import Qwen3VLRefConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
-from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs
+from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs, smart_resize
 from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
+from wedetect_jax.runtime import detect_gpu_profile
 from wedetect_jax.training import (
     RefSFTGrainSource,
     build_ref_grain_iterator,
@@ -129,6 +130,12 @@ def main() -> None:
     parser.add_argument(
         "--remat", action="store_true", help="Enable nnx.remat gradient checkpointing."
     )
+    parser.add_argument(
+        "--attn-impl",
+        choices=["auto", "cudnn", "turing_chunked", "xla"],
+        default="auto",
+        help="Attention backend ('auto' follows detect_gpu_profile()).",
+    )
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--output-dir", type=str, default="work_dirs/wedetect_ref_jax")
@@ -137,12 +144,15 @@ def main() -> None:
     args = parser.parse_args()
 
     stage: Literal[1, 2, 3] = args.stage  # type: ignore[assignment]
+    prof = detect_gpu_profile()
+    attn_impl = prof.ref_attn_impl if args.attn_impl == "auto" else args.attn_impl
     mesh = make_data_mesh()
     global_batch = args.batch_size_per_device * len(mesh.devices)
 
     resized_hw = (128, 128) if args.synthetic_smoke else (args.resized_h, args.resized_w)
-    grid_hm = resized_hw[0] // 32
-    grid_wm = resized_hw[1] // 32
+    h_bar, w_bar = smart_resize(resized_hw[0], resized_hw[1], factor=32, min_pixels=32 * 32)
+    grid_hm = h_bar // 32
+    grid_wm = w_bar // 32
 
     with jax.set_mesh(mesh):
         if args.synthetic_smoke and not args.checkpoint:
@@ -174,7 +184,8 @@ def main() -> None:
             model = load_ref_safetensors(
                 args.variant,
                 args.checkpoint,
-                dtype=jnp.bfloat16,
+                dtype=prof.ref_dtype,
+                attn_impl=attn_impl,  # type: ignore[arg-type]
                 fused_proj=False,
                 prune_last_layer=(stage == 3),
             )
@@ -182,8 +193,9 @@ def main() -> None:
             cfg = Qwen3VLRefConfig.from_variant(args.variant)
             model = WeDetectRefModel(
                 cfg,
-                dtype=jnp.bfloat16,
-                param_dtype=jnp.bfloat16,
+                dtype=prof.ref_dtype,
+                param_dtype=prof.ref_dtype,
+                attn_impl=attn_impl,  # type: ignore[arg-type]
                 prune_last_layer=(stage == 3),
                 use_remat=args.remat,
                 rngs=nnx.Rngs(0),

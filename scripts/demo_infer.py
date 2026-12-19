@@ -188,9 +188,15 @@ def main() -> None:
     )
     proposals = rescale_bboxes(props["bboxes"], ratio, offset, ori_shape)
 
+    ref_dir = ROOT / "checkpoints_jax/ref"
+    w4 = ref_dir / f"wedetect_ref_{ref_var}_jax_fused_w4a16_fp16.safetensors"
+    fp8 = ref_dir / f"wedetect_ref_{ref_var}_jax_fused_fp8.safetensors"
+    bf16 = ref_dir / f"wedetect_ref_{ref_var}_jax_bf16.safetensors"
+    cands = (w4, bf16, fp8) if prof.compute_capability < (8, 9) else (fp8, bf16, w4)
+    ref_ckpt = next((p for p in cands if p.is_file()), bf16)
     ref_model = load_ref_safetensors(
         ref_var,
-        ROOT / f"checkpoints_jax/ref/wedetect_ref_{ref_var}_jax_bf16.safetensors",
+        ref_ckpt,
         dtype=ref_dtype,
         attn_impl=prof.ref_attn_impl,  # type: ignore[arg-type]
         fused_proj=True,
@@ -199,6 +205,11 @@ def main() -> None:
 
     if args.mode == "ref-gen":
         n_obj = args.query.count("<object>")
+        if n_obj > proposals.shape[0]:
+            raise ValueError(
+                f"Query contains {n_obj} <object> tokens, "
+                f"but only {proposals.shape[0]} proposals were found."
+            )
         gen_boxes = proposals[:n_obj] if n_obj > 0 else np.zeros((0, 4), dtype=np.float32)
         prep = prepare_ref_inputs(
             image=img_pil,

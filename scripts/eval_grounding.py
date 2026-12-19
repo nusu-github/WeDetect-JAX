@@ -106,7 +106,10 @@ def _evaluate_refcoco_multi_split(
 
     uniq_rels = sorted(by_img.keys())
     if not proposals_map:
-        uniq_paths = [img_dir / rel for rel in uniq_rels]
+        uniq_paths = [
+            (img_dir / rel) if (img_dir / rel).is_file() else (img_dir / Path(rel).name)
+            for rel in uniq_rels
+        ]
         proposals_map = _extract_proposals_with_uni(
             uni_variant, uni_ckpt, uniq_paths, detector_dtype
         )
@@ -230,7 +233,14 @@ def main() -> None:
             proposals_map = json.load(fp)
 
     if args.recall:
-        with open(args.ann_file, encoding="utf-8") as fp:
+        ann_p = Path(args.ann_file)
+        if not ann_p.is_file():
+            raise ValueError(f"--recall requires a JSON file for --ann-file, got {ann_p}")
+        if not proposals_map:
+            raise ValueError(
+                "--recall requires --proposals-json pointing to a valid proposals JSON"
+            )
+        with open(ann_p, encoding="utf-8") as fp:
             data = json.load(fp)
         gts: list[np.ndarray] = []
         props: list[np.ndarray] = []
@@ -256,10 +266,13 @@ def main() -> None:
         print("Proposal Recall:", eval_recalls(gts, props, proposal_nums=(100,)))
         return
 
+    ref_dir = ROOT / "checkpoints_jax/ref"
+    w4 = ref_dir / f"wedetect_ref_{args.variant}_jax_fused_w4a16_fp16.safetensors"
+    fp8 = ref_dir / f"wedetect_ref_{args.variant}_jax_fused_fp8.safetensors"
+    bf16 = ref_dir / f"wedetect_ref_{args.variant}_jax_bf16.safetensors"
+    cands = (w4, bf16, fp8) if prof.compute_capability < (8, 9) else (fp8, bf16, w4)
     ref_ckpt = (
-        Path(args.checkpoint)
-        if args.checkpoint
-        else ROOT / f"checkpoints_jax/ref/wedetect_ref_{args.variant}_jax_bf16.safetensors"
+        Path(args.checkpoint) if args.checkpoint else next((p for p in cands if p.is_file()), bf16)
     )
     ref_model = load_ref_safetensors(
         args.variant,
@@ -384,17 +397,29 @@ def main() -> None:
             cand_arr = np.asarray(cand_raw, dtype=np.float32).reshape(-1, 4)[:100]
             by_img_cand[(fname, cand_arr.tobytes())].append(it)
 
+        missing_paths = [
+            resolved_paths[fname]
+            for (fname, cand_bytes), _ in by_img_cand.items()
+            if len(cand_bytes) == 0 and resolved_paths[fname].is_file()
+        ]
+        extracted_fallback = (
+            _extract_proposals_with_uni(
+                args.uni_variant, uni_ckpt, missing_paths, prof.detector_dtype
+            )
+            if missing_paths
+            else {}
+        )
+
         t0 = time.perf_counter()
         raw_scored: dict[Any, tuple[np.ndarray, np.ndarray]] = {}
         pred_lookup: dict[Any, list[list[float]]] = {}
         for g_idx, ((fname, cand_bytes), group_items) in enumerate(by_img_cand.items()):
             im_path = resolved_paths[fname]
             cand = np.frombuffer(cand_bytes, dtype=np.float32).reshape(-1, 4).copy()
-            if cand.shape[0] == 0 and im_path.is_file():
-                cand_map = _extract_proposals_with_uni(
-                    args.uni_variant, uni_ckpt, [im_path], prof.detector_dtype
-                )
-                cand = np.asarray(cand_map[str(im_path)], dtype=np.float32).reshape(-1, 4)[:100]
+            if cand.shape[0] == 0 and str(im_path) in extracted_fallback:
+                cand = np.asarray(extracted_fallback[str(im_path)], dtype=np.float32).reshape(
+                    -1, 4
+                )[:100]
             with Image.open(im_path) as pil_im:
                 w_f, h_f = float(pil_im.size[0]), float(pil_im.size[1])
             if cand.shape[0] > 0:
@@ -455,8 +480,11 @@ def main() -> None:
         subsets = {k: v for k, v in subsets.items() if k in ODINW13_NAMES}
     aps: list[float] = []
     per_ds: dict[str, dict[str, float]] = {}
+    dataset_keyed_props = bool(proposals_map) and all(
+        isinstance(v, dict) for v in proposals_map.values()
+    )
     for sub_name, sub_cfg in subsets.items():
-        sub_props = proposals_map.get(sub_name, proposals_map)
+        sub_props = proposals_map.get(sub_name, {}) if dataset_keyed_props else proposals_map
         if not sub_props:
             with open(sub_cfg["ann_path"], encoding="utf-8") as fp:
                 ims = json.load(fp).get("images", [])[: (args.num_images or None)]

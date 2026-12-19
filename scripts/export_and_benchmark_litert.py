@@ -192,7 +192,7 @@ def main() -> None:
                 e2e_path, {"image": img_nhwc, "txt_feats": txt_feats}, warmup=2, iters=5
             )
             valid_cnt = int(
-                np.sum(next(o for o in outs_e2e if o.ndim == 1 and o.dtype == np.int32))
+                np.sum([o for o in outs_e2e if o.ndim == 1 and o.dtype == np.int32][-1])
             )
             entry["npu_static_w8a8"] = {"size_mb": round(npu_path.stat().st_size / 1e6, 2)}
             entry["e2e_with_nms_wi8"] = {

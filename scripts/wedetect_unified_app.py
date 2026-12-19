@@ -8,6 +8,7 @@ Port & expansion of ``wedetect_anything/app.py`` providing:
 """
 
 import argparse
+import gc
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +53,22 @@ class WeDetectUnifiedEngine:
         self._ov_cache: dict[str, tuple[Any, Any, Any, Any]] = {}
         self._ref_cache: dict[str, tuple[Any, CachedRefGrounder]] = {}
 
+    def _resolve_ref_ckpt(self, variant: str) -> Path:
+        ref_dir = ROOT / "checkpoints_jax/ref"
+        w4 = ref_dir / f"wedetect_ref_{variant}_jax_fused_w4a16_fp16.safetensors"
+        fp8 = ref_dir / f"wedetect_ref_{variant}_jax_fused_fp8.safetensors"
+        bf16 = ref_dir / f"wedetect_ref_{variant}_jax_bf16.safetensors"
+        cands = (w4, bf16, fp8) if self.prof.compute_capability < (8, 9) else (fp8, bf16, w4)
+        for p in cands:
+            if p.is_file():
+                return p
+        return bf16
+
     def _get_uni(self, variant: str) -> tuple[Any, Any]:
         if variant not in self._uni_cache:
+            if self._uni_cache:
+                self._uni_cache.clear()
+                gc.collect()
             m = load_proposal_safetensors(
                 variant,
                 ROOT / f"checkpoints_jax/wedetect/wedetect_{variant}_uni_jax.safetensors",
@@ -65,6 +80,9 @@ class WeDetectUnifiedEngine:
 
     def _get_ov(self, variant: str) -> tuple[Any, Any, Any, Any]:
         if variant not in self._ov_cache:
+            if self._ov_cache:
+                self._ov_cache.clear()
+                gc.collect()
             cfg = WeDetectConfig.from_variant(variant)
             tm = load_text_safetensors(
                 cfg.language_variant,
@@ -84,9 +102,12 @@ class WeDetectUnifiedEngine:
 
     def _get_ref(self, variant: str) -> tuple[Any, CachedRefGrounder]:
         if variant not in self._ref_cache:
+            if self._ref_cache:
+                self._ref_cache.clear()
+                gc.collect()
             rm = load_ref_safetensors(
                 variant,
-                ROOT / f"checkpoints_jax/ref/wedetect_ref_{variant}_jax_bf16.safetensors",
+                self._resolve_ref_ckpt(variant),
                 dtype=self.prof.ref_dtype,
                 attn_impl=self.prof.ref_attn_impl,  # type: ignore[arg-type]
                 fused_proj=True,
@@ -123,7 +144,7 @@ class WeDetectUnifiedEngine:
             level_scales=scales,  # type: ignore[arg-type]
             level_biases=biases,  # type: ignore[arg-type]
             iou_thr=float(iou_thr),
-            max_proposals=topk,
+            max_proposals=int(topk),
             match_thr=float(score_thr),
         )
         boxes = rescale_bboxes(res["bboxes"], ratio, offset, ori)
@@ -193,11 +214,16 @@ class WeDetectUnifiedEngine:
         ref_model, grounder = self._get_ref(ref_variant)
         if task_mode == "Generative Region VLM (<object>)":
             n_obj = query.count("<object>")
+            if n_obj > proposals.shape[0]:
+                return (
+                    rgb,
+                    f"Query contains {n_obj} <object> tokens, but only {proposals.shape[0]} proposals were found.",
+                )
             g_boxes = proposals[:n_obj] if n_obj > 0 else np.zeros((0, 4), dtype=np.float32)
             prep = prepare_ref_inputs(
                 image=rgb, proposals_xyxy=g_boxes, query=query, mode="generative"
             )
-            reply, _ = generate_text(ref_model, prep, max_new_tokens=max_new_tokens)
+            reply, _ = generate_text(ref_model, prep, max_new_tokens=int(max_new_tokens))
             vis = (
                 plot_bounding_boxes(
                     rgb, g_boxes, labels=[f"<object #{i}>" for i in range(g_boxes.shape[0])]
@@ -207,9 +233,10 @@ class WeDetectUnifiedEngine:
             )
             return vis, reply
 
-        scores = grounder.score_queries_on_image(rgb, proposals, [query])[0]
         if proposals.shape[0] == 0:
             return rgb, "No proposals found."
+        clean_query = query.replace("<object>", "object").strip() or "object"
+        scores = grounder.score_queries_on_image(rgb, proposals, [clean_query])[0]
         keep = scores >= float(score_thr)
         if not np.any(keep):
             best = int(np.argmax(scores))
@@ -218,9 +245,11 @@ class WeDetectUnifiedEngine:
         else:
             p_boxes = proposals[keep]
             p_scores = scores[keep]
-        vis = plot_bounding_boxes(rgb, p_boxes, labels=[query] * p_boxes.shape[0], scores=p_scores)
+        vis = plot_bounding_boxes(
+            rgb, p_boxes, labels=[clean_query] * p_boxes.shape[0], scores=p_scores
+        )
         lines = [
-            f"{query}: {float(s):.3f} {np.round(b, 1).tolist()}"
+            f"{clean_query}: {float(s):.3f} {np.round(b, 1).tolist()}"
             for s, b in zip(p_scores, p_boxes, strict=True)
         ]
         return vis, "\n".join(lines)
