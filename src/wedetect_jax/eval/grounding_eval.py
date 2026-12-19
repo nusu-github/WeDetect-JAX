@@ -14,6 +14,8 @@ Supported benchmarks:
   6. ``odinw13`` & 7. ``odinw35``: Object Detection in the Wild multi-dataset macro ``mAP``
 """
 
+from __future__ import annotations
+
 import contextlib
 import io
 import unicodedata
@@ -21,15 +23,16 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
-from pycocotools.coco import COCO  # type: ignore[import-untyped]
-from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
+
+if TYPE_CHECKING:
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
 
 from wedetect_jax.data.vocab import COCO_CLASSES_EN, COCO_ID_MAP
 from wedetect_jax.eval.coco_eval import evaluate_coco_predictions, xyxy_to_xywh_list
@@ -171,8 +174,12 @@ def compute_d3_metrics(
     detections_json: list[dict[str, Any]],
     *,
     quiet: bool = True,
+    evaluated_img_ids: Sequence[int] | None = None,
 ) -> dict[str, float]:
     """Exact port of ``DODCocoMetric.compute_metrics`` including word-length mAP breakdown."""
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
+    from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
+
     gt = COCO(str(coco_gt)) if isinstance(coco_gt, (str, Path)) else coco_gt
     if not detections_json:
         return {
@@ -190,6 +197,8 @@ def compute_d3_metrics(
     with cm:
         dt = gt.loadRes(detections_json)
         ev = COCOeval(gt, dt, "bbox")
+        if evaluated_img_ids is not None:
+            ev.params.imgIds = list(evaluated_img_ids)
         ev.evaluate()
         ev.accumulate()
         ev.summarize()
@@ -728,7 +737,7 @@ def postprocess_multiquery_grounding(
         best_scores = score_mat[np.arange(props.shape[0]), best_labels]
         boxes, scores, labels = props, best_scores, best_labels
         if apply_nms:
-            one_hot_scores = np.zeros_like(score_mat)
+            one_hot_scores = np.full_like(score_mat, -np.inf)
             one_hot_scores[np.arange(props.shape[0]), labels] = scores
             nms = host_batched_nms(
                 boxes,
@@ -803,6 +812,8 @@ def evaluate_coco_style_grounding(
     visualize_dir: str | Path | None = None,
 ) -> dict[str, float]:
     """Run ``WeDetect-Ref`` grounding on COCO, ODinW, or D3 COCO-format JSON datasets."""
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
+
     coco_gt = COCO(str(ann_file))
     cats = coco_gt.loadCats(coco_gt.getCatIds())
     cats_sorted = sorted(cats, key=lambda c: c["id"])
@@ -879,8 +890,8 @@ def evaluate_coco_style_grounding(
             vis_im.save(vis_root / f"{vis_i}_pred.png")
 
     if is_d3:
-        return compute_d3_metrics(coco_gt, detections, quiet=False)
-    return evaluate_coco_predictions(coco_gt, detections, quiet=False)
+        return compute_d3_metrics(coco_gt, detections, quiet=False, evaluated_img_ids=img_ids)
+    return evaluate_coco_predictions(coco_gt, detections, quiet=False, evaluated_img_ids=img_ids)
 
 
 __all__ = [

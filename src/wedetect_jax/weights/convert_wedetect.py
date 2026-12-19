@@ -80,10 +80,10 @@ def load_pth_state_dict(pth_path: str | Path) -> dict[str, np.ndarray]:
     out: dict[str, np.ndarray] = {}
     for k, v in sd.items():
         if hasattr(v, "detach"):
-            arr = v.detach().cpu().numpy()
-            if arr.dtype == np.float16 or str(v.dtype) == "torch.bfloat16":
-                arr = v.detach().float().cpu().numpy()
-            out[k] = arr
+            t = v.detach()
+            if str(t.dtype) in ("torch.float16", "torch.bfloat16"):
+                t = t.float()
+            out[k] = t.cpu().numpy()
     return out
 
 

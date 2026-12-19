@@ -184,9 +184,12 @@ def apply_qwix_fp8_ptq(
     """
     if "int8" in weight_qtype and _has_float16_params(module):
         mode = "w8a8" if act_qtype and "int8" in act_qtype else "w8a16"
-        quantize_linears_int8(
-            module, include_regex=DEFAULT_REF_QUANT_REGEX, mode=mode, out_dtype=jnp.float16
+        inc_regex = (
+            DEFAULT_REF_QUANT_REGEX
+            if module_path_regex == SAFE_QWIX_PTQ_REGEX
+            else module_path_regex
         )
+        quantize_linears_int8(module, include_regex=inc_regex, mode=mode, out_dtype=jnp.float16)
         return module
 
     rules = [

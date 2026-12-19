@@ -174,7 +174,8 @@ def extract_retrieval_embeddings(
         images = images[:num_images]
 
     img_size = proposal_model.cfg.img_size
-    grid = (25600, 6400, 1600) if img_size == 1280 else (6400, 1600, 400)
+    s0, s1, s2 = proposal_model.cfg.strides
+    grid = ((img_size // s0) ** 2, (img_size // s1) ** 2, (img_size // s2) ** 2)
     logit_scales = np.array(
         [
             float(np.asarray(jax.device_get(c.logit_scale[...])).reshape(()))

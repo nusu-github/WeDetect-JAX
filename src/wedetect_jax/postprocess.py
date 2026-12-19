@@ -1,5 +1,6 @@
 """Image pre-processing, static-shape JAX NMS, bug-free host NMS, and WeDetect-Anything matching."""
 
+import functools
 from collections.abc import Sequence
 
 import jax
@@ -381,7 +382,7 @@ def proposal_nms_and_vocab_match(
     }
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("obj_thr", "iou_thr", "keep_top_k", "match_thr"))
 @jaxtyped(typechecker=beartype)
 def match_proposals_on_device(
     scores: Float[Array, "n p"],

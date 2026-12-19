@@ -27,7 +27,7 @@ from wedetect_jax.models.qwen3_vl_preprocess import (
     load_qwen3_vl_tokenizer,
 )
 from wedetect_jax.models.roi_align import roi_align_nhwc
-from wedetect_jax.runtime.quantize_int8 import _explicit_safe_gather
+from wedetect_jax.runtime.quantize_int8 import QuantizedEmbed, _explicit_safe_gather
 from wedetect_jax.types import RefKVCache, RefVisualCache
 
 AttnImpl = Literal["cudnn", "xla", "turing_chunked"] | None
@@ -1053,7 +1053,7 @@ class WeDetectRefModel(nnx.Module):
         """Project decoder hidden states ``(..., D)`` to vocabulary logits ``(..., V)`` in float32."""
         if self.lm_head is not None:
             return self.lm_head(hidden).astype(jnp.float32)
-        if hasattr(self.embed_tokens, "attend"):
+        if isinstance(self.embed_tokens, QuantizedEmbed):
             return self.embed_tokens.attend(hidden)
         emb_w = self.embed_tokens.embedding[...].astype(hidden.dtype)
         return jnp.einsum("...d,vd->...v", hidden, emb_w, preferred_element_type=jnp.float32)
@@ -1431,30 +1431,43 @@ class WeDetectRefModel(nnx.Module):
             and interp_indices is not None
             and interp_weights is not None
             and vision_pos_ids is not None
-            and bboxes is not None
-            and ori_wh is not None
             and image_token_indices is not None
-            and object_token_indices is not None
             and image_token_indices.shape[0] > 0
         ):
-            vcache = self.encode_image_and_rois(
-                pixel_values=pixel_values,
-                interp_indices=interp_indices,
-                interp_weights=interp_weights,
-                vision_pos_ids=vision_pos_ids,
-                bboxes=bboxes,
-                ori_wh=ori_wh,
-                grid_hm=grid_hm,
-                grid_wm=grid_wm,
-            )
-            inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
-                vcache.img_tokens.astype(model_dtype)
-            )
-            if object_token_indices.shape[0] > 0:
+            if (
+                bboxes is not None
+                and ori_wh is not None
+                and object_token_indices is not None
+                and object_token_indices.shape[0] > 0
+            ):
+                vcache = self.encode_image_and_rois(
+                    pixel_values=pixel_values,
+                    interp_indices=interp_indices,
+                    interp_weights=interp_weights,
+                    vision_pos_ids=vision_pos_ids,
+                    bboxes=bboxes,
+                    ori_wh=ori_wh,
+                    grid_hm=grid_hm,
+                    grid_wm=grid_wm,
+                )
+                inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
+                    vcache.img_tokens.astype(model_dtype)
+                )
                 inputs_embeds = inputs_embeds.at[0, object_token_indices, :].set(
                     vcache.obj_tokens.astype(model_dtype)
                 )
-            deepstack_targets.append((image_token_indices, vcache.deepstack_embeds))
+                deepstack_targets.append((image_token_indices, vcache.deepstack_embeds))
+            else:
+                img_embeds, img_deepstack = self.visual(
+                    pixel_values.astype(model_dtype),
+                    interp_indices,
+                    interp_weights,
+                    vision_pos_ids,
+                )
+                inputs_embeds = inputs_embeds.at[0, image_token_indices, :].set(
+                    img_embeds.astype(model_dtype)
+                )
+                deepstack_targets.append((image_token_indices, img_deepstack))
 
         if (
             video_pixel_values is not None
@@ -1777,6 +1790,7 @@ def sample_next_token(
     top_p: float = 1.0,
 ) -> jax.Array:
     """Sample or argmax next token ``(B, 1)`` int32 from ``(B, V)`` float32 logits."""
+    logits = logits.astype(jnp.float32)
     if temperature <= 0.0 or rng_key is None:
         return jnp.argmax(logits, axis=-1, keepdims=True).astype(jnp.int32)
 

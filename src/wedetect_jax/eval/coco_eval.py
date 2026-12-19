@@ -1,5 +1,7 @@
 """COCO val2017 mAP evaluator supporting JAX GPU (batched), LiteRT, Direct PJRT, and horizontal-flip TTA."""
 
+from __future__ import annotations
+
 import contextlib
 import io
 import json
@@ -7,14 +9,15 @@ import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
-from pycocotools.coco import COCO  # type: ignore[import-untyped]
-from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
+
+if TYPE_CHECKING:
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
 
 from wedetect_jax.data.vocab import COCO_ID_MAP, load_class_texts
 from wedetect_jax.models.wedetect import WeDetectVisionTower
@@ -50,8 +53,11 @@ def evaluate_coco_predictions(
     evaluated_img_ids: Sequence[int] | None = None,
 ) -> dict[str, float]:
     """Run ``pycocotools.cocoeval.COCOeval`` on COCO-format bbox dicts."""
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
+    from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
+
     if isinstance(coco_gt, (str, Path)):
-        with contextlib.redirect_stdout(io.StringIO() if quiet else None):  # type: ignore[arg-type]
+        with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
             gt = COCO(str(coco_gt))
     else:
         gt = coco_gt
@@ -118,7 +124,10 @@ def run_coco_val_eval(
     quiet: bool = False,
 ) -> tuple[dict[str, float], list[dict[str, Any]]]:
     """Evaluate ``WeDetectVisionTower`` on COCO-format datasets with batched GPU + multi-core CPU."""
-    with contextlib.redirect_stdout(io.StringIO() if quiet else None):  # type: ignore[arg-type]
+    from pycocotools.coco import COCO  # type: ignore[import-untyped]
+    from pycocotools.cocoeval import COCOeval  # type: ignore[import-untyped]
+
+    with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
         coco_gt = COCO(str(ann_file))
     img_ids = sorted(coco_gt.getImgIds())
     if num_images > 0:

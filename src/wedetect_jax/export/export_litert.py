@@ -450,8 +450,8 @@ def export_odml_qat_to_litert(
 ) -> Path:
     """Convert a Qwix ``OdmlQatProvider`` trained NNX module to QDQ ``.tflite`` (``strict_qdq_mode``)."""
     _, qat_state = nnx.split(qat_module)
-    q_params = qat_state.filter(nnx.Param)
-    q_stats = qat_state.filter(qwix.QuantStat)
+    q_params = nnx.to_pure_dict(qat_state.filter(nnx.Param))
+    q_stats = nnx.to_pure_dict(qat_state.filter(qwix.QuantStat))
     conv_provider = qwix.OdmlConversionProvider(list(rules), q_params, q_stats)
     converted = qwix.quantize_model(qat_module, conv_provider, *sample_args)
     return export_jax_fn_to_litert(
