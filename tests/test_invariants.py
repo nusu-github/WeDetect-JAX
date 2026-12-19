@@ -1109,3 +1109,89 @@ def test_ref_remat_and_explicit_sharding_train_step() -> None:
             m1 = step_fn(model, opt, dev_batch)
             m2 = step_fn(model, opt, dev_batch)
             chex.assert_tree_all_finite((m1.loss_total, m2.loss_total))
+
+
+def test_match_proposals_on_device_with_explicit_scalars() -> None:
+    """Verify match_proposals_on_device accepts non-default scalar args under jit+beartype."""
+    from wedetect_jax.postprocess import match_proposals_on_device
+
+    n, p, c, v = 32, 4, 16, 6
+    rng = np.random.default_rng(0)
+    scores = jnp.asarray(rng.uniform(0.0, 1.0, (n, p)), dtype=jnp.float32)
+    bboxes = jnp.asarray(
+        np.tile([10.0, 10.0, 50.0, 50.0], (n, 1)) + rng.uniform(0.0, 5.0, (n, 4)),
+        dtype=jnp.float32,
+    )
+    embeds = jnp.asarray(rng.normal(size=(n, c)), dtype=jnp.float32)
+    text_bank = jnp.asarray(rng.normal(size=(v, c)), dtype=jnp.float32)
+    scales = jnp.ones((n,), dtype=jnp.float32)
+    biases = jnp.zeros((n,), dtype=jnp.float32)
+
+    out = match_proposals_on_device(
+        scores,
+        bboxes,
+        embeds,
+        text_bank,
+        scales,
+        biases,
+        obj_thr=0.2,
+        iou_thr=0.6,
+        keep_top_k=8,
+        match_thr=0.1,
+    )
+    assert out.bboxes.shape == (8, 4)
+    assert out.labels.shape == (8,)
+    assert out.valid_mask.shape == (8,)
+
+
+def test_ref_compute_lm_logits_fp32_and_build_embeds_without_bboxes() -> None:
+    """Verify tied float16 compute_lm_logits returns float32 and _build_multimodal_embeds encodes images when bboxes=None."""
+    cfg = _make_tiny_ref_cfg()
+    model = WeDetectRefModel(
+        cfg,
+        dtype=jnp.float16,
+        param_dtype=jnp.float16,
+        attn_impl="xla",
+        prune_last_layer=False,
+        rngs=nnx.Rngs(11),
+    )
+    hidden = jnp.ones((1, 4, cfg.text.hidden_size), dtype=jnp.float16)
+    logits = model.compute_lm_logits(hidden)
+    assert logits.dtype == jnp.float32
+    chex.assert_tree_all_finite(logits)
+
+    embeds, deepstack = model._build_multimodal_embeds(
+        input_ids=jnp.ones((1, 16), dtype=jnp.int32),
+        pixel_values=jnp.ones((16, 1536), dtype=jnp.float32) * 0.1,
+        interp_indices=jnp.zeros((16, 4), dtype=jnp.int32),
+        interp_weights=jnp.full((16, 4), 0.25, dtype=jnp.float32),
+        vision_pos_ids=jnp.zeros((16, 2), dtype=jnp.int32),
+        bboxes=None,
+        ori_wh=None,
+        grid_hm=2,
+        grid_wm=2,
+        image_token_indices=jnp.array([1, 2, 3, 4], dtype=jnp.int32),
+        object_token_indices=None,
+    )
+    assert embeds.shape == (1, 16, cfg.text.hidden_size)
+    assert len(deepstack) == 1
+    chex.assert_tree_all_finite(embeds)
+
+
+def test_qwix_odml_conversion_provider_accepts_pure_dict() -> None:
+    """Verify OdmlQatProvider state converted with nnx.to_pure_dict satisfies OdmlConversionProvider."""
+    import qwix
+
+    lin = nnx.Linear(8, 4, rngs=nnx.Rngs(0))
+    rules = [qwix.QuantizationRule(module_path=".*", weight_qtype="int8", act_qtype="int8")]
+    x = jnp.ones((1, 8))
+    qat_mod = qwix.quantize_model(lin, qwix.OdmlQatProvider(rules), x)
+    _ = qat_mod(x)
+    _, qat_state = nnx.split(qat_mod)
+    q_params = nnx.to_pure_dict(qat_state.filter(nnx.Param))
+    q_stats = nnx.to_pure_dict(qat_state.filter(qwix.QuantStat))
+    conv = qwix.OdmlConversionProvider(rules, q_params, q_stats)
+    converted = qwix.quantize_model(qat_mod, conv, x)
+    out = converted(x)
+    assert out.shape == (1, 4)
+    chex.assert_tree_all_finite(out)

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import chex
 import flax.nnx as nnx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
@@ -466,3 +467,179 @@ def test_all_evaluation_suites_mock(tmp_path: Path) -> None:
     hr_m = compute_humanref_metrics(hr_gt, {"1": [[10, 10, 40, 40]], "2": []})
     assert abs(hr_m["overall"]["density_f1_50"] - 1.0) < 1e-5
     assert abs(hr_m["rejection_score"] - 1.0) < 1e-5
+
+
+def test_postprocess_multiquery_grounding_no_fake_zero_detections() -> None:
+    """Verify single_box=True + apply_nms=True emits only winning-class boxes (no 0.0 fakes)."""
+    from wedetect_jax.eval import postprocess_multiquery_grounding
+
+    props = np.array([[10.0, 10.0, 50.0, 50.0], [100.0, 100.0, 160.0, 160.0]], dtype=np.float32)
+    per_q = [
+        np.array([0.9, 0.1], dtype=np.float32),
+        np.array([0.2, 0.8], dtype=np.float32),
+        np.array([0.1, 0.2], dtype=np.float32),
+    ]
+    boxes, scores, labels = postprocess_multiquery_grounding(
+        props, per_q, single_box=True, apply_nms=True, score_thre=-1.0
+    )
+    assert boxes.shape[0] == 2
+    assert np.all(scores > 0.5)
+    assert labels.tolist() == [0, 1]
+
+
+def test_yolo_world_loss_rejects_class_mismatch_and_inverted_ciou_finite() -> None:
+    """Verify yolo_world_loss checks cls_logits.shape[-1] == num_classes and inverted CIoU stays finite."""
+    import pytest
+
+    from wedetect_jax.training import bbox_overlaps, yolo_world_loss
+    from wedetect_jax.types import DetectorTrainPreds
+
+    preds = DetectorTrainPreds(
+        cls_logits=jnp.zeros((1, 4, 3), dtype=jnp.float32),
+        dfl_logits=jnp.zeros((1, 4, 4, 16), dtype=jnp.float32),
+        pred_bboxes=jnp.tile(jnp.array([[0.0, 0.0, 32.0, 32.0]], dtype=jnp.float32), (1, 4, 1)),
+        priors_xy=jnp.array([[16.0, 16.0], [48.0, 16.0], [16.0, 48.0], [48.0, 48.0]]),
+        strides=jnp.full((4, 1), 8.0, dtype=jnp.float32),
+    )
+    with pytest.raises(ValueError, match="num_classes"):
+        yolo_world_loss(
+            preds,
+            gt_bboxes=jnp.zeros((1, 2, 4), dtype=jnp.float32),
+            gt_labels=jnp.zeros((1, 2), dtype=jnp.int32),
+            gt_valid_mask=jnp.zeros((1, 2), dtype=bool),
+            num_classes=1,
+        )
+
+    eps = 1e-7
+    inv_box = jnp.array([[0.0, 10.0, 20.0, 10.0 - eps]], dtype=jnp.float32)
+    tgt_box = jnp.array([[0.0, 0.0, 20.0, 20.0]], dtype=jnp.float32)
+    ciou = bbox_overlaps(inv_box, tgt_box, iou_mode="ciou", bbox_format="xyxy", eps=eps)
+    chex.assert_tree_all_finite(ciou)
+
+
+def test_frozen_grads_do_not_shrink_trainable_clipping() -> None:
+    """Verify frozen params receiving large gradients do not trigger global norm clipping on trainable params."""
+    from wedetect_jax.training import build_ref_optimizer
+
+    cfg = Qwen3VLRefConfig(
+        variant="tiny-clip",
+        vision=Qwen3VLVisionConfig(
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=2,
+            out_hidden_size=32,
+            deepstack_visual_indexes=(0,),
+        ),
+        text=Qwen3VLTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            mrope_section=(4, 2, 2),
+        ),
+    )
+
+    def _run_update(frozen_grad_scale: float) -> np.ndarray:
+        model = WeDetectRefModel(cfg, dtype=jnp.float32, attn_impl="xla", rngs=nnx.Rngs(0))
+        opt, _ = build_ref_optimizer(
+            model, stage=1, base_lr=1e-3, total_steps=10, warmup_ratio=0.0, max_grad_norm=5.0
+        )
+
+        def _dummy_loss(m: WeDetectRefModel) -> jax.Array:
+            trainable = jnp.sum(m.out_proj.kernel[...]) * 1e-2
+            frozen = jnp.sum(m.layers[0].q_proj.kernel[...]) * frozen_grad_scale  # type: ignore[union-attr]
+            return trainable + frozen
+
+        _, grads = nnx.value_and_grad(_dummy_loss)(model)
+        before = np.asarray(model.out_proj.kernel[...]).copy()
+        opt.update(model, grads)
+        return np.asarray(model.out_proj.kernel[...]) - before
+
+    delta_small = _run_update(0.0)
+    delta_huge = _run_update(1000.0)
+    assert np.allclose(delta_small, delta_huge, atol=1e-7)
+
+
+def test_grain_multiepoch_random_map_and_orbax_bytes_restore(tmp_path: Path, monkeypatch) -> None:
+    """Verify Grain random_map varies per epoch and restore_orbax_v1_checkpoint handles relative paths & bytes state."""
+    from wedetect_jax.training import (
+        COCOGrainSource,
+        build_wedetect_grain_iterator,
+        build_wedetect_optimizer,
+        restore_orbax_v1_checkpoint,
+        save_orbax_v1_checkpoint,
+    )
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    for i in range(4):
+        arr = np.full((64, 64, 3), 40 + i * 40, dtype=np.uint8)
+        Image.fromarray(arr).save(img_dir / f"{i}.jpg")
+
+    ann_path = tmp_path / "ann.json"
+    ann_path.write_text(
+        json.dumps(
+            {
+                "categories": [{"id": 1, "name": "person"}],
+                "images": [
+                    {"id": i + 1, "file_name": f"{i}.jpg", "width": 64, "height": 64}
+                    for i in range(4)
+                ],
+                "annotations": [
+                    {"id": i + 1, "image_id": i + 1, "category_id": 1, "bbox": [8, 8, 24, 24]}
+                    for i in range(4)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    src = COCOGrainSource(ann_path, img_dir, img_scale=(64, 64), max_num_samples=1, seed=7)
+    it = build_wedetect_grain_iterator(src, batch_size=2, seed=7, num_epochs=2, shuffle=False)
+    e1_b0 = next(it)
+    _ = next(it)
+    e2_b0 = next(it)
+    assert not np.allclose(e1_b0["images"], e2_b0["images"])
+
+    # Verify relative ckpt_dir + bytes-based Grain iterator state roundtrip
+    class _BytesIter:
+        def __init__(self, val: int = 0) -> None:
+            self.val = val
+
+        def get_state(self) -> bytes:
+            return json.dumps({"val": self.val}).encode("utf-8")
+
+        def set_state(self, state: bytes) -> None:
+            assert isinstance(state, bytes)
+            self.val = json.loads(state.decode("utf-8"))["val"]
+
+    from dataclasses import replace
+
+    monkeypatch.chdir(tmp_path)
+    cfg = WeDetectConfig.from_variant("tiny")
+    cfg_s = replace(
+        cfg,
+        depths=(1, 1, 1, 1),
+        img_size=64,
+        num_prompts=1,
+        language_variant="base",
+    )
+    prop = WeDetectProposalTower(cfg_s, fused=False, num_prompts=1, rngs=nnx.Rngs(0))
+    pair = WeDetectTrainPair(vision=prop, text=None)
+    opt, _, _ = build_wedetect_optimizer(pair, mode="closed_set", total_steps=4, warmup_steps=1)
+
+    b_it_save = _BytesIter(val=42)
+    save_orbax_v1_checkpoint(Path("rel_orbax"), 1, pair, opt, grain_iterator=b_it_save)  # type: ignore[arg-type]
+    b_it_load = _BytesIter(val=0)
+    step = restore_orbax_v1_checkpoint(
+        Path("rel_orbax"),
+        pair,
+        opt,
+        grain_iterator=b_it_load,  # type: ignore[arg-type]
+    )
+    assert step == 1
+    assert b_it_load.val == 42
