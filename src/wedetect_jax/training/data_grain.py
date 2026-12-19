@@ -541,6 +541,7 @@ class COCOGrainSource:
         mixup_prob: float = 0.15,
         affine_scale: float = 0.5,
         min_size: float = 32.0,
+        as_uint8: bool = False,
         seed: int = 42,
     ):
         self.img_dir = Path(img_dir)
@@ -554,6 +555,7 @@ class COCOGrainSource:
         self.close_mosaic = close_mosaic
         self.mixup_prob = mixup_prob
         self.affine_scale = affine_scale
+        self.as_uint8 = as_uint8
         self.base_seed = seed
 
         with open(ann_file, encoding="utf-8") as fp:
@@ -687,7 +689,11 @@ class COCOGrainSource:
         img, boxes = apply_random_flip(img, boxes, rng, prob=0.5)
 
         out: dict[str, np.ndarray] = {
-            "images": (img.astype(np.float32) / 255.0),
+            "images": (
+                np.ascontiguousarray(img, dtype=np.uint8)
+                if self.as_uint8
+                else (img.astype(np.float32) / 255.0)
+            ),
         }
 
         if self.class_texts is not None and not self.class_agnostic:
@@ -718,6 +724,50 @@ class COCOGrainSource:
         return out
 
 
+class _SampleWithRngMap:
+    """Picklable top-level mapper so Grain multiprocessing workers can run ``sample_with_rng``."""
+
+    def __init__(self, source: "COCOGrainSource | RefSFTGrainSource") -> None:
+        self.source = source
+
+    def __call__(self, idx: int, rng: np.random.Generator) -> dict[str, np.ndarray]:
+        return self.source.sample_with_rng(int(idx), rng)
+
+
+def _finalize_grain_iterator(
+    ds: grain.MapDataset,
+    *,
+    batch_size: int,
+    num_workers: int,
+    num_threads: int,
+    prefetch_buffer_size: int | None,
+    worker_buffer_size: int,
+) -> grain.DatasetIterator:
+    """Attach bounded prefetching / worker processes BEFORE batching to avoid host RAM bloat."""
+    if num_workers > 0:
+        iter_ds = ds.to_iter_dataset(
+            grain.ReadOptions(
+                num_threads=max(num_threads, 1),
+                prefetch_buffer_size=max(prefetch_buffer_size or 2, 1),
+            )
+        ).mp_prefetch(
+            grain.MultiprocessingOptions(
+                num_workers=num_workers,
+                per_worker_buffer_size=max(worker_buffer_size, 1),
+            )
+        )
+        return iter(iter_ds.batch(batch_size=batch_size, drop_remainder=True))
+    if num_threads > 0 or prefetch_buffer_size is not None:
+        # Prefetch per-image records BEFORE batching so Grain's default 500-element buffer
+        # never retains 500 stacked float32 batches in host RAM.
+        buf = prefetch_buffer_size if prefetch_buffer_size is not None else max(batch_size, 8)
+        iter_ds = ds.to_iter_dataset(
+            grain.ReadOptions(num_threads=max(num_threads, 1), prefetch_buffer_size=max(buf, 1))
+        )
+        return iter(iter_ds.batch(batch_size=batch_size, drop_remainder=True))
+    return iter(ds.batch(batch_size=batch_size, drop_remainder=True).to_iter_dataset())
+
+
 def build_wedetect_grain_iterator(
     source: Sequence[dict[str, np.ndarray]] | COCOGrainSource,
     *,
@@ -725,6 +775,10 @@ def build_wedetect_grain_iterator(
     seed: int = 42,
     num_epochs: int | None = None,
     shuffle: bool = True,
+    num_workers: int = 0,
+    num_threads: int = 0,
+    prefetch_buffer_size: int | None = None,
+    worker_buffer_size: int = 2,
 ) -> grain.DatasetIterator:
     """Build a deterministic, checkpointable ``grain.DatasetIterator`` for WeDetect training."""
     if isinstance(source, COCOGrainSource):
@@ -732,17 +786,20 @@ def build_wedetect_grain_iterator(
         if shuffle:
             ds = ds.shuffle(seed=seed)
         ds = ds.repeat(num_epochs=num_epochs)
-        ds = ds.random_map(
-            lambda idx, rng: source.sample_with_rng(int(idx), rng),
-            seed=seed,
-        )
+        ds = ds.random_map(_SampleWithRngMap(source), seed=seed)
     else:
         ds = grain.MapDataset.source(source)  # type: ignore[arg-type,assignment]
         if shuffle:
             ds = ds.shuffle(seed=seed)
         ds = ds.repeat(num_epochs=num_epochs)
-    batched = ds.batch(batch_size=batch_size, drop_remainder=True)
-    return iter(batched.to_iter_dataset())
+    return _finalize_grain_iterator(
+        ds,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        num_threads=num_threads,
+        prefetch_buffer_size=prefetch_buffer_size,
+        worker_buffer_size=worker_buffer_size,
+    )
 
 
 class RefSFTGrainSource:
@@ -874,6 +931,10 @@ def build_ref_grain_iterator(
     seed: int = 42,
     num_epochs: int | None = None,
     shuffle: bool = True,
+    num_workers: int = 0,
+    num_threads: int = 0,
+    prefetch_buffer_size: int | None = None,
+    worker_buffer_size: int = 2,
 ) -> grain.DatasetIterator:
     """Build a deterministic, checkpointable ``grain.DatasetIterator`` for WeDetect-Ref SFT."""
     if isinstance(source, RefSFTGrainSource):
@@ -881,14 +942,17 @@ def build_ref_grain_iterator(
         if shuffle:
             ds = ds.shuffle(seed=seed)
         ds = ds.repeat(num_epochs=num_epochs)
-        ds = ds.random_map(
-            lambda idx, rng: source.sample_with_rng(int(idx), rng),
-            seed=seed,
-        )
+        ds = ds.random_map(_SampleWithRngMap(source), seed=seed)
     else:
         ds = grain.MapDataset.source(source)  # type: ignore[arg-type,assignment]
         if shuffle:
             ds = ds.shuffle(seed=seed)
         ds = ds.repeat(num_epochs=num_epochs)
-    batched = ds.batch(batch_size=batch_size, drop_remainder=True)
-    return iter(batched.to_iter_dataset())
+    return _finalize_grain_iterator(
+        ds,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        num_threads=num_threads,
+        prefetch_buffer_size=prefetch_buffer_size,
+        worker_buffer_size=worker_buffer_size,
+    )

@@ -48,7 +48,17 @@ class GPUInferenceProfile:
 
 
 def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
-    """Detect the host NVIDIA GPU Compute Capability and select the optimal runtime profile."""
+    """Detect the host accelerator (NVIDIA GPU or Cloud TPU) and select the optimal runtime profile."""
+    if force_profile == "tpu":
+        return GPUInferenceProfile(
+            name="tpu_bf16",
+            compute_capability=(0, 0),
+            detector_dtype=jnp.bfloat16,
+            ref_dtype=jnp.bfloat16,
+            ref_attn_impl="xla",
+            ref_quant_mode="none",
+            allow_cudnn_fmha=False,
+        )
     if force_profile == "turing":
         return GPUInferenceProfile(
             name="turing_sm75",
@@ -89,6 +99,18 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUInferenceProfile:
             ref_attn_impl="cudnn",
             ref_quant_mode="fp8",
             allow_cudnn_fmha=True,
+        )
+
+    if jax.default_backend() == "tpu":
+        dev_kind = str(jax.devices()[0].device_kind).lower().replace(" ", "_")
+        return GPUInferenceProfile(
+            name=f"tpu_{dev_kind}",
+            compute_capability=(0, 0),
+            detector_dtype=jnp.bfloat16,
+            ref_dtype=jnp.bfloat16,
+            ref_attn_impl="xla",
+            ref_quant_mode="none",
+            allow_cudnn_fmha=False,
         )
 
     cc: tuple[int, int] = (0, 0)

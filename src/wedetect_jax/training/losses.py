@@ -64,9 +64,10 @@ def distribution_focal_loss(
     weight_left = dis_right.astype(jnp.float32) - target_dis
     weight_right = target_dis - dis_left.astype(jnp.float32)
 
+    reg_max = dfl_logits.shape[-1]
     log_probs = jax.nn.log_softmax(logits_f, axis=-1)
-    ce_left = -jnp.take_along_axis(log_probs, dis_left[..., None], axis=-1).squeeze(-1)
-    ce_right = -jnp.take_along_axis(log_probs, dis_right[..., None], axis=-1).squeeze(-1)
+    ce_left = -jnp.sum(jax.nn.one_hot(dis_left, reg_max, dtype=jnp.float32) * log_probs, axis=-1)
+    ce_right = -jnp.sum(jax.nn.one_hot(dis_right, reg_max, dtype=jnp.float32) * log_probs, axis=-1)
     return ce_left * weight_left + ce_right * weight_right
 
 

@@ -43,7 +43,9 @@ from wedetect_jax.training.optim import (
 )
 from wedetect_jax.training.trainer_ref import make_ref_train_step
 from wedetect_jax.training.trainer_wedetect import (
+    PureTrainState,
     make_data_mesh,
+    make_wedetect_pure_train_step,
     make_wedetect_train_step,
     replicate_nnx_on_mesh,
     restore_orbax_v1_checkpoint,
@@ -55,6 +57,7 @@ __all__ = [
     "VISUAL_MASKED_TOKEN_IDS",
     "AssignResult",
     "COCOGrainSource",
+    "PureTrainState",
     "RefSFTGrainSource",
     "WeDetectTrainMode",
     "WeDetectTrainPair",
@@ -80,6 +83,7 @@ __all__ = [
     "make_ref_train_step",
     "make_ref_warmup_linear_schedule",
     "make_wedetect_dual_linear_schedule",
+    "make_wedetect_pure_train_step",
     "make_wedetect_train_step",
     "merge_multi_segment",
     "parse_instance_polygon",

@@ -8,6 +8,7 @@ and integrates with ``orbax.checkpoint.experimental.v1`` ``CheckpointLayout.SAFE
 
 import io
 import pickle
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,7 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
-from safetensors.flax import save_file as save_flax_file
+from safetensors.numpy import save_file as save_np_safetensors
 
 from wedetect_jax.config import WeDetectConfig, XLMRobertaConfig
 from wedetect_jax.models.neck import BepC3, BiFusion, BottleRep, ConvBNAct, RepBlock
@@ -536,16 +537,29 @@ def unfold_vision_weights_dict(
     return out
 
 
-def save_nnx_safetensors(module: nnx.Module, out_path: str | Path) -> Path:
-    """Save an NNX module's complete parameter + batch-stat state to ``.safetensors`` (supports BF16/FP8)."""
+def save_jax_safetensors(tensors: Mapping[str, Any], out_path: str | Path) -> Path:
+    """Transfer arrays to host C-contiguous NumPy buffers and write a ``.safetensors`` file.
+
+    Explicit ``jax.device_get`` + ``np.ascontiguousarray`` prevents XLA TPU non-default physical
+    tensor layouts from scrambling saved weights (for example 2D/4D conv kernels).
+    """
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    state = nnx.state(module)
-    tensors = {
-        ".".join(str(p) for p in path): jnp.asarray(leaf) for path, leaf in nnx.to_flat_state(state)
+    host_tensors = {
+        k: np.ascontiguousarray(
+            np.asarray(jax.device_get(jnp.asarray(v) if isinstance(v, nnx.Variable) else v))
+        )
+        for k, v in tensors.items()
     }
-    save_flax_file(tensors, str(out))
+    save_np_safetensors(host_tensors, str(out))
     return out
+
+
+def save_nnx_safetensors(module: nnx.Module, out_path: str | Path) -> Path:
+    """Save an NNX module's complete parameter + batch-stat state to ``.safetensors`` (supports BF16/FP8)."""
+    state = nnx.state(module)
+    tensors = {".".join(str(p) for p in path): leaf for path, leaf in nnx.to_flat_state(state)}
+    return save_jax_safetensors(tensors, out_path)
 
 
 def load_vision_safetensors(
@@ -553,18 +567,24 @@ def load_vision_safetensors(
     safetensors_path: str | Path,
     dtype: DTypeLike = jnp.float32,
     fused: bool = True,
+    *,
+    param_dtype: DTypeLike | None = None,
 ) -> WeDetectVisionTower:
     """Instantiate ``WeDetectVisionTower`` and auto-load either unfused or fused Safetensors.
 
     Defaults to ``fused=True`` (optimal for GPU, PJRT, and LiteRT inference). Pass
-    ``fused=False`` for training/fine-tuning with live BatchNorm statistics.
+    ``fused=False`` for training/fine-tuning with live BatchNorm statistics, optionally setting
+    ``param_dtype=jnp.float32`` with ``dtype=jnp.bfloat16`` for mixed-precision TPU/GPU training.
     """
+    eff_param_dtype = dtype if param_dtype is None else param_dtype
     cfg = variant if isinstance(variant, WeDetectConfig) else WeDetectConfig.from_variant(variant)
-    model = WeDetectVisionTower(cfg, dtype=dtype, param_dtype=dtype, fused=fused, rngs=nnx.Rngs(0))
+    model = WeDetectVisionTower(
+        cfg, dtype=dtype, param_dtype=eff_param_dtype, fused=fused, rngs=nnx.Rngs(0)
+    )
     flat = _read_safetensors_dict(safetensors_path)
     flat = fold_vision_weights_dict(flat) if fused else unfold_vision_weights_dict(flat, model)
     _prepare_quantized_vision_modules(model, flat, out_dtype=dtype)
-    _load_flat_into_nnx(model, flat, dtype=dtype)
+    _load_flat_into_nnx(model, flat, dtype=None if eff_param_dtype != dtype else dtype)
     return model
 
 
@@ -586,6 +606,7 @@ def load_proposal_safetensors(
     dtype: DTypeLike = jnp.float32,
     fused: bool = True,
     *,
+    param_dtype: DTypeLike | None = None,
     use_mlp_adapter: bool = False,
     num_prompts: int | None = None,
 ) -> WeDetectProposalTower:
@@ -595,11 +616,12 @@ def load_proposal_safetensors(
     initializing from a ``WeDetectVisionTower`` checkpoint when ``embeddings`` is absent (e.g.,
     when starting Closed-Set or WeDetect-Uni training from an Open-Vocabulary checkpoint).
     """
+    eff_param_dtype = dtype if param_dtype is None else param_dtype
     cfg = variant if isinstance(variant, WeDetectConfig) else WeDetectConfig.from_variant(variant)
     model = WeDetectProposalTower(
         cfg,
         dtype=dtype,
-        param_dtype=dtype,
+        param_dtype=eff_param_dtype,
         fused=fused,
         use_mlp_adapter=use_mlp_adapter,
         num_prompts=num_prompts,
@@ -620,7 +642,7 @@ def load_proposal_safetensors(
         # Custom num_prompts override: preserve initialized embeddings of requested shape.
         flat["embeddings"] = current_flat["embeddings"]
 
-    _load_flat_into_nnx(model, flat, dtype=dtype)
+    _load_flat_into_nnx(model, flat, dtype=None if eff_param_dtype != dtype else dtype)
     return model
 
 

@@ -643,3 +643,139 @@ def test_grain_multiepoch_random_map_and_orbax_bytes_restore(tmp_path: Path, mon
     )
     assert step == 1
     assert b_it_load.val == 42
+
+
+def test_tpu_serialization_uint8_step_remat_stages_and_profile(tmp_path: Path) -> None:
+    """Guard Safetensors layout order, uint8 step parity, selective remat, and TPU profile."""
+    from safetensors import safe_open
+
+    from wedetect_jax.runtime import detect_gpu_profile
+    from wedetect_jax.training import (
+        COCOGrainSource,
+        build_wedetect_grain_iterator,
+        make_wedetect_pure_train_step,
+    )
+    from wedetect_jax.weights import save_jax_safetensors, save_nnx_safetensors
+
+    # 1. Non-contiguous / Fortran-order tensor must serialize in exact logical C-order
+    f_arr = np.asfortranarray(np.arange(2 * 3 * 4 * 5, dtype=np.float32).reshape(2, 3, 4, 5))
+    bf_arr = jnp.asarray(f_arr, dtype=jnp.bfloat16)
+    sf_path = save_jax_safetensors(
+        {"k_f32": f_arr, "k_bf16": bf_arr}, tmp_path / "layout.safetensors"
+    )
+    with safe_open(str(sf_path), framework="numpy") as fp:
+        np.testing.assert_allclose(fp.get_tensor("k_f32"), f_arr, rtol=0, atol=0)
+        np.testing.assert_allclose(
+            fp.get_tensor("k_bf16").astype(np.float32),
+            np.asarray(bf_arr, dtype=np.float32),
+            rtol=0,
+            atol=0,
+        )
+
+    # 2. Selective stage remat + uint8 train step + pure step exact parity vs float32 normalized inputs
+    cfg = _make_small_proposal_cfg(num_prompts=1)
+    rng = np.random.default_rng(13)
+    img_u8 = rng.integers(0, 256, size=(2, 128, 128, 3), dtype=np.uint8)
+    common = {
+        "gt_bboxes": np.tile(np.array([[[20.0, 20.0, 80.0, 80.0]]], np.float32), (2, 1, 1)),
+        "gt_labels": np.zeros((2, 1), dtype=np.int32),
+        "gt_valid_mask": np.ones((2, 1), dtype=bool),
+    }
+
+    m_f32 = WeDetectProposalTower(cfg, fused=False, num_prompts=1, rngs=nnx.Rngs(5))
+    m_u8 = WeDetectProposalTower(cfg, fused=False, num_prompts=1, rngs=nnx.Rngs(5))
+    m_pure = WeDetectProposalTower(cfg, fused=False, num_prompts=1, rngs=nnx.Rngs(5))
+    m_u8.backbone.use_remat = (0, 1)
+    m_pure.backbone.use_remat = (0, 1)
+    pair_f32 = WeDetectTrainPair(vision=m_f32, text=None)
+    pair_u8 = WeDetectTrainPair(vision=m_u8, text=None)
+    pair_pure = WeDetectTrainPair(vision=m_pure, text=None)
+    opt_f32, _, _ = build_wedetect_optimizer(
+        pair_f32, mode="closed_set", total_steps=4, warmup_steps=0
+    )
+    opt_u8, _, _ = build_wedetect_optimizer(
+        pair_u8, mode="closed_set", total_steps=4, warmup_steps=0
+    )
+    opt_pure, _, _ = build_wedetect_optimizer(
+        pair_pure, mode="closed_set", total_steps=4, warmup_steps=0
+    )
+    step_fn = make_wedetect_train_step(mode="closed_set", num_classes=1, global_batch_size=2)
+    pure_st, pure_fn, sync_fn = make_wedetect_pure_train_step(
+        pair_pure, opt_pure, mode="closed_set", num_classes=1, global_batch_size=2
+    )
+
+    met_f32 = step_fn(
+        pair_f32, opt_f32, {**common, "images": jnp.asarray(img_u8, dtype=jnp.float32) / 255.0}
+    )
+    met_u8 = step_fn(pair_u8, opt_u8, {**common, "images": jnp.asarray(img_u8, dtype=jnp.uint8)})
+    pure_st, met_pure = pure_fn(pure_st, {**common, "images": jnp.asarray(img_u8, dtype=jnp.uint8)})
+    sync_fn(pure_st)
+    chex.assert_trees_all_close(met_f32.loss_total, met_u8.loss_total, atol=1e-5, rtol=1e-5)
+    chex.assert_trees_all_close(met_u8.loss_total, met_pure.loss_total, atol=1e-6, rtol=1e-6)
+    chex.assert_trees_all_close(
+        m_u8.backbone.stem_conv.kernel[...], m_pure.backbone.stem_conv.kernel[...], atol=1e-6
+    )
+    sf_mod = save_nnx_safetensors(m_pure, tmp_path / "m_pure.safetensors")
+    assert sf_mod.exists()
+
+    # 3. Assigner num_classes=1 fast path matches general path properties
+    priors = jnp.array([[20.0, 20.0], [30.0, 30.0], [90.0, 90.0]], dtype=jnp.float32)
+    pboxes = jnp.array(
+        [[[10.0, 10.0, 40.0, 40.0], [15.0, 15.0, 45.0, 45.0], [80.0, 80.0, 110.0, 110.0]]]
+    )
+    pscores = jnp.full((1, 3, 1), 0.6, dtype=jnp.float32)
+    a1 = batch_task_aligned_assign(
+        pboxes,
+        pscores,
+        priors,
+        jnp.array([[0, 0]], dtype=jnp.int32),
+        jnp.array([[[10.0, 10.0, 45.0, 45.0], [0.0, 0.0, 0.0, 0.0]]], dtype=jnp.float32),
+        jnp.array([[True, False]]),
+        num_classes=1,
+        topk=2,
+    )
+    assert int(jnp.sum(a1.fg_mask)) == 2
+    assert jnp.all(a1.assigned_labels[~a1.fg_mask] == 1)
+    assert jnp.all(a1.assigned_labels[a1.fg_mask] == 0)
+
+    # 4. COCOGrainSource as_uint8 + bounded ReadOptions prefetching & TPU profile contract
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    for i in range(4):
+        Image.new("RGB", (64, 64), (30 * i + 10, 40, 80)).save(img_dir / f"{i}.jpg")
+    ann_path = tmp_path / "ann.json"
+    ann_path.write_text(
+        json.dumps(
+            {
+                "categories": [{"id": 1, "name": "obj"}],
+                "images": [
+                    {"id": i + 1, "file_name": f"{i}.jpg", "width": 64, "height": 64}
+                    for i in range(4)
+                ],
+                "annotations": [
+                    {"id": i + 1, "image_id": i + 1, "category_id": 1, "bbox": [8, 8, 24, 24]}
+                    for i in range(4)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    src_u8 = COCOGrainSource(
+        ann_path, img_dir, img_scale=(64, 64), max_gt=8, max_num_samples=1, as_uint8=True, seed=3
+    )
+    it_u8 = build_wedetect_grain_iterator(
+        src_u8,
+        batch_size=2,
+        seed=3,
+        num_epochs=1,
+        shuffle=False,
+        num_threads=2,
+        prefetch_buffer_size=4,
+    )
+    b0 = next(it_u8)
+    assert b0["images"].dtype == np.uint8
+    assert b0["images"].shape == (2, 64, 64, 3)
+
+    tpu_prof = detect_gpu_profile("tpu")
+    assert tpu_prof.detector_dtype == jnp.bfloat16
+    assert tpu_prof.ref_attn_impl == "xla"

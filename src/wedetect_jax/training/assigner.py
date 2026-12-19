@@ -28,12 +28,14 @@ def select_candidates_in_gts(
     eps: float = 1e-9,
 ) -> Float[Array, "b m n"]:
     """Return 1.0 where prior centers ``(x, y)`` lie strictly inside ``gt_bboxes``."""
-    # priors_xy: (1, 1, N, 2), gt_bboxes: (B, M, 1, 4)
-    pxy = priors_xy[None, None, :, :].astype(jnp.float32)
-    lt = gt_bboxes[:, :, None, 0:2].astype(jnp.float32)
-    rb = gt_bboxes[:, :, None, 2:4].astype(jnp.float32)
-    deltas = jnp.concatenate([pxy - lt, rb - pxy], axis=-1)  # (B, M, N, 4)
-    return (jnp.min(deltas, axis=-1) > eps).astype(jnp.float32)
+    px = priors_xy[None, None, :, 0].astype(jnp.float32)
+    py = priors_xy[None, None, :, 1].astype(jnp.float32)
+    x1 = gt_bboxes[:, :, None, 0].astype(jnp.float32)
+    y1 = gt_bboxes[:, :, None, 1].astype(jnp.float32)
+    x2 = gt_bboxes[:, :, None, 2].astype(jnp.float32)
+    y2 = gt_bboxes[:, :, None, 3].astype(jnp.float32)
+    min_delta = jnp.minimum(jnp.minimum(px - x1, x2 - px), jnp.minimum(py - y1, y2 - py))
+    return (min_delta > eps).astype(jnp.float32)
 
 
 def batch_task_aligned_assign(
@@ -73,8 +75,15 @@ def batch_task_aligned_assign(
     # 1. Gather predicted class probabilities for each GT label: (B, K, N) -> (B, M, N)
     scores_bkn = jnp.swapaxes(pred_scores, 1, 2)
     safe_labels = jnp.clip(gt_labels, 0, num_classes - 1)
-    gather_idx = jnp.broadcast_to(safe_labels[:, :, None], (bsz, num_gt, num_priors))
-    bbox_scores = jnp.take_along_axis(scores_bkn, gather_idx, axis=1) * valid_f[:, :, None]
+    if num_classes == 1:
+        lbl_oh = None
+        bbox_scores = jnp.broadcast_to(scores_bkn, (bsz, num_gt, num_priors)) * valid_f[:, :, None]
+    else:
+        lbl_oh = jax.nn.one_hot(safe_labels, num_classes, dtype=jnp.float32)  # (B, M, K)
+        bbox_scores = (
+            jnp.einsum("bmk,bkn->bmn", lbl_oh, scores_bkn, precision=jax.lax.Precision.HIGHEST)
+            * valid_f[:, :, None]
+        )
 
     # 2. Pairwise overlaps: (B, 1, N, 4) vs (B, M, 1, 4) -> (B, M, N)
     iou_mode = "ciou" if use_ciou else "iou"
@@ -96,10 +105,22 @@ def batch_task_aligned_assign(
 
     topk_valid = gt_valid_mask[:, :, None]  # (B, M, 1)
     topk_idxs = jnp.where(topk_valid, topk_idxs, 0)
-    oh = jax.nn.one_hot(topk_idxs, num_priors, dtype=jnp.float32)  # (B, M, k_eff, N)
-    is_in_topk = jnp.sum(oh, axis=-2)  # (B, M, N)
+    # Scatter-add integer hits instead of materializing a 4D (B, M, k_eff, N) one_hot tensor.
+    # Derive index shardings from topk_idxs so Shardy AxisType.Explicit meshes stay unambiguous.
+    sh_topk = jax.typeof(topk_idxs).sharding
+    z_idx = jnp.zeros_like(topk_idxs, dtype=jnp.int32)
+    b_idx = z_idx + jnp.arange(bsz, dtype=jnp.int32)[:, None, None]
+    m_idx = z_idx + jnp.arange(num_gt, dtype=jnp.int32)[None, :, None]
+    counts = (
+        jnp.zeros_like(alignment_metrics, dtype=jnp.int32)
+        .at[b_idx, m_idx, topk_idxs]
+        .add(
+            jnp.ones_like(topk_idxs, dtype=jnp.int32),
+            out_sharding=sh_topk,
+        )
+    )
     # Match upstream line 408: drop duplicate index collisions produced by zero-masked padded slots
-    is_in_topk = jnp.where(is_in_topk > 1.0, 0.0, is_in_topk)
+    is_in_topk = (counts == 1).astype(jnp.float32)  # (B, M, N)
 
     pos_mask = is_in_topk * is_in_gts * valid_f[:, :, None]  # (B, M, N)
 
@@ -115,14 +136,21 @@ def batch_task_aligned_assign(
     )
     del pos_max
     fg_mask = jnp.sum(pos_mask, axis=1) > 0.0  # (B, N)
-    assigned_gt_idxs = jnp.argmax(pos_mask, axis=1)  # (B, N)
 
-    # 5. Gather assigned labels and bboxes per prior
-    assigned_labels_raw = jnp.take_along_axis(safe_labels, assigned_gt_idxs, axis=1)
-    assigned_labels = jnp.where(fg_mask, assigned_labels_raw, num_classes)
-    assigned_bboxes = jnp.take_along_axis(
-        gt_bboxes, assigned_gt_idxs[:, :, None], axis=1
-    ) * fg_mask[:, :, None].astype(jnp.float32)
+    # 5. Gather assigned labels and bboxes per prior without XLA dynamic gather overhead
+    if num_classes == 1:
+        assigned_labels = jnp.where(fg_mask, 0, num_classes)
+        one_hot_cls = fg_mask[:, :, None].astype(jnp.float32)
+    else:
+        assert lbl_oh is not None
+        one_hot_cls = jnp.einsum(
+            "bmn,bmk->bnk", pos_mask, lbl_oh, precision=jax.lax.Precision.HIGHEST
+        )
+        assigned_labels_raw = jnp.argmax(one_hot_cls, axis=-1)
+        assigned_labels = jnp.where(fg_mask, assigned_labels_raw, num_classes)
+    assigned_bboxes = jnp.einsum(
+        "bmn,bmf->bnf", pos_mask, gt_bboxes, precision=jax.lax.Precision.HIGHEST
+    )
 
     # 6. Soft target score normalization: s = (align * max_overlap_per_gt) / (max_align_per_gt + eps)
     align_pos = alignment_metrics * pos_mask
@@ -133,7 +161,6 @@ def batch_task_aligned_assign(
         axis=1,
     )  # (B, N)
 
-    one_hot_cls = jax.nn.one_hot(assigned_labels_raw, num_classes, dtype=jnp.float32)
     assigned_scores = one_hot_cls * fg_mask[:, :, None].astype(jnp.float32) * norm_align[:, :, None]
 
     return AssignResult(

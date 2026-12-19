@@ -11,6 +11,7 @@ from wedetect_jax.weights.convert_wedetect import (
     load_safetensors_orbax_v1,
     load_text_safetensors,
     load_vision_safetensors,
+    save_jax_safetensors,
     save_nnx_safetensors,
     unfold_vision_weights_dict,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "load_safetensors_orbax_v1",
     "load_text_safetensors",
     "load_vision_safetensors",
+    "save_jax_safetensors",
     "save_nnx_safetensors",
     "unfold_vision_weights_dict",
 ]

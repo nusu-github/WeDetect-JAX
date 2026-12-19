@@ -226,18 +226,15 @@ def _to_jax_dict_from_hf(hf: dict[str, np.ndarray], cfg: Qwen3VLRefConfig) -> di
 
 def convert_ref_checkpoint(hf_dir: str | Path, out_path: str | Path, variant: str) -> Path:
     """Convert HF WeDetect-Ref-2B or 4B directory into a single JAX bfloat16 safetensors file."""
+    from wedetect_jax.weights.convert_wedetect import save_jax_safetensors
+
     cfg = Qwen3VLRefConfig.from_variant(variant)
     hf = _load_sharded_hf_safetensors(Path(hf_dir))
     jax_weights = _to_jax_dict_from_hf(hf, cfg)
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    from safetensors.flax import save_file as save_flax_file
-
-    save_flax_file(
+    return save_jax_safetensors(
         {k: jnp.asarray(v, dtype=jnp.bfloat16) for k, v in jax_weights.items()},
-        str(out),
+        out_path,
     )
-    return out
 
 
 def _install_quantized_placeholders(

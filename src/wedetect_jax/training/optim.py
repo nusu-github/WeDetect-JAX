@@ -180,45 +180,78 @@ def build_wedetect_optimizer(
     def text_sched(s: Any) -> Any:
         return lr_sched(s) * float(text_lr_mult)
 
-    transforms: dict[Any, Any] = {
-        "vision_decay": optax.adamw(
-            learning_rate=lr_sched, b1=0.9, b2=0.999, eps=1e-8, weight_decay=scaled_wd
-        ),
-        "vision_no_decay": optax.adamw(
-            learning_rate=lr_sched, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.0
-        ),
-        "text_decay": optax.adamw(
-            learning_rate=text_sched, b1=0.9, b2=0.999, eps=1e-8, weight_decay=scaled_wd
-        ),
-        "frozen": optax.set_to_zero(),
-    }
-
-    def _map_labels(params_state: Any) -> Any:
-        flat_labels = [
-            (path, _classify_wedetect_param(path, freeze_flags, freeze_text))
+    def _build_wd_mask(params_state: Any) -> Any:
+        flat_mask = [
+            (path, "logit_scale" not in ".".join(str(p) for p in path))
             for path, _ in nnx.to_flat_state(params_state)
         ]
-        return nnx.from_flat_state(flat_labels)
+        return nnx.from_flat_state(flat_mask)
 
-    def _map_frozen_mask(params_state: Any) -> Any:
-        flat_labels = [
-            (
-                path,
-                "frozen"
-                if _classify_wedetect_param(path, freeze_flags, freeze_text) == "frozen"
-                else "trainable",
-            )
-            for path, _ in nnx.to_flat_state(params_state)
-        ]
-        return nnx.from_flat_state(flat_labels)
+    param_labels = [
+        _classify_wedetect_param(path, freeze_flags, freeze_text)
+        for path, _ in nnx.to_flat_state(nnx.state(train_pair, nnx.Param))
+    ]
+    has_frozen = "frozen" in param_labels
+    has_text = "text_decay" in param_labels
 
-    tx = optax.chain(
-        optax.multi_transform(
-            {"frozen": optax.set_to_zero(), "trainable": optax.identity()}, _map_frozen_mask
-        ),
-        optax.clip_by_global_norm(max_grad_norm),
-        optax.multi_transform(transforms, _map_labels),
+    vision_adamw = optax.adamw(
+        learning_rate=lr_sched,
+        b1=0.9,
+        b2=0.999,
+        eps=1e-8,
+        weight_decay=scaled_wd,
+        mask=_build_wd_mask,
     )
+
+    # Avoid unnecessary multi_transform layers so XLA fuses a single optimizer update loop on TPU.
+    if not has_frozen and not has_text:
+        tx = optax.chain(optax.clip_by_global_norm(max_grad_norm), vision_adamw)
+    else:
+        transforms: dict[Any, Any] = {"vision": vision_adamw}
+        if has_text:
+            transforms["text"] = optax.adamw(
+                learning_rate=text_sched,
+                b1=0.9,
+                b2=0.999,
+                eps=1e-8,
+                weight_decay=scaled_wd,
+            )
+        if has_frozen:
+            transforms["frozen"] = optax.set_to_zero()
+
+        def _group_label(path: tuple[Any, ...]) -> str:
+            lbl = _classify_wedetect_param(path, freeze_flags, freeze_text)
+            if lbl in ("vision_decay", "vision_no_decay"):
+                return "vision"
+            if lbl == "text_decay":
+                return "text"
+            return "frozen"
+
+        def _map_labels(params_state: Any) -> Any:
+            return nnx.from_flat_state(
+                [(path, _group_label(path)) for path, _ in nnx.to_flat_state(params_state)]
+            )
+
+        steps: list[optax.GradientTransformation] = []
+        if has_frozen:
+
+            def _map_frozen_mask(params_state: Any) -> Any:
+                return nnx.from_flat_state(
+                    [
+                        (path, "frozen" if _group_label(path) == "frozen" else "trainable")
+                        for path, _ in nnx.to_flat_state(params_state)
+                    ]
+                )
+
+            steps.append(
+                optax.multi_transform(
+                    {"frozen": optax.set_to_zero(), "trainable": optax.identity()}, _map_frozen_mask
+                )
+            )
+        steps.append(optax.clip_by_global_norm(max_grad_norm))
+        steps.append(optax.multi_transform(transforms, _map_labels))
+        tx = optax.chain(*steps)
+
     optimizer = nnx.Optimizer(train_pair, tx, wrt=nnx.Param)
     return optimizer, freeze_flags, lr_sched
 

@@ -21,7 +21,7 @@ from PIL import Image
 from wedetect_jax.config import Qwen3VLRefConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 from wedetect_jax.models.qwen3_vl_preprocess import prepare_ref_inputs, smart_resize
 from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
-from wedetect_jax.runtime import detect_gpu_profile
+from wedetect_jax.runtime import detect_gpu_profile, enable_xla_persistent_cache
 from wedetect_jax.training import (
     RefSFTGrainSource,
     build_ref_grain_iterator,
@@ -136,12 +136,18 @@ def main() -> None:
         default="auto",
         help="Attention backend ('auto' follows detect_gpu_profile()).",
     )
+    parser.add_argument("--cache-dir", type=str, default=".jax_cache")
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--num-threads", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--output-dir", type=str, default="work_dirs/wedetect_ref_jax")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--synthetic-smoke", action="store_true")
     args = parser.parse_args()
+
+    if args.cache_dir:
+        enable_xla_persistent_cache(args.cache_dir)
 
     stage: Literal[1, 2, 3] = args.stage  # type: ignore[assignment]
     prof = detect_gpu_profile()
@@ -230,7 +236,12 @@ def main() -> None:
             total_steps = (
                 args.max_steps if args.max_steps > 0 else steps_per_epoch * max(args.epochs, 1)
             )
-            grain_iter = build_ref_grain_iterator(ref_src, batch_size=global_batch)
+            grain_iter = build_ref_grain_iterator(
+                ref_src,
+                batch_size=global_batch,
+                num_workers=args.num_workers,
+                num_threads=args.num_threads,
+            )
 
         optimizer, lr_sched = build_ref_optimizer(
             model,
@@ -257,24 +268,28 @@ def main() -> None:
             )
 
         step_fn = make_ref_train_step(stage=stage, grid_hm=grid_hm, grid_wm=grid_wm)
-        for step in range(start_step + 1, total_steps + 1):
-            host_batch = next(grain_iter)
-            dev_batch = shard_batch_on_mesh(host_batch, mesh)
-            metrics = step_fn(model, optimizer, dev_batch)
+        try:
+            for step in range(start_step + 1, total_steps + 1):
+                host_batch = next(grain_iter)
+                dev_batch = shard_batch_on_mesh(host_batch, mesh)
+                metrics = step_fn(model, optimizer, dev_batch)
 
-            if step == 1 or step % args.log_every == 0 or step == total_steps:
-                m_host = jax.device_get(metrics)
-                opt_step = (step - 1) // max(args.grad_accum_steps, 1)
-                cur_lr = float(jax.device_get(lr_sched(opt_step)))
-                print(
-                    f"[Stage {stage} step {step}/{total_steps}] lr={cur_lr:.3e} "
-                    f"loss={float(m_host.loss_total):.4f} grad_norm={float(m_host.grad_norm):.3f}"
-                )
+                if step == 1 or step % args.log_every == 0 or step == total_steps:
+                    m_host = jax.device_get(metrics)
+                    opt_step = (step - 1) // max(args.grad_accum_steps, 1)
+                    cur_lr = float(jax.device_get(lr_sched(opt_step)))
+                    print(
+                        f"[Stage {stage} step {step}/{total_steps}] lr={cur_lr:.3e} "
+                        f"loss={float(m_host.loss_total):.4f} grad_norm={float(m_host.grad_norm):.3f}"
+                    )
 
-            if step % args.save_every == 0 or step == total_steps:
-                save_orbax_v1_checkpoint(
-                    out_dir / "orbax", step, model, optimizer, grain_iterator=grain_iter
-                )
+                if step % args.save_every == 0 or step == total_steps:
+                    save_orbax_v1_checkpoint(
+                        out_dir / "orbax", step, model, optimizer, grain_iterator=grain_iter
+                    )
+        finally:
+            if hasattr(grain_iter, "close"):
+                grain_iter.close()
 
         save_nnx_safetensors(
             model, out_dir / f"wedetect_ref_{args.variant}_stage{stage}.safetensors"

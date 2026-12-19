@@ -24,7 +24,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
-from safetensors.flax import save_file as save_flax_file
 
 from wedetect_jax.export.export_pjrt import (
     export_nnx_module_for_pjrt,
@@ -54,6 +53,7 @@ from wedetect_jax.weights.convert_wedetect import (
     load_proposal_safetensors,
     load_text_safetensors,
     load_vision_safetensors,
+    save_nnx_safetensors,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,13 +102,7 @@ def _verify_pjrt_outputs(exp_info: dict[str, Any]) -> float:
 
 
 def _save_module_safetensors(module: nnx.Module, out_path: Path) -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    flat = {
-        ".".join(str(p) for p in path): jnp.asarray(leaf)
-        for path, leaf in nnx.to_flat_state(nnx.state(module))
-    }
-    save_flax_file(flat, str(out_path))
-    return out_path
+    return save_nnx_safetensors(module, out_path)
 
 
 def _clean_legacy_pjrt_exports() -> None:

@@ -140,13 +140,13 @@ class ConvNeXtBackbone(nnx.Module):
         self,
         cfg: WeDetectConfig,
         fused_gamma: bool = False,
-        use_remat: bool = False,
+        use_remat: bool | tuple[int, ...] = False,
         dtype: DTypeLike = jnp.float32,
         param_dtype: DTypeLike = jnp.float32,
         *,
         rngs: nnx.Rngs,
     ):
-        self.use_remat = use_remat
+        self.use_remat: bool | tuple[int, ...] = use_remat
         depths = cfg.depths
         dims = cfg.dims
 
@@ -225,16 +225,24 @@ class ConvNeXtBackbone(nnx.Module):
         Returns:
             Tuple of 4 stage feature maps ``(c2, c3, c4, c5)`` in NHWC.
         """
+
+        def _remat_stage(stage_idx: int) -> bool:
+            if isinstance(self.use_remat, bool):
+                return self.use_remat
+            return stage_idx in self.use_remat
+
         outputs = []
         x = self.stem_norm(self.stem_conv(x))
+        remat0 = _remat_stage(0)
         for block in self.stages[0]:
-            x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if self.use_remat else block(x)
+            x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if remat0 else block(x)
         outputs.append(x)
 
         for i in range(3):
             x = self.downsample_convs[i](self.downsample_norms[i](x))
+            remat_i = _remat_stage(i + 1)
             for block in self.stages[i + 1]:
-                x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if self.use_remat else block(x)
+                x = nnx.remat(lambda mod, inp: mod(inp))(block, x) if remat_i else block(x)
             outputs.append(x)
 
         return (outputs[0], outputs[1], outputs[2], outputs[3])
