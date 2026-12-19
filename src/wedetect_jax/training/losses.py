@@ -87,6 +87,10 @@ def yolo_world_loss(
 ) -> tuple[Float[Array, ""], dict[str, Float[Array, ""]], AssignResult]:
     """Compute exact WeDetect ``YOLOWorldHead.loss_by_feat`` in static-shape float32."""
     cls_logits = preds.cls_logits.astype(jnp.float32)
+    if cls_logits.shape[-1] != num_classes:
+        raise ValueError(
+            f"yolo_world_loss cls_logits.shape[-1]={cls_logits.shape[-1]} != num_classes={num_classes}"
+        )
     pred_bboxes = preds.pred_bboxes.astype(jnp.float32)
     dfl_logits = preds.dfl_logits.astype(jnp.float32)
     priors_xy = preds.priors_xy.astype(jnp.float32)

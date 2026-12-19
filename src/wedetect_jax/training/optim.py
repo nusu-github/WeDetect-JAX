@@ -200,7 +200,22 @@ def build_wedetect_optimizer(
         ]
         return nnx.from_flat_state(flat_labels)
 
+    def _map_frozen_mask(params_state: Any) -> Any:
+        flat_labels = [
+            (
+                path,
+                "frozen"
+                if _classify_wedetect_param(path, freeze_flags, freeze_text) == "frozen"
+                else "trainable",
+            )
+            for path, _ in nnx.to_flat_state(params_state)
+        ]
+        return nnx.from_flat_state(flat_labels)
+
     tx = optax.chain(
+        optax.multi_transform(
+            {"frozen": optax.set_to_zero(), "trainable": optax.identity()}, _map_frozen_mask
+        ),
         optax.clip_by_global_norm(max_grad_norm),
         optax.multi_transform(transforms, _map_labels),
     )
@@ -384,7 +399,29 @@ def build_ref_optimizer(
         ]
         return nnx.from_flat_state(flat_labels)
 
+    def _map_frozen_mask(params_state: Any) -> Any:
+        flat_labels = [
+            (
+                path,
+                "frozen"
+                if _classify_ref_param(
+                    path,
+                    leaf,
+                    stage=stage,
+                    freeze_vision=freeze_vision,
+                    lora_only=use_lora,
+                )
+                == "frozen"
+                else "trainable",
+            )
+            for path, leaf in nnx.to_flat_state(params_state)
+        ]
+        return nnx.from_flat_state(flat_labels)
+
     tx: Any = optax.chain(
+        optax.multi_transform(
+            {"frozen": optax.set_to_zero(), "trainable": optax.identity()}, _map_frozen_mask
+        ),
         optax.clip_by_global_norm(max_grad_norm),
         optax.multi_transform(transforms, _map_labels),
     )

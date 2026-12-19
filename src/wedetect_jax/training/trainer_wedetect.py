@@ -10,7 +10,7 @@ Adheres strictly to JAX 2026 standards:
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import flax.nnx as nnx
 import grain
@@ -90,9 +90,21 @@ def make_wedetect_train_step(
                 assert isinstance(pair.vision, WeDetectVisionTower)
                 txt_ids = batch["text_input_ids"]  # (B, K, L)
                 txt_mask = batch["text_attention_mask"]  # (B, K, L)
-                txt_feats = jax.vmap(
-                    lambda ids_k, m_k: pair.text(ids_k, m_k, l2_normalize=True)  # type: ignore[union-attr]
-                )(txt_ids, txt_mask)
+                msh = jax.typeof(txt_ids).sharding.mesh
+                if not msh.empty:
+                    gdef_t, t_state = nnx.split(pair.text)
+                    pure_t = nnx.to_pure_dict(t_state)
+                    auto_txt = cast(Any, jax.sharding.auto_axes)(
+                        lambda pst, ids, msk: jax.vmap(
+                            lambda ids_k, m_k: nnx.merge(gdef_t, pst)(ids_k, m_k, l2_normalize=True)
+                        )(ids, msk),
+                        out_sharding=NamedSharding(msh, P("data", None, None)),
+                    )
+                    txt_feats = auto_txt(pure_t, txt_ids, txt_mask)
+                else:
+                    txt_feats = jax.vmap(
+                        lambda ids_k, m_k: pair.text(ids_k, m_k, l2_normalize=True)  # type: ignore[union-attr]
+                    )(txt_ids, txt_mask)
                 preds = pair.vision.forward_train(
                     images,
                     txt_feats,
@@ -146,7 +158,7 @@ def save_orbax_v1_checkpoint(
     """Atomically save NNX model + optimizer state via ``orbax.checkpoint.experimental.v1``."""
     from orbax.checkpoint.experimental import v1 as ocp
 
-    root = Path(ckpt_dir)
+    root = Path(ckpt_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     model_flat = {
         ".".join(str(p) for p in path): jnp.asarray(leaf)
@@ -186,7 +198,7 @@ def restore_orbax_v1_checkpoint(
     """Restore NNX model + optimizer (+ optional Grain iterator) from Orbax v1 checkpoint."""
     from orbax.checkpoint.experimental import v1 as ocp
 
-    root = Path(ckpt_dir)
+    root = Path(ckpt_dir).resolve()
     model_paths = {
         ".".join(str(p) for p in path): (path, jnp.asarray(leaf))
         for path, leaf in nnx.to_flat_state(nnx.state(module))
@@ -219,7 +231,11 @@ def restore_orbax_v1_checkpoint(
     if grain_iterator is not None:
         state_file = root / f"grain_state_step_{target_step}.json"
         if state_file.is_file():
-            txt = state_file.read_text(encoding="utf-8")
-            grain_iterator.set_state(json.loads(txt))
+            expects_bytes = isinstance(grain_iterator.get_state(), bytes)
+            if expects_bytes:
+                grain_iterator.set_state(state_file.read_bytes())
+            else:
+                txt = state_file.read_text(encoding="utf-8")
+                grain_iterator.set_state(json.loads(txt))
 
     return int(jax.device_get(restored["step"]))

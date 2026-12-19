@@ -18,7 +18,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import cv2
 import grain
 import numpy as np
 from PIL import Image
@@ -80,6 +79,8 @@ def merge_multi_segment(polygons: Sequence[np.ndarray]) -> np.ndarray:
 
 def rle_to_polygons(segmentation: dict[str, Any], height: int, width: int) -> list[np.ndarray]:
     """Decode COCO compressed or uncompressed RLE mask into ``[x1, y1, ...]`` polygons."""
+    import cv2
+
     mask_u8: np.ndarray | None = None
     counts = segmentation.get("counts")
     if isinstance(counts, list):
@@ -187,6 +188,8 @@ def apply_wedetect_random_affine(
     resample_num: int = 1000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray | None] | None]:
     """Apply ``WeDetectRandomAffine`` with optional 1000-vertex polygon mask-refine."""
+    import cv2
+
     in_h, in_w = img_rgb.shape[:2]
     out_w = in_w + border[0] * 2
     out_h = in_h + border[1] * 2
@@ -285,6 +288,8 @@ def apply_mosaic_4(
     pad_val: int = 114,
 ) -> dict[str, Any]:
     """Combine 4 samples into a ``(2*H, 2*W)`` canvas matching ``MultiModalMosaic``."""
+    import cv2
+
     target_w, target_h = img_scale
     yc = int(rng.uniform(0.5 * target_h, 1.5 * target_h))
     xc = int(rng.uniform(0.5 * target_w, 1.5 * target_w))
@@ -380,6 +385,8 @@ def apply_hsv_aug(
     value_delta: float = 0.4,
 ) -> np.ndarray:
     """Apply ``WeDetectHSVRandomAug`` via OpenCV LUTs."""
+    import cv2
+
     gains = (
         rng.uniform(-1.0, 1.0, size=3) * np.array([hue_delta, saturation_delta, value_delta]) + 1.0
     )
@@ -418,6 +425,8 @@ def apply_letterbox_train(
     pad_val: int = 114,
 ) -> tuple[np.ndarray, np.ndarray, list[np.ndarray | None] | None]:
     """Resize + integer letterbox pad matching ``WeDetectKeepRatioResize`` + ``WeDetectLetterResize``."""
+    import cv2
+
     target_w, target_h = img_scale
     h0, w0 = img_rgb.shape[:2]
     ratio = min(target_h / float(h0), target_w / float(w0))
@@ -648,6 +657,9 @@ class COCOGrainSource:
 
     def __getitem__(self, index: int) -> dict[str, np.ndarray]:
         rng = np.random.default_rng(self.base_seed + index * 1000003)
+        return self.sample_with_rng(index, rng)
+
+    def sample_with_rng(self, index: int, rng: np.random.Generator) -> dict[str, np.ndarray]:
         if not self.close_mosaic and len(self.records) >= 4:
             cur = self._mosaic_and_affine(index, rng)
             if self.mixup_prob > 0.0 and float(rng.random()) < self.mixup_prob:
@@ -715,10 +727,20 @@ def build_wedetect_grain_iterator(
     shuffle: bool = True,
 ) -> grain.DatasetIterator:
     """Build a deterministic, checkpointable ``grain.DatasetIterator`` for WeDetect training."""
-    ds: grain.MapDataset = grain.MapDataset.source(source)  # type: ignore[arg-type]
-    if shuffle:
-        ds = ds.shuffle(seed=seed)
-    ds = ds.repeat(num_epochs=num_epochs)
+    if isinstance(source, COCOGrainSource):
+        ds: grain.MapDataset = grain.MapDataset.range(len(source))  # type: ignore[assignment]
+        if shuffle:
+            ds = ds.shuffle(seed=seed)
+        ds = ds.repeat(num_epochs=num_epochs)
+        ds = ds.random_map(
+            lambda idx, rng: source.sample_with_rng(int(idx), rng),
+            seed=seed,
+        )
+    else:
+        ds = grain.MapDataset.source(source)  # type: ignore[arg-type,assignment]
+        if shuffle:
+            ds = ds.shuffle(seed=seed)
+        ds = ds.repeat(num_epochs=num_epochs)
     batched = ds.batch(batch_size=batch_size, drop_remainder=True)
     return iter(batched.to_iter_dataset())
 
@@ -758,6 +780,9 @@ class RefSFTGrainSource:
 
     def __getitem__(self, index: int) -> dict[str, np.ndarray]:
         rng = np.random.default_rng(self.base_seed + index * 1000003)
+        return self.sample_with_rng(index, rng)
+
+    def sample_with_rng(self, index: int, rng: np.random.Generator) -> dict[str, np.ndarray]:
         src = self.items[index % len(self.items)]
         rel_img = str(src["image"])
         img_path = Path(rel_img) if Path(rel_img).is_file() else (self.data_folder / rel_img)
@@ -810,6 +835,13 @@ class RefSFTGrainSource:
             elif c.get("from") in ("gpt", "assistant") and not asst_msg:
                 asst_msg = str(c.get("value", ""))
         bboxes = np.asarray(src.get("bounding_boxes", []), dtype=np.float32).reshape(-1, 4)
+        n_obj = user_msg.count("<object>")
+        if n_obj > self.pad_proposals_to:
+            raise ValueError(
+                f"Stage {self.stage} sample has {n_obj} <object> tokens exceeding pad_proposals_to={self.pad_proposals_to}"
+            )
+        if bboxes.shape[0] > self.pad_proposals_to:
+            bboxes = bboxes[: self.pad_proposals_to]
         prep = prepare_ref_inputs(
             image=img_path,
             proposals_xyxy=bboxes,
@@ -844,9 +876,19 @@ def build_ref_grain_iterator(
     shuffle: bool = True,
 ) -> grain.DatasetIterator:
     """Build a deterministic, checkpointable ``grain.DatasetIterator`` for WeDetect-Ref SFT."""
-    ds: grain.MapDataset = grain.MapDataset.source(source)  # type: ignore[arg-type]
-    if shuffle:
-        ds = ds.shuffle(seed=seed)
-    ds = ds.repeat(num_epochs=num_epochs)
+    if isinstance(source, RefSFTGrainSource):
+        ds: grain.MapDataset = grain.MapDataset.range(len(source))  # type: ignore[assignment]
+        if shuffle:
+            ds = ds.shuffle(seed=seed)
+        ds = ds.repeat(num_epochs=num_epochs)
+        ds = ds.random_map(
+            lambda idx, rng: source.sample_with_rng(int(idx), rng),
+            seed=seed,
+        )
+    else:
+        ds = grain.MapDataset.source(source)  # type: ignore[arg-type,assignment]
+        if shuffle:
+            ds = ds.shuffle(seed=seed)
+        ds = ds.repeat(num_epochs=num_epochs)
     batched = ds.batch(batch_size=batch_size, drop_remainder=True)
     return iter(batched.to_iter_dataset())

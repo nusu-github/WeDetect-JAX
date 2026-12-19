@@ -13,6 +13,7 @@ import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import optax
+from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from wedetect_jax.models.qwen3_vl_ref import WeDetectRefModel
@@ -159,7 +160,7 @@ def make_ref_train_step(
                 pure_state = nnx.to_pure_dict(m_state)
                 auto_fn = cast(Any, jax.sharding.auto_axes)(
                     lambda pst, b: _compute_loss(nnx.merge(gdef, pst), b),
-                    out_sharding=P(),
+                    out_sharding=NamedSharding(mesh, P()),
                 )
                 return cast(jax.Array, auto_fn(pure_state, batch))
             return _compute_loss(m, batch)

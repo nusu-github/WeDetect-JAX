@@ -52,8 +52,8 @@ def bbox_overlaps(
     h2 = jnp.maximum(b2_y2 - b2_y1, 0.0)
     union = (w1 * h1) + (w2 * h2) - overlap + eps
 
-    h1_eps = (b1_y2 - b1_y1) + eps
-    h2_eps = (b2_y2 - b2_y1) + eps
+    h1_eps = h1 + eps
+    h2_eps = h2 + eps
     ious = overlap / union
 
     if iou_mode == "iou":
