@@ -200,7 +200,7 @@ def export_text_tower_to_litert(
     w_emb = text_model.embeddings.word_embeddings.embedding[...].astype(jnp.float32)
 
     if embed_bits == 32:
-        fn = lambda ids, m: text_model(ids, m, l2_normalize=True)  # noqa: E731
+        fn = lambda ids, m: text_model(ids, m, l2_normalize=True)
     elif embed_bits == 8:
         w_sc = jnp.maximum(jnp.max(jnp.abs(w_emb), axis=-1, keepdims=True), 1e-8) / 127.0
         w_q8 = jnp.clip(jnp.round(w_emb / w_sc), -127.0, 127.0).astype(jnp.int8)

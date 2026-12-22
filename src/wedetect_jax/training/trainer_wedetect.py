@@ -4,11 +4,10 @@ Adheres strictly to JAX 2026 standards:
   - ``jax.make_mesh(..., axis_types=(AxisType.Explicit,))`` Shardy data parallelism
   - Pure ``@nnx.jit`` training step returning device ``TrainMetrics`` (``J-SANS-IO-STEP``,
     ``J-ASYNC-HOTPATH``: zero ``.item()``, ``float()``, or ``print()`` inside JIT)
-  - ``orbax.checkpoint.experimental.v1.training.Checkpointer`` atomic model + Grain state save/load
+  - ``orbax.checkpoint.v1.training.Checkpointer`` atomic model + Grain iterator save/load
 """
 
 import functools
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -141,7 +140,7 @@ def _wedetect_step_body(
         loss_total, grads = nnx.value_and_grad(lambda p: _eval_loss(p)[0])(train_pair)
         zero = jnp.zeros_like(loss_total)
         parts = {"loss_total": loss_total, "loss_cls": zero, "loss_bbox": zero, "loss_dfl": zero}
-    gnorm = optax.global_norm(grads)
+    gnorm = optax.tree.norm(jax.tree.map(lambda g: jnp.asarray(g, dtype=jnp.float32), grads))
     optimizer.update(train_pair, grads)
     return TrainMetrics(
         loss_total=parts["loss_total"],
@@ -243,15 +242,25 @@ def make_wedetect_pure_train_step(
     return init_state, _pure_step, _sync
 
 
+def _scalar_sharding_from(ref_sharding: jax.sharding.Sharding) -> jax.sharding.Sharding:
+    """Derive a rank-0 scalar sharding on the same mesh/device as ``ref_sharding``."""
+    if isinstance(ref_sharding, NamedSharding):
+        return NamedSharding(ref_sharding.mesh, P())
+    return ref_sharding
+
+
 def save_orbax_v1_checkpoint(
     ckpt_dir: str | Path,
     step: int,
     module: nnx.Module,
     optimizer: nnx.Optimizer,
     grain_iterator: grain.DatasetIterator | None = None,
+    *,
+    checkpointer: Any | None = None,
+    async_save: bool = False,
 ) -> Path:
-    """Atomically save NNX model + optimizer state via ``orbax.checkpoint.experimental.v1``."""
-    from orbax.checkpoint.experimental import v1 as ocp
+    """Atomically save NNX model, optimizer, and Grain iterator via ``orbax.checkpoint.v1``."""
+    from orbax.checkpoint import v1 as ocp
 
     root = Path(ckpt_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -263,22 +272,29 @@ def save_orbax_v1_checkpoint(
         ".".join(str(p) for p in path): jnp.asarray(leaf)
         for path, leaf in nnx.to_flat_state(nnx.state(optimizer))
     }
-    payload = {
-        "step": jnp.asarray(step, dtype=jnp.int32),
+    step_arr = jnp.asarray(step, dtype=jnp.int32)
+    if model_flat:
+        step_arr = jax.device_put(
+            step_arr, _scalar_sharding_from(next(iter(model_flat.values())).sharding)
+        )
+    payload: dict[str, Any] = {
+        "step": step_arr,
         "model": model_flat,
         "optimizer": opt_flat,
     }
-    with ocp.training.Checkpointer(str(root)) as ckptr:
-        ckptr.save(step, payload)
-        ckptr.wait()
-
+    checkpointables: dict[str, Any] = {"state": payload}
     if grain_iterator is not None:
-        state_file = root / f"grain_state_step_{step}.json"
-        raw_state = grain_iterator.get_state()
-        if isinstance(raw_state, bytes):
-            state_file.write_bytes(raw_state)
+        checkpointables["data"] = grain_iterator
+
+    if checkpointer is not None:
+        if async_save:
+            checkpointer.save_checkpointables_async(step, checkpointables, overwrite=True)
         else:
-            state_file.write_text(json.dumps(raw_state), encoding="utf-8")
+            checkpointer.save_checkpointables(step, checkpointables, overwrite=True)
+    else:
+        with ocp.training.Checkpointer(str(root)) as ckptr:
+            ckptr.save_checkpointables(step, checkpointables, overwrite=True)
+            ckptr.wait()
     return root
 
 
@@ -289,31 +305,52 @@ def restore_orbax_v1_checkpoint(
     *,
     step: int | None = None,
     grain_iterator: grain.DatasetIterator | None = None,
+    checkpointer: Any | None = None,
 ) -> int:
-    """Restore NNX model + optimizer (+ optional Grain iterator) from Orbax v1 checkpoint."""
-    from orbax.checkpoint.experimental import v1 as ocp
+    """Restore NNX model, optimizer, and optional Grain iterator using zero-copy abstract targets."""
+    from orbax.checkpoint import v1 as ocp
 
     root = Path(ckpt_dir).resolve()
+
+    def _to_abstract(leaf: Any) -> jax.ShapeDtypeStruct:
+        arr = jnp.asarray(leaf)
+        return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=arr.sharding)
+
     model_paths = {
-        ".".join(str(p) for p in path): (path, jnp.asarray(leaf))
+        ".".join(str(p) for p in path): (path, _to_abstract(leaf))
         for path, leaf in nnx.to_flat_state(nnx.state(module))
     }
     opt_paths = {
-        ".".join(str(p) for p in path): (path, jnp.asarray(leaf))
+        ".".join(str(p) for p in path): (path, _to_abstract(leaf))
         for path, leaf in nnx.to_flat_state(nnx.state(optimizer))
     }
+    step_sharding = (
+        _scalar_sharding_from(next(iter(model_paths.values()))[1].sharding)
+        if model_paths
+        else jnp.asarray(0, dtype=jnp.int32).sharding
+    )
     abstract_payload = {
-        "step": jnp.asarray(0, dtype=jnp.int32),
+        "step": jax.ShapeDtypeStruct((), jnp.int32, sharding=step_sharding),
         "model": {k: v[1] for k, v in model_paths.items()},
         "optimizer": {k: v[1] for k, v in opt_paths.items()},
     }
 
-    with ocp.training.Checkpointer(str(root)) as ckptr:
+    def _load_with(ckptr: Any) -> dict[str, Any]:
         target_step = ckptr.latest.step if (step is None and ckptr.latest is not None) else step
         if target_step is None:
             raise FileNotFoundError(f"No Orbax v1 checkpoints found in {root}")
-        restored = ckptr.load(target_step, abstract_payload)
+        abstract_ckpt: dict[str, Any] = {"state": abstract_payload}
+        if grain_iterator is not None and (root / str(target_step) / "data").exists():
+            abstract_ckpt["data"] = grain_iterator
+        return cast(dict[str, Any], ckptr.load_checkpointables(target_step, abstract_ckpt))
 
+    if checkpointer is not None:
+        restored_ckpt = _load_with(checkpointer)
+    else:
+        with ocp.training.Checkpointer(str(root)) as ckptr:
+            restored_ckpt = _load_with(ckptr)
+
+    restored = restored_ckpt["state"]
     nnx.update(
         module,
         nnx.from_flat_state([(model_paths[k][0], v) for k, v in restored["model"].items()]),
@@ -322,15 +359,4 @@ def restore_orbax_v1_checkpoint(
         optimizer,
         nnx.from_flat_state([(opt_paths[k][0], v) for k, v in restored["optimizer"].items()]),
     )
-
-    if grain_iterator is not None:
-        state_file = root / f"grain_state_step_{target_step}.json"
-        if state_file.is_file():
-            expects_bytes = isinstance(grain_iterator.get_state(), bytes)
-            if expects_bytes:
-                grain_iterator.set_state(state_file.read_bytes())
-            else:
-                txt = state_file.read_text(encoding="utf-8")
-                grain_iterator.set_state(json.loads(txt))
-
     return int(jax.device_get(restored["step"]))

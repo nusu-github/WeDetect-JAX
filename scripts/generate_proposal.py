@@ -52,31 +52,60 @@ def main() -> None:
     )
 
     all_results: dict[str, dict[str, list]] = {}
-    for p in paths:
-        with Image.open(p) as im:
-            rgb = im.convert("RGB")
-        nhwc, ratio, offset, ori = letterbox_pil(rgb, (img_size, img_size))
-        sc, bx, _ = fwd(jnp.asarray(nhwc, dtype=dtype))
+
+    def _flush_proposal_item(
+        img_path: Path,
+        rgb_im: Image.Image | None,
+        sc_dev: jax.Array,
+        bx_dev: jax.Array,
+        ratio: float,
+        offset: tuple[float, float],
+        ori: tuple[int, int],
+    ) -> None:
+        sc_h, bx_h = jax.device_get((sc_dev[0], bx_dev[0]))
         props = extract_uni_proposals(
-            scores=np.asarray(sc[0]),
-            bboxes=np.asarray(bx[0]),
+            scores=np.asarray(sc_h),
+            bboxes=np.asarray(bx_h),
             iou_thr=args.iou_thr,
             score_thr=args.score_thr,
             max_dets=args.num_proposals,
         )
         bboxes = rescale_bboxes(props["bboxes"], ratio, offset, ori)
-        all_results[p.name] = {
+        all_results[img_path.name] = {
             "bboxes": np.round(bboxes, 2).tolist(),
             "scores": np.round(props["scores"], 4).tolist(),
         }
-        print(
-            f"[{p.name}] Extracted {bboxes.shape[0]} proposals (top score={float(props['scores'][0]) if props['scores'].size else 0.0:.3f})"
-        )
-        if args.visualize and len(paths) == 1:
-            vis = plot_bounding_boxes(rgb, bboxes, scores=props["scores"])
+        top_sc = float(props["scores"][0]) if props["scores"].size else 0.0
+        print(f"[{img_path.name}] Extracted {bboxes.shape[0]} proposals (top score={top_sc:.3f})")
+        if rgb_im is not None:
+            vis = plot_bounding_boxes(rgb_im, bboxes, scores=props["scores"])
             Path(args.visualize).parent.mkdir(parents=True, exist_ok=True)
             vis.save(args.visualize)
             print(f"Saved proposal visualization to {args.visualize}")
+
+    keep_rgb = bool(args.visualize and len(paths) == 1)
+    pending: (
+        tuple[
+            Path,
+            Image.Image | None,
+            jax.Array,
+            jax.Array,
+            float,
+            tuple[float, float],
+            tuple[int, int],
+        ]
+        | None
+    ) = None
+    for p in paths:
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+        nhwc, ratio, offset, ori = letterbox_pil(rgb, (img_size, img_size))
+        sc, bx, _ = fwd(jnp.asarray(nhwc, dtype=dtype))
+        if pending is not None:
+            _flush_proposal_item(*pending)
+        pending = (p, rgb if keep_rgb else None, sc, bx, ratio, offset, ori)
+    if pending is not None:
+        _flush_proposal_item(*pending)
 
     if args.output_json:
         out_p = Path(args.output_json)

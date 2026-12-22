@@ -62,7 +62,8 @@ class ConvNeXtBlock(nnx.Module):
         x = jax.nn.gelu(x, approximate=self.approx_gelu)
         x = self.pwconv2(x)
         if self.gamma is not None:
-            x = x * self.gamma[...].astype(x.dtype)
+            g = self.gamma[...].astype(x.dtype).reshape((1,) * (x.ndim - 1) + (-1,))
+            x = x * g
         return x
 
     def __call__(self, x: jax.Array) -> jax.Array:

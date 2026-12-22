@@ -8,7 +8,6 @@ typed module checked by Ruff and Pyrefly.
 import argparse
 import json
 import time
-import warnings
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,16 +15,9 @@ import numpy as np
 
 
 def _load_quantizer_module() -> Any:
-    try:
-        import litert_quantizer as lq  # type: ignore[import-not-found]
+    import litert_quantizer as lq
 
-        return lq
-    except ImportError:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            import ai_edge_quantizer as aeq
-
-        return aeq
+    return lq
 
 
 def _cmd_convert(args: argparse.Namespace) -> None:

@@ -60,6 +60,7 @@ class ConvBNAct(nnx.Module):
             param_dtype=param_dtype,
             rngs=rngs,
         )
+        bn_compute_dtype = jnp.float32 if jnp.dtype(dtype) == jnp.float16 else dtype
         self.bn = (
             None
             if fused_bn
@@ -68,7 +69,7 @@ class ConvBNAct(nnx.Module):
                 use_running_average=True,
                 momentum=bn_momentum,
                 epsilon=bn_eps,
-                dtype=dtype,
+                dtype=bn_compute_dtype,
                 param_dtype=param_dtype,
                 rngs=rngs,
             )
@@ -77,7 +78,9 @@ class ConvBNAct(nnx.Module):
     def __call__(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
         x = self.conv(x)
         if self.bn is not None:
-            x = self.bn(x, use_running_average=use_running_average)
+            in_dt = x.dtype
+            bn_in = x.astype(jnp.float32) if in_dt == jnp.float16 else x
+            x = self.bn(bn_in, use_running_average=use_running_average).astype(in_dt)
         return _apply_activation(x, self.activation_type)
 
 
@@ -130,7 +133,7 @@ class BottleRep(nnx.Module):
         )
         if not self.shortcut:
             return out
-        scale = self.alpha[...].astype(out.dtype) if self.use_alpha else 1.0
+        scale = jnp.squeeze(self.alpha[...]).astype(out.dtype) if self.use_alpha else 1.0
         return out + scale * x
 
 

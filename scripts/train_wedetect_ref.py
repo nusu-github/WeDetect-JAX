@@ -12,7 +12,6 @@ import argparse
 from pathlib import Path
 from typing import Literal
 
-import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -136,6 +135,12 @@ def main() -> None:
         default="auto",
         help="Attention backend ('auto' follows detect_gpu_profile()).",
     )
+    parser.add_argument(
+        "--param-dtype",
+        choices=["auto", "float32", "bfloat16", "float16"],
+        default="auto",
+        help="Master parameter dtype ('auto' uses float32 when compute dtype is float16).",
+    )
     parser.add_argument("--cache-dir", type=str, default=".jax_cache")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--num-threads", type=int, default=4)
@@ -152,6 +157,17 @@ def main() -> None:
     stage: Literal[1, 2, 3] = args.stage  # type: ignore[assignment]
     prof = detect_gpu_profile()
     attn_impl = prof.ref_attn_impl if args.attn_impl == "auto" else args.attn_impl
+    dtype_map = {
+        "float32": jnp.float32,
+        "bfloat16": jnp.bfloat16,
+        "float16": jnp.float16,
+    }
+    if args.param_dtype == "auto":
+        master_param_dtype = (
+            jnp.float32 if jnp.dtype(prof.ref_dtype) == jnp.float16 else prof.ref_dtype
+        )
+    else:
+        master_param_dtype = dtype_map[args.param_dtype]
     mesh = make_data_mesh()
     global_batch = args.batch_size_per_device * len(mesh.devices)
 
@@ -159,6 +175,8 @@ def main() -> None:
     h_bar, w_bar = smart_resize(resized_hw[0], resized_hw[1], factor=32, min_pixels=32 * 32)
     grid_hm = h_bar // 32
     grid_wm = w_bar // 32
+
+    import flax.nnx as nnx
 
     with jax.set_mesh(mesh):
         if args.synthetic_smoke and not args.checkpoint:
@@ -183,8 +201,9 @@ def main() -> None:
                     mrope_section=(4, 2, 2),
                 ),
             )
+            smoke_p_dt = jnp.float32 if args.param_dtype == "auto" else master_param_dtype
             model = WeDetectRefModel(
-                cfg, dtype=jnp.float32, param_dtype=jnp.float32, rngs=nnx.Rngs(0)
+                cfg, dtype=jnp.float32, param_dtype=smoke_p_dt, rngs=nnx.Rngs(0)
             )
         elif args.checkpoint:
             model = load_ref_safetensors(
@@ -194,13 +213,14 @@ def main() -> None:
                 attn_impl=attn_impl,  # type: ignore[arg-type]
                 fused_proj=False,
                 prune_last_layer=(stage == 3),
+                param_dtype=master_param_dtype,
             )
         else:
             cfg = Qwen3VLRefConfig.from_variant(args.variant)
             model = WeDetectRefModel(
                 cfg,
                 dtype=prof.ref_dtype,
-                param_dtype=prof.ref_dtype,
+                param_dtype=master_param_dtype,
                 attn_impl=attn_impl,  # type: ignore[arg-type]
                 prune_last_layer=(stage == 3),
                 use_remat=args.remat,
@@ -259,34 +279,48 @@ def main() -> None:
         replicate_nnx_on_mesh(model, mesh)
         replicate_nnx_on_mesh(optimizer, mesh)
 
-        out_dir = Path(args.output_dir)
+        out_dir = Path(args.output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        orbax_dir = out_dir / "orbax"
         start_step = 0
-        if args.resume and (out_dir / "orbax").exists():
-            start_step = restore_orbax_v1_checkpoint(
-                out_dir / "orbax", model, optimizer, grain_iterator=grain_iter
-            )
+        from orbax.checkpoint import v1 as ocp
 
         step_fn = make_ref_train_step(stage=stage, grid_hm=grid_hm, grid_wm=grid_wm)
         try:
-            for step in range(start_step + 1, total_steps + 1):
-                host_batch = next(grain_iter)
-                dev_batch = shard_batch_on_mesh(host_batch, mesh)
-                metrics = step_fn(model, optimizer, dev_batch)
-
-                if step == 1 or step % args.log_every == 0 or step == total_steps:
-                    m_host = jax.device_get(metrics)
-                    opt_step = (step - 1) // max(args.grad_accum_steps, 1)
-                    cur_lr = float(jax.device_get(lr_sched(opt_step)))
-                    print(
-                        f"[Stage {stage} step {step}/{total_steps}] lr={cur_lr:.3e} "
-                        f"loss={float(m_host.loss_total):.4f} grad_norm={float(m_host.grad_norm):.3f}"
+            with ocp.training.Checkpointer(str(orbax_dir)) as ckptr:
+                if args.resume and ckptr.latest is not None:
+                    start_step = restore_orbax_v1_checkpoint(
+                        orbax_dir,
+                        model,
+                        optimizer,
+                        grain_iterator=grain_iter,
+                        checkpointer=ckptr,
                     )
 
-                if step % args.save_every == 0 or step == total_steps:
-                    save_orbax_v1_checkpoint(
-                        out_dir / "orbax", step, model, optimizer, grain_iterator=grain_iter
-                    )
+                for step in range(start_step + 1, total_steps + 1):
+                    host_batch = next(grain_iter)
+                    dev_batch = shard_batch_on_mesh(host_batch, mesh)
+                    metrics = step_fn(model, optimizer, dev_batch)
+
+                    if step == 1 or step % args.log_every == 0 or step == total_steps:
+                        m_host = jax.device_get(metrics)
+                        opt_step = (step - 1) // max(args.grad_accum_steps, 1)
+                        cur_lr = float(jax.device_get(lr_sched(opt_step)))
+                        print(
+                            f"[Stage {stage} step {step}/{total_steps}] lr={cur_lr:.3e} "
+                            f"loss={float(m_host.loss_total):.4f} grad_norm={float(m_host.grad_norm):.3f}"
+                        )
+
+                    if step % args.save_every == 0 or step == total_steps:
+                        save_orbax_v1_checkpoint(
+                            orbax_dir,
+                            step,
+                            model,
+                            optimizer,
+                            grain_iterator=grain_iter,
+                            checkpointer=ckptr,
+                            async_save=True,
+                        )
         finally:
             if hasattr(grain_iter, "close"):
                 grain_iter.close()

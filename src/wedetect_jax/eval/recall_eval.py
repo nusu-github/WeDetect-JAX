@@ -230,11 +230,32 @@ def run_proposal_recall_eval(
         rescaled = rescale_bboxes(props["bboxes"], ratio, offset, ori_shape)
         return np.concatenate([rescaled, props["scores"][:, None]], axis=-1)
 
+    def _flush_recall_batch(
+        pool_ref: ThreadPoolExecutor,
+        loaded_items: list[Any],
+        n_valid: int,
+        s_dev: jax.Array,
+        b_dev: jax.Array,
+    ) -> None:
+        scores_host, boxes_host = jax.device_get((s_dev[:n_valid], b_dev[:n_valid]))
+        post_args = [
+            (
+                np.asarray(scores_host[i]),
+                np.asarray(boxes_host[i]),
+                loaded_items[i][1],
+                loaded_items[i][2],
+                loaded_items[i][3],
+            )
+            for i in range(n_valid)
+        ]
+        all_props.extend(pool_ref.map(_post_one, post_args))
+
     t_start = time.perf_counter()
     compiled = False
     t_steady = t_start
 
     with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        pending: tuple[list[Any], int, jax.Array, jax.Array] | None = None
         for start in range(0, len(records), eff_bs):
             chunk = records[start : start + eff_bs]
             loaded = list(pool.map(_load_one, chunk))
@@ -244,17 +265,18 @@ def run_proposal_recall_eval(
             batch_np = np.stack([it[0] for it in loaded], axis=0)
 
             scores_dev, boxes_dev, _ = forward_jit(jnp.asarray(batch_np, dtype=dtype))
-            scores_host = np.asarray(scores_dev[:valid_n])
-            boxes_host = np.asarray(boxes_dev[:valid_n])
+            if pending is not None:
+                _flush_recall_batch(pool, *pending)
+                if not compiled:
+                    compiled = True
+                    t_steady = time.perf_counter()
+            pending = (loaded, valid_n, scores_dev, boxes_dev)
+
+        if pending is not None:
+            _flush_recall_batch(pool, *pending)
             if not compiled:
                 compiled = True
                 t_steady = time.perf_counter()
-
-            post_args = [
-                (scores_host[i], boxes_host[i], loaded[i][1], loaded[i][2], loaded[i][3])
-                for i in range(valid_n)
-            ]
-            all_props.extend(pool.map(_post_one, post_args))
 
     t_end = time.perf_counter()
     steady_imgs = max(1, len(records) - eff_bs) if len(records) > eff_bs else len(records)

@@ -9,9 +9,9 @@ class DetectionOutput:
     """Static-shape on-device detection output after NMS."""
 
     bboxes: Float[Array, "max_dets 4"]
-    scores: Float[Array, "max_dets"]  # noqa: F821
-    labels: Int[Array, "max_dets"]  # noqa: F821
-    valid_mask: Bool[Array, "max_dets"]  # noqa: F821
+    scores: Float[Array, " max_dets"]
+    labels: Int[Array, " max_dets"]
+    valid_mask: Bool[Array, " max_dets"]
 
 
 @struct.dataclass
@@ -32,7 +32,7 @@ class RefVisualCache:
     img_tokens: Float[Array, "n_img d"]
     deepstack_embeds: tuple[Float[Array, "n_img d"], ...]
     obj_tokens: Float[Array, "r_pad d"]
-    proposal_valid_mask: Bool[Array, "r_pad"]  # noqa: F821
+    proposal_valid_mask: Bool[Array, " r_pad"]
 
 
 @struct.dataclass

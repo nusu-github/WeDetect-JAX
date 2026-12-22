@@ -18,6 +18,7 @@ from typing import Any
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import qwix
 from jax.typing import DTypeLike
 
@@ -266,26 +267,47 @@ def benchmark_jax_fn(
     warmup: int = 5,
     iters: int = 30,
 ) -> tuple[dict[str, float], Any]:
-    """Compile and benchmark a pure JAX function on GPU with proper warmup & sync."""
+    """Benchmark a pure JAX function following the 5 JAX microbenchmarking rules.
+
+    Pre-places inputs on device, separates AOT compilation latency (``compile_ms``),
+    runs warmup iterations, annotates timed steps with ``jax.profiler.StepTraceAnnotation``,
+    synchronizes outputs via ``jax.block_until_ready``, and reports median/IQR/p95 stats.
+    """
+    dev_args = tuple(jax.tree.map(jax.device_put, tuple(args)))
+    jax.block_until_ready(dev_args)
+
     jitted = jax.jit(fn)
-    out = None
-    for _ in range(warmup):
-        out = jitted(*args)
+    t_comp0 = time.perf_counter()
+    compiled = jitted.lower(*dev_args).compile()
+    compile_ms = (time.perf_counter() - t_comp0) * 1000.0
+
+    out: Any = None
+    for _ in range(max(warmup, 0)):
+        out = compiled(*dev_args)
         jax.block_until_ready(out)
 
-    times_ms = []
-    for _ in range(iters):
+    n_iters = max(iters, 1)
+    times_ms: list[float] = []
+    for step_idx in range(n_iters):
         t0 = time.perf_counter()
-        out = jitted(*args)
-        jax.block_until_ready(out)
+        with jax.profiler.StepTraceAnnotation("benchmark_step", step_num=step_idx):
+            out = compiled(*dev_args)
+            jax.block_until_ready(out)
         times_ms.append((time.perf_counter() - t0) * 1000.0)
 
-    times_ms.sort()
-    p50 = times_ms[len(times_ms) // 2]
-    mean = sum(times_ms) / len(times_ms)
+    arr_ms = np.asarray(times_ms, dtype=np.float64)
+    p50 = float(np.percentile(arr_ms, 50))
+    p95 = float(np.percentile(arr_ms, 95))
+    q75, q25 = np.percentile(arr_ms, [75, 25])
+    iqr = float(q75 - q25)
+    mean = float(np.mean(arr_ms))
+    min_ms = float(np.min(arr_ms))
     return {
-        "mean_ms": float(mean),
-        "p50_ms": float(p50),
-        "min_ms": float(times_ms[0]),
-        "fps": float(1000.0 / p50),
+        "compile_ms": float(compile_ms),
+        "mean_ms": mean,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "iqr_ms": iqr,
+        "min_ms": min_ms,
+        "fps": float(1000.0 / max(p50, 1e-9)),
     }, out

@@ -765,7 +765,7 @@ def _finalize_grain_iterator(
             grain.ReadOptions(num_threads=max(num_threads, 1), prefetch_buffer_size=max(buf, 1))
         )
         return iter(iter_ds.batch(batch_size=batch_size, drop_remainder=True))
-    return iter(ds.batch(batch_size=batch_size, drop_remainder=True).to_iter_dataset())
+    return iter(ds.to_iter_dataset().batch(batch_size=batch_size, drop_remainder=True))
 
 
 def build_wedetect_grain_iterator(

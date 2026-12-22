@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -74,15 +75,21 @@ void await_and_destroy_event(const PJRT_Api* api, PJRT_Event* ev, const char* wh
 }
 
 PJRT_Buffer_Type parse_dtype(const std::string& s) {
+  if (s == "F64" || s == "float64") return PJRT_Buffer_Type_F64;
   if (s == "F32" || s == "float32") return PJRT_Buffer_Type_F32;
   if (s == "F16" || s == "float16") return PJRT_Buffer_Type_F16;
   if (s == "BF16" || s == "bfloat16") return PJRT_Buffer_Type_BF16;
+  if (s == "I16" || s == "S16" || s == "int16") return PJRT_Buffer_Type_S16;
   if (s == "I32" || s == "S32" || s == "int32") return PJRT_Buffer_Type_S32;
   if (s == "I64" || s == "S64" || s == "int64") return PJRT_Buffer_Type_S64;
   if (s == "U8" || s == "uint8") return PJRT_Buffer_Type_U8;
+  if (s == "U16" || s == "uint16") return PJRT_Buffer_Type_U16;
+  if (s == "U32" || s == "uint32") return PJRT_Buffer_Type_U32;
+  if (s == "U64" || s == "uint64") return PJRT_Buffer_Type_U64;
   if (s == "I8" || s == "S8" || s == "int8") return PJRT_Buffer_Type_S8;
   if (s == "BOOL" || s == "bool" || s == "PRED") return PJRT_Buffer_Type_PRED;
   if (s == "F8_E4M3" || s == "float8_e4m3fn") return PJRT_Buffer_Type_F8E4M3FN;
+  if (s == "F8_E5M2" || s == "float8_e5m2") return PJRT_Buffer_Type_F8E5M2;
   if (s == "F8_E8M0" || s == "float8_e8m0fnu") return PJRT_Buffer_Type_F8E8M0FNU;
   if (s == "S4" || s == "I4" || s == "int4") return PJRT_Buffer_Type_S4;
   if (s == "U4" || s == "uint4") return PJRT_Buffer_Type_U4;
@@ -97,18 +104,24 @@ bool is_subbyte_4bit_dtype(PJRT_Buffer_Type dt) {
 
 size_t dtype_byte_size(PJRT_Buffer_Type dt) {
   switch (dt) {
+    case PJRT_Buffer_Type_F64:
+    case PJRT_Buffer_Type_S64:
+    case PJRT_Buffer_Type_U64:
+      return 8;
     case PJRT_Buffer_Type_F32:
     case PJRT_Buffer_Type_S32:
+    case PJRT_Buffer_Type_U32:
       return 4;
-    case PJRT_Buffer_Type_S64:
-      return 8;
     case PJRT_Buffer_Type_F16:
     case PJRT_Buffer_Type_BF16:
+    case PJRT_Buffer_Type_S16:
+    case PJRT_Buffer_Type_U16:
       return 2;
     case PJRT_Buffer_Type_U8:
     case PJRT_Buffer_Type_S8:
     case PJRT_Buffer_Type_PRED:
     case PJRT_Buffer_Type_F8E4M3FN:
+    case PJRT_Buffer_Type_F8E5M2:
     case PJRT_Buffer_Type_F8E8M0FNU:
       return 1;
     default:
@@ -444,57 +457,109 @@ struct SafeTensorsFile {
     };
 
     skip_ws();
-    if (pos < hdr.size() && hdr[pos] == '{') ++pos;
+    if (pos >= hdr.size() || hdr[pos] != '{') {
+      throw std::runtime_error("Safetensors JSON: expected root '{' in: " + file_path);
+    }
+    ++pos;
+    const uint64_t payload_bytes = file_sz - st.data_offset;
+    bool closed_root = false;
     while (pos < hdr.size()) {
       skip_ws();
-      if (pos >= hdr.size() || hdr[pos] == '}') break;
+      if (pos >= hdr.size()) break;
+      if (hdr[pos] == '}') {
+        closed_root = true;
+        ++pos;
+        break;
+      }
       std::string key = parse_json_string(hdr, pos);
       skip_ws();
-      if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+      if (pos >= hdr.size() || hdr[pos] != ':') {
+        throw std::runtime_error("Safetensors JSON: expected ':' after key " + key);
+      }
+      ++pos;
       skip_ws();
       if (key == "__metadata__") {
         skip_json_value();
         continue;
       }
       if (pos >= hdr.size() || hdr[pos] != '{') {
-        throw std::runtime_error("Safetensors JSON: expected '{'");
+        throw std::runtime_error("Safetensors JSON: expected '{' for tensor " + key);
       }
       ++pos;
       SafeTensorEntry entry;
+      bool has_dtype = false;
+      bool has_offsets = false;
+      bool closed_entry = false;
       while (pos < hdr.size()) {
         skip_ws();
         if (pos < hdr.size() && hdr[pos] == '}') {
+          closed_entry = true;
           ++pos;
           break;
         }
         std::string field = parse_json_string(hdr, pos);
         skip_ws();
-        if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+        if (pos >= hdr.size() || hdr[pos] != ':') {
+          throw std::runtime_error("Safetensors JSON: expected ':' in tensor " + key);
+        }
+        ++pos;
         skip_ws();
         if (field == "dtype") {
           entry.dtype = parse_json_string(hdr, pos);
+          has_dtype = true;
         } else if (field == "shape") {
-          if (pos < hdr.size() && hdr[pos] == '[') ++pos;
+          if (pos >= hdr.size() || hdr[pos] != '[') {
+            throw std::runtime_error("Safetensors JSON: expected '[' for shape of " + key);
+          }
+          ++pos;
           while (pos < hdr.size()) {
             skip_ws();
             if (pos < hdr.size() && hdr[pos] == ']') {
               ++pos;
               break;
             }
-            entry.shape.push_back(static_cast<int64_t>(parse_uint()));
+            uint64_t dim_u = parse_uint();
+            if (dim_u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+              throw std::runtime_error("Safetensors dimension exceeds INT64_MAX for " + key);
+            }
+            entry.shape.push_back(static_cast<int64_t>(dim_u));
           }
         } else if (field == "data_offsets") {
-          if (pos < hdr.size() && hdr[pos] == '[') ++pos;
+          if (pos >= hdr.size() || hdr[pos] != '[') {
+            throw std::runtime_error("Safetensors JSON: expected '[' for data_offsets of " + key);
+          }
+          ++pos;
           entry.begin = parse_uint();
           skip_ws();
           entry.end = parse_uint();
           skip_ws();
-          if (pos < hdr.size() && hdr[pos] == ']') ++pos;
+          if (pos >= hdr.size() || hdr[pos] != ']') {
+            throw std::runtime_error("Safetensors JSON: expected ']' for data_offsets of " + key);
+          }
+          ++pos;
+          has_offsets = true;
         } else {
           skip_json_value();
         }
       }
+      if (!closed_entry || !has_dtype || !has_offsets) {
+        throw std::runtime_error("Malformed safetensors entry for " + key);
+      }
+      if (entry.end < entry.begin) {
+        throw std::runtime_error("Corrupt safetensors offsets (end < begin) for " + key);
+      }
+      if (entry.end > payload_bytes) {
+        throw std::runtime_error("Safetensors offset out of file bounds for " + key);
+      }
+      const PJRT_Buffer_Type dt = parse_dtype(entry.dtype);
+      const size_t expected_bytes = checked_expected_bytes(dt, entry.shape);
+      if ((entry.end - entry.begin) != expected_bytes) {
+        throw std::runtime_error("Safetensors byte size mismatch for " + key);
+      }
       st.entries[key] = std::move(entry);
+    }
+    if (!closed_root) {
+      throw std::runtime_error("Unterminated safetensors JSON header in: " + file_path);
     }
     return st;
   }
@@ -562,6 +627,79 @@ Manifest load_manifest(const std::string& path, const std::string& weights_overr
   }
   if (!weights_override.empty()) {
     m.weights_safetensors = weights_override;
+  }
+  return m;
+}
+
+Manifest validate_manifest_artifacts(
+    const std::string& manifest_path,
+    const std::string& vhlo_path = "",
+    const std::string& aot_path = "",
+    const std::string& aot_cache_path = "",
+    const std::string& weights_override = "",
+    bool require_exec_artifact = false,
+    bool check_inputs = false) {
+  Manifest m = load_manifest(manifest_path, weights_override);
+  for (const auto& w : m.weights) (void)checked_expected_bytes(w.dtype, w.dims);
+  for (const auto& inp : m.inputs) (void)checked_expected_bytes(inp.dtype, inp.dims);
+  for (const auto& out : m.outputs) (void)checked_expected_bytes(out.dtype, out.dims);
+
+  if (require_exec_artifact) {
+    const bool has_cached_aot = !aot_cache_path.empty() && fs::exists(aot_cache_path);
+    if (vhlo_path.empty() && aot_path.empty() && !has_cached_aot) {
+      throw std::runtime_error("Must supply --aot, --vhlo, or an existing --aot-cache for " +
+                               manifest_path);
+    }
+  }
+  if (!vhlo_path.empty()) {
+    if (!fs::is_regular_file(vhlo_path) || fs::file_size(vhlo_path) == 0) {
+      throw std::runtime_error("Missing or empty --vhlo file: " + vhlo_path);
+    }
+  }
+  if (!aot_path.empty()) {
+    if (!fs::is_regular_file(aot_path) || fs::file_size(aot_path) == 0) {
+      throw std::runtime_error("Missing or empty --aot file: " + aot_path);
+    }
+  }
+
+  if (!m.weights.empty() || !m.weights_safetensors.empty()) {
+    if (m.weights_safetensors.empty()) {
+      throw std::runtime_error("Manifest declares WEIGHT entries without SAFETENSORS path: " +
+                               manifest_path);
+    }
+    SafeTensorsFile st = SafeTensorsFile::open(m.weights_safetensors);
+    for (const auto& w : m.weights) {
+      auto it = st.entries.find(w.name);
+      if (it == st.entries.end()) {
+        throw std::runtime_error("Weight key missing in safetensors: " + w.name);
+      }
+      const auto& e = it->second;
+      if (parse_dtype(e.dtype) != w.dtype) {
+        throw std::runtime_error("Safetensors dtype mismatch for " + w.name + ": file=" + e.dtype);
+      }
+      if (e.shape != w.dims) {
+        throw std::runtime_error("Safetensors shape mismatch for " + w.name);
+      }
+      const size_t expected_bytes = checked_expected_bytes(w.dtype, w.dims);
+      if ((e.end - e.begin) != expected_bytes) {
+        throw std::runtime_error("Safetensors byte size mismatch for " + w.name);
+      }
+    }
+  }
+
+  if (check_inputs) {
+    for (const auto& inp : m.inputs) {
+      if (!fs::is_regular_file(inp.path)) {
+        throw std::runtime_error("Missing required input binary file: " + inp.path);
+      }
+      const size_t expected = checked_expected_bytes(inp.dtype, inp.dims);
+      const auto actual = static_cast<size_t>(fs::file_size(inp.path));
+      if (actual != expected) {
+        throw std::runtime_error("Input file '" + inp.path + "' byte size mismatch: got " +
+                                 std::to_string(actual) + ", expected " +
+                                 std::to_string(expected));
+      }
+    }
   }
   return m;
 }
@@ -1960,6 +2098,8 @@ int main(int argc, char** argv) {
     std::string batch_jsonl;
     int batch_warmup = 1;
     bool sequential_vram = false;
+    bool check_artifacts = false;
+    bool check_inputs = false;
     float score_thr = -1.0f;
     float match_thr = 0.4f;
     float iou_thr = 0.7f;
@@ -1973,6 +2113,8 @@ int main(int argc, char** argv) {
       };
       if (arg == "--pipeline") pipeline = need(arg);
       else if (arg == "--plugin") plugin_path = need(arg);
+      else if (arg == "--check-artifacts") check_artifacts = true;
+      else if (arg == "--check-inputs") check_inputs = true;
       else if (arg == "--preallocate") client_opts.preallocate = true;
       else if (arg == "--no-preallocate") client_opts.preallocate = false;
       else if (arg == "--allocator") client_opts.allocator = need(arg);
@@ -2021,6 +2163,32 @@ int main(int argc, char** argv) {
       else throw std::runtime_error("Unknown argument: " + arg);
     }
 
+    // Fast CPU-only artifact & bounds verification CLI (no GPU plugin required).
+    if (check_artifacts) {
+      if (manifest_path.empty() && weights_override.empty()) {
+        throw std::runtime_error("--check-artifacts requires --manifest and/or --weights");
+      }
+      if (!manifest_path.empty()) {
+        const bool req_exec = !vhlo_path.empty() || !aot_path.empty() || !aot_cache_path.empty();
+        Manifest m = validate_manifest_artifacts(
+            manifest_path,
+            vhlo_path,
+            aot_path,
+            aot_cache_path,
+            weights_override,
+            req_exec,
+            check_inputs);
+        std::cout << "{\"status\":\"ok\",\"weights\":" << m.weights.size()
+                  << ",\"inputs\":" << m.inputs.size()
+                  << ",\"outputs\":" << m.outputs.size() << "}\n";
+      } else {
+        SafeTensorsFile st = SafeTensorsFile::open(weights_override);
+        std::cout << "{\"status\":\"ok\",\"tensors\":" << st.entries.size()
+                  << ",\"data_offset\":" << st.data_offset << "}\n";
+      }
+      return 0;
+    }
+
     // Fast CPU-only tokenizer verification CLI (no GPU plugin required).
     if (pipeline == "test-tokenizers") {
       std::ostringstream os;
@@ -2047,10 +2215,136 @@ int main(int argc, char** argv) {
       return 0;
     }
 
+    // Fast CPU-only host preprocessing & NMS parity verification CLI (no GPU plugin required).
+    if (pipeline == "test-host-helpers") {
+      auto sr1 = smart_resize_cpp(333, 500);
+      auto sr2 = smart_resize_cpp(120, 180);
+      auto sr3 = smart_resize_cpp(2400, 3600);
+
+      // Odd-padding letterbox & rescale test on deterministic 18x30 RGB image -> 32x32
+      RgbImage lb_src;
+      lb_src.height = 18;
+      lb_src.width = 30;
+      lb_src.rgb.resize(static_cast<size_t>(18 * 30 * 3));
+      for (int y = 0; y < lb_src.height; ++y) {
+        for (int x = 0; x < lb_src.width; ++x) {
+          for (int c = 0; c < 3; ++c) {
+            lb_src.rgb[static_cast<size_t>((y * lb_src.width + x) * 3 + c)] =
+                static_cast<uint8_t>((y * 7 + x * 13 + c * 53) & 0xFF);
+          }
+        }
+      }
+      LetterboxResult lb = letterbox_image(lb_src, 32, 32);
+      std::vector<float> boxes_to_rescale = {2.0f, 7.0f, 28.0f, 24.0f, 0.0f, 0.0f, 32.0f, 32.0f};
+      rescale_bboxes_inplace(
+          boxes_to_rescale, lb.ratio, lb.pad_left, lb.pad_top, lb_src.width, lb_src.height);
+
+      // Qwen3-VL patchify test on deterministic 32x64 RGB image (grid_h=2, grid_w=4 -> 8x1536)
+      RgbImage patch_src;
+      patch_src.height = 32;
+      patch_src.width = 64;
+      patch_src.rgb.resize(static_cast<size_t>(32 * 64 * 3));
+      for (int y = 0; y < patch_src.height; ++y) {
+        for (int x = 0; x < patch_src.width; ++x) {
+          for (int c = 0; c < 3; ++c) {
+            patch_src.rgb[static_cast<size_t>((y * patch_src.width + x) * 3 + c)] =
+                static_cast<uint8_t>((y * 11 + x * 17 + c * 31) & 0xFF);
+          }
+        }
+      }
+      std::vector<float> patches = patchify_image_cpp(patch_src);
+
+      // Vision grid bilinear taps & M-RoPE 3D positions for grid_h=4, grid_w=6 (llm_h=2, llm_w=3)
+      VisionGridTables vg = precompute_vision_grid_cpp(4, 6);
+      const std::vector<int32_t> mrope_ids = {
+          101, 102, 151655, 151655, 151655, 151655, 151655, 151655, 201, 202, 151643, 151643};
+      std::vector<int32_t> mrope_pos =
+          compute_mrope_position_ids_cpp(mrope_ids.data(), /*valid_seq_len=*/10, /*seq_pad=*/12, 4, 6);
+
+      // Class-aware NMS with overlapping same-class suppression + cross-class retention
+      const std::vector<float> nms_boxes = {
+          10.0f, 10.0f, 50.0f, 50.0f,
+          12.0f, 12.0f, 48.0f, 48.0f,
+          10.0f, 10.0f, 50.0f, 50.0f,
+          100.0f, 100.0f, 140.0f, 140.0f,
+          102.0f, 102.0f, 138.0f, 138.0f,
+          200.0f, 200.0f, 220.0f, 220.0f,
+      };
+      const std::vector<float> nms_scores = {
+          0.92f, 0.10f,
+          0.85f, 0.05f,
+          0.15f, 0.88f,
+          0.02f, 0.76f,
+          0.01f, 0.60f,
+          0.03f, 0.04f,
+      };
+      NmsDetections nms = host_batched_nms_cpp(
+          nms_boxes.data(), nms_scores.data(), /*num_anchors=*/6, /*num_classes=*/2,
+          /*score_thr=*/0.1f, /*iou_thr=*/0.5f, /*pre_nms_topk=*/100, /*max_dets=*/10);
+
+      auto emit_fvec = [](std::ostringstream& os, const std::vector<float>& v) {
+        os << "[";
+        for (size_t i = 0; i < v.size(); ++i) os << (i ? "," : "") << v[i];
+        os << "]";
+      };
+      auto emit_ivec = [](std::ostringstream& os, const std::vector<int32_t>& v) {
+        os << "[";
+        for (size_t i = 0; i < v.size(); ++i) os << (i ? "," : "") << v[i];
+        os << "]";
+      };
+
+      std::ostringstream os;
+      os << std::setprecision(9);
+      os << "{\"smart_resize\":[[" << sr1.first << "," << sr1.second << "],["
+         << sr2.first << "," << sr2.second << "],[" << sr3.first << "," << sr3.second << "]]"
+         << ",\"letterbox\":{\"ratio\":" << lb.ratio << ",\"pad_left\":" << lb.pad_left
+         << ",\"pad_top\":" << lb.pad_top << ",\"nhwc\":";
+      emit_fvec(os, lb.nhwc_f32);
+      os << "},\"rescaled_bboxes\":";
+      emit_fvec(os, boxes_to_rescale);
+      os << ",\"patches\":";
+      emit_fvec(os, patches);
+      os << ",\"vision_grid\":{\"interp_indices\":";
+      emit_ivec(os, vg.interp_indices);
+      os << ",\"interp_weights\":";
+      emit_fvec(os, vg.interp_weights);
+      os << ",\"vision_pos_ids\":";
+      emit_ivec(os, vg.vision_pos_ids);
+      os << "},\"mrope_pos\":";
+      emit_ivec(os, mrope_pos);
+      os << ",\"nms\":{\"bboxes\":";
+      emit_fvec(os, nms.bboxes);
+      os << ",\"scores\":";
+      emit_fvec(os, nms.scores);
+      os << ",\"labels\":";
+      emit_ivec(os, nms.labels);
+      os << "}}";
+      std::cout << os.str() << "\n";
+      return 0;
+    }
+
     if (!pipeline.empty()) {
       if (plugin_path.empty() || (image_path.empty() && batch_jsonl.empty())) {
         throw std::runtime_error("--pipeline requires --plugin and (--image or --batch-jsonl)");
       }
+      // Validate pipeline manifests & safetensors BEFORE dlopen(plugin_path) (J-FFI-BOUNDARY).
+      if (pipeline == "ref") {
+        (void)validate_manifest_artifacts(
+            uni_manifest, uni_vhlo, uni_aot, uni_aot_cache, "", /*require_exec_artifact=*/true);
+        (void)validate_manifest_artifacts(
+            ref_manifest, ref_vhlo, ref_aot, ref_aot_cache, "", /*require_exec_artifact=*/true);
+      } else if (pipeline == "wedetect") {
+        (void)validate_manifest_artifacts(
+            text_manifest, text_vhlo, text_aot, text_aot_cache, "", /*require_exec_artifact=*/true);
+        (void)validate_manifest_artifacts(
+            vis_manifest, vis_vhlo, vis_aot, vis_aot_cache, "", /*require_exec_artifact=*/true);
+      } else if (pipeline == "anything") {
+        (void)validate_manifest_artifacts(
+            uni_manifest, uni_vhlo, uni_aot, uni_aot_cache, "", /*require_exec_artifact=*/true);
+      } else {
+        throw std::runtime_error("Unsupported --pipeline mode: " + pipeline);
+      }
+
       PjrtContext ctx(plugin_path, client_opts);
       if (pipeline == "ref") {
         return run_pipeline_ref(
@@ -2128,13 +2422,26 @@ int main(int argc, char** argv) {
                    "[--weights <override.safetensors>] [--warmup 3] [--iters 20]\n"
                 << "  2) End-to-end zero-Python pipelines:\n"
                 << "     wedetect_pjrt_runner --pipeline <ref|wedetect|anything> --plugin <plugin.so> "
-                   "--image <img.jpg|png> ...\n";
+                   "--image <img.jpg|png> ...\n"
+                << "  3) Plugin-free artifact & bounds validation:\n"
+                << "     wedetect_pjrt_runner --check-artifacts (--weights <w.safetensors> | "
+                   "--manifest <manifest.txt> [--vhlo <m.vhlo>] [--check-inputs])\n";
       return 1;
     }
 
     if (iters < 1) {
       throw std::runtime_error("--iters must be >= 1 in benchmark mode");
     }
+
+    // Validate manifest, safetensors header/bounds, executable file, and input .bin files BEFORE dlopen.
+    (void)validate_manifest_artifacts(
+        manifest_path,
+        vhlo_path,
+        aot_path,
+        aot_cache_path,
+        weights_override,
+        /*require_exec_artifact=*/true,
+        /*check_inputs=*/true);
 
     auto t_start = std::chrono::steady_clock::now();
     PjrtContext ctx(plugin_path, client_opts);

@@ -26,8 +26,11 @@ def bbox_overlaps(
       1. ``eps`` is added to ``h1`` and ``h2`` *after* computing ``union`` and *before* ``arctan``.
       2. ``alpha = stop_gradient(v / (v - ious + (1 + eps)))`` in CIoU mode.
     """
-    pred_f = pred.astype(jnp.float32)
-    target_f = target.astype(jnp.float32)
+    work_dtype = (
+        jnp.float64 if (pred.dtype == jnp.float64 or target.dtype == jnp.float64) else jnp.float32
+    )
+    pred_f = pred.astype(work_dtype)
+    target_f = target.astype(work_dtype)
     if bbox_format == "xywh":
         pred_f = _cxcywh_to_xyxy(pred_f)
         target_f = _cxcywh_to_xyxy(target_f)

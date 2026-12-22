@@ -546,14 +546,19 @@ def test_conv_bn_layerscale_folding_and_autodetect_loaders(tmp_path: Path) -> No
         str(fused_sf),
     )
 
+    from dataclasses import replace
+
     m1 = load_vision_safetensors("tiny", unfused_sf, fused=True)
     m2 = load_vision_safetensors("tiny", fused_sf, fused=True)
     m3 = load_vision_safetensors("tiny", fused_sf, fused=False)
-    im = jnp.ones((1, 640, 640, 3), jnp.float32) * 0.3
+    for mod in (m1, m2, m3):
+        mod.cfg = replace(mod.cfg, img_size=128)
+    im = jnp.ones((1, 128, 128, 3), jnp.float32) * 0.3
     tx = jax.random.normal(jax.random.key(2), (1, 2, 768), jnp.float32)
-    o1 = jax.jit(lambda x, t: m1(x, t))(im, tx)
-    o2 = jax.jit(lambda x, t: m2(x, t))(im, tx)
-    o3 = jax.jit(lambda x, t: m3(x, t))(im, tx)
+    fwd = nnx.jit(lambda mod, x, t: mod(x, t))
+    o1 = fwd(m1, im, tx)
+    o2 = fwd(m2, im, tx)
+    o3 = fwd(m3, im, tx)
     chex.assert_trees_all_close(o1, o2, atol=1e-4, rtol=1e-4)
     chex.assert_trees_all_close(o1, o3, atol=1e-4, rtol=1e-4)
 
@@ -1056,7 +1061,7 @@ def test_nvfp4_zero_block_no_nan_row_invariance_and_w_scale_preservation(tmp_pat
 
 
 def test_ref_remat_and_explicit_sharding_train_step() -> None:
-    """Verify WeDetectRefModel use_remat=True + donate_state=True works on Shardy AxisType.Explicit mesh."""
+    """Verify WeDetectRefModel use_remat=True + donate_state=True matches 1-device vs 8-device Shardy mesh."""
     from wedetect_jax.training.optim import build_ref_optimizer
     from wedetect_jax.training.trainer_ref import make_ref_train_step
     from wedetect_jax.training.trainer_wedetect import (
@@ -1065,13 +1070,23 @@ def test_ref_remat_and_explicit_sharding_train_step() -> None:
         shard_batch_on_mesh,
     )
 
+    assert jax.device_count() == 8
     mesh = make_data_mesh()
     n_dev = len(mesh.devices)
-    cfg = _make_tiny_ref_cfg()
+    assert n_dev == 8
+    from dataclasses import replace
+
+    base_ref_cfg = _make_tiny_ref_cfg()
+    cfg = replace(
+        base_ref_cfg,
+        vision=replace(base_ref_cfg.vision, num_position_embeddings=64),
+        text=replace(base_ref_cfg.text, vocab_size=256),
+    )
+    rng = np.random.default_rng(21)
     batch_np = {
         "input_ids": np.ones((n_dev, 16), dtype=np.int32),
-        "attention_mask": np.ones((n_dev, 16), dtype=np.int32),
-        "pixel_values": np.ones((n_dev, 16, 1536), dtype=np.float32) * 0.1,
+        "attention_mask": np.ones((n_dev, 16), dtype=bool),
+        "pixel_values": rng.normal(loc=0.1, scale=0.05, size=(n_dev, 16, 1536)).astype(np.float32),
         "interp_indices": np.zeros((n_dev, 16, 4), dtype=np.int32),
         "interp_weights": np.full((n_dev, 16, 4), 0.25, dtype=np.float32),
         "vision_pos_ids": np.zeros((n_dev, 16, 2), dtype=np.int32),
@@ -1080,16 +1095,36 @@ def test_ref_remat_and_explicit_sharding_train_step() -> None:
             np.array([[[10.0, 10.0, 50.0, 50.0], [20.0, 20.0, 80.0, 80.0]]], dtype=np.float32),
             (n_dev, 1, 1),
         ),
-        "proposal_valid_mask": np.ones((n_dev, 2), dtype=np.int32),
+        "proposal_valid_mask": np.ones((n_dev, 2), dtype=bool),
         "ori_wh": np.tile(np.array([[100.0, 100.0]], dtype=np.float32), (n_dev, 1)),
         "image_token_indices": np.tile(np.array([[1, 2, 3, 4]], dtype=np.int32), (n_dev, 1)),
         "object_token_indices": np.tile(np.array([[8, 10]], dtype=np.int32), (n_dev, 1)),
-        "target_scores": np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (n_dev, 1)),
+        "target_scores": rng.uniform(0.0, 1.0, size=(n_dev, 2)).astype(np.float32),
     }
 
-    with jax.set_mesh(mesh):
-        for use_scan in (False, True):
-            model = WeDetectRefModel(
+    for use_scan in (False, True):
+        # Reference 1-device unsharded execution on the identical 8-sample global batch
+        model_1 = WeDetectRefModel(
+            cfg,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            attn_impl="xla",
+            prune_last_layer=True,
+            use_scan=use_scan,
+            use_remat=True,
+            rngs=nnx.Rngs(5),
+        )
+        opt_1, _ = build_ref_optimizer(
+            model_1, stage=3, total_steps=4, grad_accum_steps=1, freeze_vision=False
+        )
+        batch_1 = {k: jax.device_put(v, jax.devices()[0]) for k, v in batch_np.items()}
+        step_1 = make_ref_train_step(stage=3, grid_hm=2, grid_wm=2, donate_state=True)
+        m1_single = step_1(model_1, opt_1, batch_1)
+        m2_single = step_1(model_1, opt_1, batch_1)
+
+        # Distributed 8-device AxisType.Explicit Shardy execution
+        with jax.set_mesh(mesh):
+            model_8 = WeDetectRefModel(
                 cfg,
                 dtype=jnp.float32,
                 param_dtype=jnp.float32,
@@ -1099,20 +1134,25 @@ def test_ref_remat_and_explicit_sharding_train_step() -> None:
                 use_remat=True,
                 rngs=nnx.Rngs(5),
             )
-            opt, _ = build_ref_optimizer(
-                model, stage=3, total_steps=4, grad_accum_steps=1, freeze_vision=False
+            opt_8, _ = build_ref_optimizer(
+                model_8, stage=3, total_steps=4, grad_accum_steps=1, freeze_vision=False
             )
-            replicate_nnx_on_mesh(model, mesh)
-            replicate_nnx_on_mesh(opt, mesh)
+            replicate_nnx_on_mesh(model_8, mesh)
+            replicate_nnx_on_mesh(opt_8, mesh)
             dev_batch = shard_batch_on_mesh(batch_np, mesh)
-            step_fn = make_ref_train_step(stage=3, grid_hm=2, grid_wm=2, donate_state=True)
-            m1 = step_fn(model, opt, dev_batch)
-            m2 = step_fn(model, opt, dev_batch)
+            step_8 = make_ref_train_step(stage=3, grid_hm=2, grid_wm=2, donate_state=True)
+            m1 = step_8(model_8, opt_8, dev_batch)
+            m2 = step_8(model_8, opt_8, dev_batch)
             chex.assert_tree_all_finite((m1.loss_total, m2.loss_total))
+            chex.assert_trees_all_close(m1.loss_total, m1_single.loss_total, atol=1e-5, rtol=1e-5)
+            chex.assert_trees_all_close(m2.loss_total, m2_single.loss_total, atol=1e-5, rtol=1e-5)
+            chex.assert_trees_all_close(
+                model_8.out_proj.kernel[...], model_1.out_proj.kernel[...], atol=1e-5, rtol=1e-5
+            )
 
 
-def test_match_proposals_on_device_with_explicit_scalars() -> None:
-    """Verify match_proposals_on_device accepts non-default scalar args under jit+beartype."""
+def test_match_proposals_on_device_dynamic_thresholds_no_retrace() -> None:
+    """Verify match_proposals_on_device traces once per keep_top_k across varying float thresholds."""
     from wedetect_jax.postprocess import match_proposals_on_device
 
     n, p, c, v = 32, 4, 16, 6
@@ -1127,21 +1167,141 @@ def test_match_proposals_on_device_with_explicit_scalars() -> None:
     scales = jnp.ones((n,), dtype=jnp.float32)
     biases = jnp.zeros((n,), dtype=jnp.float32)
 
-    out = match_proposals_on_device(
+    out1 = match_proposals_on_device(
         scores,
         bboxes,
         embeds,
         text_bank,
         scales,
         biases,
-        obj_thr=0.2,
-        iou_thr=0.6,
+        obj_thr=0.15,
+        iou_thr=0.65,
         keep_top_k=8,
-        match_thr=0.1,
+        match_thr=0.10,
     )
-    assert out.bboxes.shape == (8, 4)
-    assert out.labels.shape == (8,)
-    assert out.valid_mask.shape == (8,)
+    cache_after_first = match_proposals_on_device._cache_size()  # type: ignore[attr-defined]
+    out2 = match_proposals_on_device(
+        scores,
+        bboxes,
+        embeds,
+        text_bank,
+        scales,
+        biases,
+        obj_thr=0.35,
+        iou_thr=0.45,
+        keep_top_k=8,
+        match_thr=0.55,
+    )
+    assert match_proposals_on_device._cache_size() == cache_after_first  # type: ignore[attr-defined]
+    assert out1.bboxes.shape == (8, 4)
+    assert out2.labels.shape == (8,)
+    assert int(jnp.sum(out2.valid_mask)) <= int(jnp.sum(out1.valid_mask))
+
+
+def test_generate_text_top_level_jit_cache_reuse() -> None:
+    """Verify hoisted _jit_prefill_top and _jit_decode_step_top reuse XLA caches across generate_text calls."""
+    from wedetect_jax.models.qwen3_vl_ref import (
+        _jit_decode_step_top,
+        _jit_prefill_top,
+        generate_text,
+    )
+
+    cfg = _make_tiny_ref_cfg()
+    model = WeDetectRefModel(
+        cfg, dtype=jnp.float32, param_dtype=jnp.float32, attn_impl="xla", rngs=nnx.Rngs(9)
+    )
+    img = Image.new("RGB", (64, 64), (80, 120, 160))
+    boxes = np.array([[8.0, 8.0, 48.0, 48.0]], dtype=np.float32)
+    prep = prepare_ref_inputs(
+        image=img,
+        proposals_xyxy=boxes,
+        query="Describe <object>.",
+        mode="generative",
+        resized_hw=(64, 64),
+        pad_proposals_to=2,
+        pad_seq_to=64,
+    )
+
+    _, ids1 = generate_text(
+        model, prep, max_new_tokens=3, temperature=0.7, top_k=8, top_p=0.9, seed=1
+    )
+    prefill_cache_1 = _jit_prefill_top._cache_size()  # type: ignore[attr-defined]
+    decode_cache_1 = _jit_decode_step_top._cache_size()  # type: ignore[attr-defined]
+
+    # Varying float temperature and top_p on same shapes/flags must hit 100% existing JIT cache
+    _, ids2 = generate_text(
+        model, prep, max_new_tokens=3, temperature=0.3, top_k=8, top_p=0.75, seed=2
+    )
+    assert _jit_prefill_top._cache_size() == prefill_cache_1  # type: ignore[attr-defined]
+    assert _jit_decode_step_top._cache_size() == decode_cache_1  # type: ignore[attr-defined]
+    assert len(ids1) <= 3 and len(ids2) <= 3
+
+
+def test_roi_align_and_iou_losses_check_grads_x64() -> None:
+    """Verify forward and reverse-mode autodiff against finite differences in float64."""
+    from typing import Literal
+
+    from jax.test_util import check_grads
+
+    from wedetect_jax.training.losses_iou import bbox_overlaps
+
+    rng = np.random.default_rng(77)
+    with jax.enable_x64(True):
+        feat = jnp.asarray(rng.normal(size=(6, 6, 3)), dtype=jnp.float64)
+        # Interior coordinates away from integer pixel boundaries so bilinear floor is smooth
+        rois = jnp.array([[1.35, 1.65, 7.25, 8.15], [2.20, 0.85, 9.10, 6.75]], dtype=jnp.float64)
+        check_grads(
+            lambda f, r: roi_align_nhwc(
+                jnp.asarray(f),
+                jnp.asarray(r),
+                spatial_scale=0.5,
+                output_size=2,
+                sampling_ratio=2,
+                aligned=True,
+            ),
+            (feat, rois),
+            order=1,
+            modes=("fwd", "rev"),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        pred_b = jnp.array([[2.1, 3.2, 14.7, 18.4], [5.3, 4.1, 21.6, 19.8]], dtype=jnp.float64)
+        tgt_b = jnp.array([[3.4, 2.8, 15.9, 17.1], [4.0, 5.5, 19.2, 22.3]], dtype=jnp.float64)
+
+        def _make_iou_fn(m: Literal["iou", "giou", "siou", "ciou"]):
+            return lambda p, t: bbox_overlaps(
+                jnp.asarray(p), jnp.asarray(t), iou_mode=m, bbox_format="xyxy", eps=1e-7
+            )
+
+        iou_modes: tuple[Literal["iou", "giou", "siou"], ...] = ("iou", "giou", "siou")
+        for mode in iou_modes:
+            check_grads(
+                _make_iou_fn(mode),
+                (pred_b, tgt_b),
+                order=1,
+                modes=("fwd", "rev"),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+        # CIoU intentionally applies stop_gradient(alpha); verify fwd == rev JVP/VJP parity on
+        # arbitrary boxes and exact finite-difference parity on equal-aspect-ratio boxes (v == 0).
+        ciou_sum = lambda p, t: jnp.sum(_make_iou_fn("ciou")(p, t))
+        rev_gp, rev_gt = jax.grad(ciou_sum, argnums=(0, 1))(pred_b, tgt_b)
+        fwd_gp, fwd_gt = jax.jacfwd(ciou_sum, argnums=(0, 1))(pred_b, tgt_b)
+        chex.assert_trees_all_close((rev_gp, rev_gt), (fwd_gp, fwd_gt), atol=1e-7, rtol=1e-7)
+
+        same_ar_pred = jnp.array([[2.0, 3.0, 12.0, 18.0]], dtype=jnp.float64)  # w=10, h=15
+        same_ar_tgt = jnp.array([[4.0, 5.0, 24.0, 35.0]], dtype=jnp.float64)  # w=20, h=30
+        check_grads(
+            _make_iou_fn("ciou"),
+            (same_ar_pred, same_ar_tgt),
+            order=1,
+            modes=("fwd", "rev"),
+            atol=1e-4,
+            rtol=1e-4,
+        )
 
 
 def test_ref_compute_lm_logits_fp32_and_build_embeds_without_bboxes() -> None:

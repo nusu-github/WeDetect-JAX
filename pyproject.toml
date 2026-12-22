@@ -10,26 +10,26 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
-    "jax>=0.12.1",
+    "jax>=0.12.2",
     "flax>=0.12.12",
     "optax>=0.2.9",
-    "orbax-checkpoint>=0.11.40",
-    "grain>=0.2.18",
+    "orbax-checkpoint>=0.12.13",
+    "grain>=0.2.19",
     "qwix>=0.1.10",
     "safetensors>=0.8.0",
     "numpy>=2.2",
     "pillow>=11.0",
     "tokenizers>=0.20",
     "jaxtyping>=0.3.11",
-    "beartype>=0.20",
+    "beartype>=0.23",
     "flatbuffers>=24.0",
 ]
 
 [project.optional-dependencies]
 edge = [
-    "litert-converter>=0.6.0",
-    "ai-edge-litert>=2.3.0",
-    "ai-edge-quantizer>=0.10.0",
+    "litert-converter>=0.7.0",
+    "ai-edge-litert>=2.5.0",
+    "litert-quantizer>=0.13.0",
 ]
 ui = [
     "gradio>=6.0",
@@ -45,7 +45,7 @@ dev = [
     "chex>=0.1.92",
     "pytest>=8.0",
     "pyrefly>=1.5.0",
-    "ruff>=0.17.0",
+    "ruff>=0.17.8",
     "transformers>=5.0",
 ]
 
@@ -61,6 +61,8 @@ extend-exclude = ["assets", "checkpoints_src", "checkpoints_jax", "exports", ".j
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "RUF"]
 ignore = [
     "E501",    # Line length enforced by ruff format
+    "E731",    # Allow concise lambda expressions for jax.tree.map and JIT wrappers
+    "E741",    # Allow concise math variable names (l, I, O)
     "RUF002",  # Allow Unicode math symbols (e.g. ×) in docstrings
     "RUF003",  # Allow Unicode math symbols in comments
     "F722",    # Allow jaxtyping shape annotations such as Float[Array, "b h w c"]
@@ -73,6 +75,13 @@ known-first-party = ["wedetect_jax"]
 quote-style = "double"
 indent-style = "space"
 docstring-code-format = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--jaxtyping-packages=wedetect_jax,beartype.beartype"
+filterwarnings = [
+    "ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning",
+]
 
 [tool.pyrefly]
 project-includes = ["src", "tests", "scripts"]

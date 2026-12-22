@@ -6,8 +6,6 @@ Implements the exact federated evaluation protocol of ``lvis.LVISEval`` (``neg_c
 WeDetect (CVPR 2026, Table 1 & Table 6), requiring zero ``lvis`` package dependency.
 """
 
-from __future__ import annotations
-
 import json
 import time
 from collections import defaultdict
@@ -63,7 +61,7 @@ def encode_lvis_text_prompts(
     prompts = [syns[0] for syns in class_texts]
 
     encode_jit = jax.jit(lambda i, m: text_model(i, m, l2_normalize=True))
-    chunks: list[np.ndarray] = []
+    dev_chunks: list[jax.Array] = []
     for start in range(0, len(prompts), chunk_size):
         sub = prompts[start : start + chunk_size]
         pad_n = chunk_size - len(sub)
@@ -73,9 +71,9 @@ def encode_lvis_text_prompts(
             jnp.asarray(ids, dtype=jnp.int32),
             jnp.asarray(mask, dtype=jnp.int32),
         )
-        chunks.append(np.asarray(feats[: len(sub)], dtype=np.float32))
-    full = np.concatenate(chunks, axis=0)
-    return jnp.asarray(full[None, :, :])
+        dev_chunks.append(feats[: len(sub)])
+    full = jnp.concatenate(dev_chunks, axis=0).astype(jnp.float32)
+    return full[None, :, :]
 
 
 def _match_single_img_cat(
@@ -467,12 +465,35 @@ def run_lvis_val_eval(
             )
         return out_i
 
+    def _flush_lvis_batch(
+        pool_ref: ThreadPoolExecutor,
+        loaded_items: list[Any],
+        n_valid: int,
+        b_dev: jax.Array,
+        s_dev: jax.Array,
+    ) -> None:
+        boxes_host, scores_host = jax.device_get((b_dev[:n_valid], s_dev[:n_valid]))
+        nms_inputs = [
+            (
+                loaded_items[i][0],
+                np.asarray(boxes_host[i]),
+                np.asarray(scores_host[i]),
+                loaded_items[i][2],
+                loaded_items[i][3],
+                loaded_items[i][4],
+            )
+            for i in range(n_valid)
+        ]
+        for det_list in pool_ref.map(_nms_one, nms_inputs):
+            detections.extend(det_list)
+
     detections: list[dict[str, Any]] = []
     t_infer_start = time.perf_counter()
     compiled = False
     t_steady_start = t_infer_start
 
     with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        pending: tuple[list[Any], int, jax.Array, jax.Array] | None = None
         for start in range(0, len(images), eff_bs):
             chunk = images[start : start + eff_bs]
             loaded = list(pool.map(_load_one, chunk))
@@ -482,25 +503,18 @@ def run_lvis_val_eval(
             batch_np = np.stack([it[1] for it in loaded], axis=0)
 
             boxes_dev, scores_dev = forward_jit(jnp.asarray(batch_np, dtype=dtype), txt_2d)
-            boxes_host = np.asarray(boxes_dev[:valid_n])
-            scores_host = np.asarray(scores_dev[:valid_n])
+            if pending is not None:
+                _flush_lvis_batch(pool, *pending)
+                if not compiled:
+                    compiled = True
+                    t_steady_start = time.perf_counter()
+            pending = (loaded, valid_n, boxes_dev, scores_dev)
+
+        if pending is not None:
+            _flush_lvis_batch(pool, *pending)
             if not compiled:
                 compiled = True
                 t_steady_start = time.perf_counter()
-
-            nms_inputs = [
-                (
-                    loaded[i][0],
-                    boxes_host[i],
-                    scores_host[i],
-                    loaded[i][2],
-                    loaded[i][3],
-                    loaded[i][4],
-                )
-                for i in range(valid_n)
-            ]
-            for det_list in pool.map(_nms_one, nms_inputs):
-                detections.extend(det_list)
 
     t_end = time.perf_counter()
     steady_imgs = max(1, len(images) - eff_bs) if len(images) > eff_bs else len(images)

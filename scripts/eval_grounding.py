@@ -55,17 +55,40 @@ def _extract_proposals_with_uni(
     img_size = uni.cfg.img_size
     fwd = jax.jit(lambda im: uni(im))
     out: dict[str, list[list[float]]] = {}
+
+    def _flush_uni_item(
+        img_path: Path,
+        sc_dev: jax.Array,
+        bx_dev: jax.Array,
+        ratio: float,
+        offset: tuple[float, float],
+        ori: tuple[int, int],
+    ) -> None:
+        sc_h, bx_h = jax.device_get((sc_dev[0], bx_dev[0]))
+        props = extract_uni_proposals(
+            scores=np.asarray(sc_h),
+            bboxes=np.asarray(bx_h),
+            score_thr=0.0,
+            max_dets=max_dets,
+        )
+        rescaled = rescale_bboxes(props["bboxes"], ratio, offset, ori)
+        boxes_list = rescaled.tolist()
+        out[img_path.name] = boxes_list
+        out[str(img_path)] = boxes_list
+
+    pending: (
+        tuple[Path, jax.Array, jax.Array, float, tuple[float, float], tuple[int, int]] | None
+    ) = None
     for p in image_paths:
         with Image.open(p) as im:
             rgb = im.convert("RGB")
         nhwc, ratio, offset, ori = letterbox_pil(rgb, (img_size, img_size))
         sc, bx, _ = fwd(jnp.asarray(nhwc, dtype=dtype))
-        props = extract_uni_proposals(
-            scores=np.asarray(sc[0]), bboxes=np.asarray(bx[0]), score_thr=0.0, max_dets=max_dets
-        )
-        rescaled = rescale_bboxes(props["bboxes"], ratio, offset, ori)
-        out[p.name] = rescaled.tolist()
-        out[str(p)] = rescaled.tolist()
+        if pending is not None:
+            _flush_uni_item(*pending)
+        pending = (p, sc, bx, ratio, offset, ori)
+    if pending is not None:
+        _flush_uni_item(*pending)
     return out
 
 

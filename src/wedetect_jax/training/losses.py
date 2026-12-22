@@ -126,12 +126,9 @@ def yolo_world_loss(
     bbox_weight = jnp.sum(assign.assigned_scores, axis=-1) * fg_f  # (B, N)
 
     # Substitute safe unit boxes on negative priors so arctan/division never sees degenerate 0/0
-    safe_pred_s = jnp.where(
-        assign.fg_mask[:, :, None], pred_bboxes_s, jnp.array([0.0, 0.0, 1.0, 1.0])
-    )
-    safe_tgt_s = jnp.where(
-        assign.fg_mask[:, :, None], assigned_bboxes_s, jnp.array([0.0, 0.0, 1.0, 1.0])
-    )
+    unit_box = jnp.array([[[0.0, 0.0, 1.0, 1.0]]], dtype=jnp.float32)
+    safe_pred_s = jnp.where(assign.fg_mask[:, :, None], pred_bboxes_s, unit_box)
+    safe_tgt_s = jnp.where(assign.fg_mask[:, :, None], assigned_bboxes_s, unit_box)
     ciou = bbox_overlaps(safe_pred_s, safe_tgt_s, iou_mode="ciou", bbox_format="xyxy", eps=1e-7)
     loss_bbox = loss_bbox_weight * (jnp.sum((1.0 - ciou) * bbox_weight) / assigned_scores_sum)
 
@@ -179,8 +176,8 @@ def cov_mse_loss(
 def ref_causal_lm_loss(
     logits: Float[Array, "b s vocab"],
     input_ids: Int[Array, "b s"],
-    attention_mask: Bool[Array, "b s"] | None = None,
-    loss_mask: Bool[Array, "b s"] | None = None,
+    attention_mask: Bool[Array, "b s"] | Int[Array, "b s"] | None = None,
+    loss_mask: Bool[Array, "b s"] | Int[Array, "b s"] | None = None,
     *,
     pad_token_id: int = PAD_TOKEN_ID,
     masked_token_ids: tuple[int, ...] = VISUAL_MASKED_TOKEN_IDS,
@@ -270,7 +267,7 @@ def build_stage3_proposals_and_targets(
 def ref_stage3_focal_loss(
     pred_logits: Float[Array, "..."],
     target_scores: Float[Array, "..."],
-    proposal_valid_mask: Bool[Array, "..."] | None = None,
+    proposal_valid_mask: Bool[Array, "..."] | Int[Array, "..."] | None = None,
     *,
     alpha: float = 0.25,
     gamma: float = 2.0,

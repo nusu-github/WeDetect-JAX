@@ -356,6 +356,8 @@ def load_ref_safetensors(
     roi_sampling_ratio: int = 4,
     use_scan: bool = False,
     int8_mode: str = "w8a8",
+    *,
+    param_dtype: DTypeLike | None = None,
 ) -> WeDetectRefModel:
     """Instantiate ``WeDetectRefModel`` and auto-load any of the 4 Safetensors formats.
 
@@ -427,12 +429,13 @@ def load_ref_safetensors(
             resolved_dtype = _SAFETENSORS_DTYPE_MAP.get(st_dt, jnp.dtype(jnp.bfloat16))
         else:
             resolved_dtype = jnp.dtype(dtype)
+        resolved_param_dtype = resolved_dtype if param_dtype is None else jnp.dtype(param_dtype)
 
         def _build_abstract() -> WeDetectRefModel:
             m = WeDetectRefModel(
                 cfg,
                 dtype=resolved_dtype,
-                param_dtype=resolved_dtype,
+                param_dtype=resolved_param_dtype,
                 attn_impl=attn_impl,
                 roi_sampling_ratio=roi_sampling_ratio,
                 fused_proj=resolved_fused,

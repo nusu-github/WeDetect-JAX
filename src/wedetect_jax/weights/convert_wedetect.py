@@ -3,7 +3,7 @@
 Zero mmcv/mmdet/mmengine runtime dependency: stubs OpenMMLab metadata objects during
 unpickling, extracts raw tensors, transposes Conv/Linear/ConvTranspose weights to native
 Flax NNX NHWC layout, supports bidirectional unfused <-> FP64-folded fused conversion,
-and integrates with ``orbax.checkpoint.experimental.v1`` ``CheckpointLayout.SAFETENSORS``.
+and integrates with ``orbax.checkpoint.v1`` ``CheckpointLayout.SAFETENSORS``.
 """
 
 import io
@@ -299,15 +299,21 @@ def _read_safetensors_dict(safetensors_path: str | Path) -> dict[str, np.ndarray
     return out
 
 
-def load_safetensors_orbax_v1(safetensors_path: str | Path) -> dict[str, jax.Array]:
-    """Load a ``.safetensors`` file as a JAX PyTree via ``orbax.checkpoint.experimental.v1``."""
-    from orbax.checkpoint.experimental import v1 as ocp
+def load_safetensors_orbax_v1(
+    safetensors_path: str | Path,
+    abstract_state: Any | None = None,
+) -> dict[str, jax.Array]:
+    """Load a ``.safetensors`` file as a JAX PyTree via ``orbax.checkpoint.v1``."""
+    from orbax.checkpoint import v1 as ocp
 
-    ctx = ocp.Context()
-    ctx.checkpoint_layout = ocp.options.CheckpointLayout.SAFETENSORS
-    with ctx:
-        loaded = cast(dict[str, Any], ocp.load(str(safetensors_path)))
+    with ocp.Context(checkpoint_layout=ocp.options.CheckpointLayout.SAFETENSORS):
+        loaded = cast(dict[str, Any], ocp.load(str(safetensors_path), abstract_state))
     return {k: jnp.asarray(v) for k, v in loaded.items()}
+
+
+def _as_c_contiguous_preserve_0d(arr: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous NumPy array without promoting 0-D ``()`` scalars to ``(1,)``."""
+    return arr.copy() if arr.ndim == 0 else np.ascontiguousarray(arr)
 
 
 def _flatten_nnx_state(module: nnx.Module) -> dict[str, np.ndarray]:
@@ -316,7 +322,7 @@ def _flatten_nnx_state(module: nnx.Module) -> dict[str, np.ndarray]:
     for path, leaf in nnx.to_flat_state(state):
         key = ".".join(str(p) for p in path)
         arr = np.asarray(jnp.asarray(leaf))
-        flat[key] = np.ascontiguousarray(arr)
+        flat[key] = _as_c_contiguous_preserve_0d(arr)
     return flat
 
 
@@ -426,6 +432,8 @@ def _load_flat_into_nnx(
             target_leaf_arr.dtype, jnp.floating
         ):
             val = val.astype(target_leaf_arr.dtype)
+        if val.shape != target_leaf_arr.shape and val.size == target_leaf_arr.size:
+            val = val.reshape(target_leaf_arr.shape)
         updated.append((path, val))
     nnx.update(module, nnx.from_flat_state(updated))
 
@@ -540,13 +548,13 @@ def unfold_vision_weights_dict(
 def save_jax_safetensors(tensors: Mapping[str, Any], out_path: str | Path) -> Path:
     """Transfer arrays to host C-contiguous NumPy buffers and write a ``.safetensors`` file.
 
-    Explicit ``jax.device_get`` + ``np.ascontiguousarray`` prevents XLA TPU non-default physical
-    tensor layouts from scrambling saved weights (for example 2D/4D conv kernels).
+    Explicit ``jax.device_get`` + ``_as_c_contiguous_preserve_0d`` prevents XLA TPU non-default
+    physical tensor layouts from scrambling saved weights while keeping 0-D scalars intact.
     """
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     host_tensors = {
-        k: np.ascontiguousarray(
+        k: _as_c_contiguous_preserve_0d(
             np.asarray(jax.device_get(jnp.asarray(v) if isinstance(v, nnx.Variable) else v))
         )
         for k, v in tensors.items()

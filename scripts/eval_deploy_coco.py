@@ -8,8 +8,6 @@ Evaluates on a deterministic N-image slice of real COCO ``val2017`` (default 500
   3. Zero-Python C++20 Direct PJRT AOT binary (``cpp_pjrt/wedetect_pjrt_runner``) numerical & detection parity
 """
 
-from __future__ import annotations
-
 import argparse
 import importlib.util
 import json

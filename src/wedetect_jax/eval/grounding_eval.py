@@ -14,8 +14,6 @@ Supported benchmarks:
   6. ``odinw13`` & 7. ``odinw35``: Object Detection in the Wild multi-dataset macro ``mAP``
 """
 
-from __future__ import annotations
-
 import contextlib
 import io
 import unicodedata
@@ -33,6 +31,8 @@ from PIL import Image
 
 if TYPE_CHECKING:
     from pycocotools.coco import COCO  # type: ignore[import-untyped]
+else:
+    COCO = Any
 
 from wedetect_jax.data.vocab import COCO_CLASSES_EN, COCO_ID_MAP
 from wedetect_jax.eval.coco_eval import evaluate_coco_predictions, xyxy_to_xywh_list
@@ -261,8 +261,8 @@ def calculate_density_f1(
 
 
 def _humanref_match_single(
-    gt_boxes: Sequence[Sequence[float]],
-    pred_boxes: Sequence[Sequence[float]],
+    gt_boxes: Sequence[Sequence[int | float]],
+    pred_boxes: Sequence[Sequence[int | float]],
     iou_threshold: float,
 ) -> tuple[float, float]:
     if len(gt_boxes) == 0:
@@ -293,7 +293,7 @@ def _humanref_match_single(
 
 def compute_humanref_metrics(
     gt_data: Sequence[Mapping[str, Any]],
-    pred_lookup: Mapping[Any, Sequence[Sequence[float]]],
+    pred_lookup: Mapping[Any, Sequence[Sequence[int | float]]],
 ) -> dict[str, Any]:
     """Exact port of HumanRef ``evaluate_dataset`` (DensityF1@50, DensityF1_mean, rejection)."""
     domain_metrics: dict[str, list[tuple[float, ...]]] = defaultdict(list)
@@ -799,7 +799,7 @@ def evaluate_coco_style_grounding(
     grounder: CachedRefGrounder,
     ann_file: str | Path,
     img_dir: str | Path,
-    proposals_by_img: Mapping[Any, Sequence[Sequence[float]]],
+    proposals_by_img: Mapping[Any, Sequence[Sequence[int | float]]],
     *,
     class_names: Sequence[str] | None = None,
     category_id_map: Mapping[int, int] | Sequence[int] | None = None,

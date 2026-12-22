@@ -461,7 +461,7 @@ def format_generative_prompt(
     user_prompt: str,
     num_image_tokens: int = 0,
     video_frame_tokens: int = 0,
-    video_timestamps: Sequence[float] | None = None,
+    video_timestamps: Sequence[int | float] | None = None,
     assistant_response: str | None = None,
     system_prompt: str | None = None,
 ) -> str:
@@ -499,7 +499,7 @@ def _select_bucket(required: int, buckets: Sequence[int], align: int = 32) -> in
 
 def prepare_ref_inputs(
     image: Image.Image | np.ndarray | str | Path | None = None,
-    proposals_xyxy: np.ndarray | Sequence[Sequence[float]] | None = None,
+    proposals_xyxy: np.ndarray | Sequence[Sequence[int | float]] | None = None,
     query: str = "",
     *,
     caption: str | None = None,

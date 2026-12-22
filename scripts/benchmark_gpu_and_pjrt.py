@@ -17,13 +17,17 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from PIL import Image
+
+if TYPE_CHECKING:
+    import flax.nnx as nnx
+else:
+    nnx = Any
 
 from wedetect_jax.export.export_pjrt import (
     export_nnx_module_for_pjrt,

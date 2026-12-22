@@ -7,8 +7,9 @@ import jax.numpy as jnp
 def _bilinear_interpolate_nhwc(feat: jax.Array, y: jax.Array, x: jax.Array) -> jax.Array:
     """Exact torchvision C++ bilinear_interpolate semantics on an ``(H, W, C)`` map."""
     h, w, _ = feat.shape
-    h_f = jnp.asarray(h, dtype=jnp.float32)
-    w_f = jnp.asarray(w, dtype=jnp.float32)
+    dt = feat.dtype
+    h_f = jnp.asarray(h, dtype=dt)
+    w_f = jnp.asarray(w, dtype=dt)
 
     in_bounds = (y >= -1.0) & (y <= h_f) & (x >= -1.0) & (x <= w_f)
     y_c = jnp.maximum(y, 0.0)
@@ -22,14 +23,14 @@ def _bilinear_interpolate_nhwc(feat: jax.Array, y: jax.Array, x: jax.Array) -> j
 
     y_low = jnp.where(y_at_end, h - 1, y_low)
     y_high = jnp.where(y_at_end, h - 1, y_low + 1)
-    y_eff = jnp.where(y_at_end, jnp.asarray(h - 1, dtype=jnp.float32), y_c)
+    y_eff = jnp.where(y_at_end, jnp.asarray(h - 1, dtype=dt), y_c)
 
     x_low = jnp.where(x_at_end, w - 1, x_low)
     x_high = jnp.where(x_at_end, w - 1, x_low + 1)
-    x_eff = jnp.where(x_at_end, jnp.asarray(w - 1, dtype=jnp.float32), x_c)
+    x_eff = jnp.where(x_at_end, jnp.asarray(w - 1, dtype=dt), x_c)
 
-    ly = y_eff - y_low.astype(jnp.float32)
-    lx = x_eff - x_low.astype(jnp.float32)
+    ly = y_eff - y_low.astype(dt)
+    lx = x_eff - x_low.astype(dt)
     hy = 1.0 - ly
     hx = 1.0 - lx
 
@@ -63,8 +64,11 @@ def roi_align_nhwc(
     ``max_adaptive_grid = 32`` covering ``>1792 px`` boxes on stride-8 maps without
     clamping).
     """
-    feat_f = feat.astype(jnp.float32)
-    boxes_f = boxes.astype(jnp.float32)
+    work_dtype = (
+        jnp.float64 if (feat.dtype == jnp.float64 or boxes.dtype == jnp.float64) else jnp.float32
+    )
+    feat_f = feat.astype(work_dtype)
+    boxes_f = boxes.astype(work_dtype)
 
     offset = 0.5 if aligned else 0.0
     roi_start_w = boxes_f[:, 0] * spatial_scale - offset
@@ -81,14 +85,14 @@ def roi_align_nhwc(
 
     bin_size_h = roi_height / float(output_size)  # (R,)
     bin_size_w = roi_width / float(output_size)  # (R,)
-    ph = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
-    pw = jnp.arange(output_size, dtype=jnp.float32)  # (P,)
+    ph = jnp.arange(output_size, dtype=work_dtype)  # (P,)
+    pw = jnp.arange(output_size, dtype=work_dtype)  # (P,)
 
     if sampling_ratio > 0 and sampling_ratio <= 4:
         # Fully vectorized single-kernel gather+mean for fixed sampling_ratio (e.g. 2 or 4).
         sr = float(sampling_ratio)
-        iy = jnp.arange(sampling_ratio, dtype=jnp.float32)
-        ix = jnp.arange(sampling_ratio, dtype=jnp.float32)
+        iy = jnp.arange(sampling_ratio, dtype=work_dtype)
+        ix = jnp.arange(sampling_ratio, dtype=work_dtype)
         y_coords = (
             roi_start_h[:, None, None]
             + ph[None, :, None] * bin_size_h[:, None, None]
@@ -119,8 +123,8 @@ def roi_align_nhwc(
         grid_h = jnp.clip(jnp.ceil(roi_height / float(output_size)), 1.0, float(grid_cap))
         grid_w = jnp.clip(jnp.ceil(roi_width / float(output_size)), 1.0, float(grid_cap))
 
-    iy = jnp.arange(grid_cap, dtype=jnp.float32)
-    ix = jnp.arange(grid_cap, dtype=jnp.float32)
+    iy = jnp.arange(grid_cap, dtype=work_dtype)
+    ix = jnp.arange(grid_cap, dtype=work_dtype)
     y_coords = (
         roi_start_h[:, None, None]
         + ph[None, :, None] * bin_size_h[:, None, None]
@@ -137,7 +141,7 @@ def roi_align_nhwc(
 
     r_count = boxes_f.shape[0]
     c_dim = feat_f.shape[-1]
-    init_acc = jnp.zeros((r_count, output_size, output_size, c_dim), dtype=jnp.float32)
+    init_acc = jnp.zeros((r_count, output_size, output_size, c_dim), dtype=work_dtype)
 
     def _outer_y(gy, acc):
         y_g = y_coords[:, :, gy][:, :, None]
@@ -146,7 +150,7 @@ def roi_align_nhwc(
         def _inner_x(gx, acc_inner):
             x_g = x_coords[:, :, gx][:, None, :]
             vx = valid_x[:, gx]
-            mask = (vy & vx)[:, None, None, None].astype(jnp.float32)
+            mask = (vy & vx)[:, None, None, None].astype(work_dtype)
             yy = jnp.broadcast_to(y_g, (r_count, output_size, output_size))
             xx = jnp.broadcast_to(x_g, (r_count, output_size, output_size))
             sampled = _bilinear_interpolate_nhwc(feat_f, yy, xx)

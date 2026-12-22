@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from beartype import beartype
-from jaxtyping import Array, Float, jaxtyped
+from jaxtyping import Array, Float, Shaped, jaxtyped
 from PIL import Image
 
 from wedetect_jax.types import DetectionOutput
@@ -382,21 +382,25 @@ def proposal_nms_and_vocab_match(
     }
 
 
-@functools.partial(jax.jit, static_argnames=("obj_thr", "iou_thr", "keep_top_k", "match_thr"))
+@functools.partial(jax.jit, static_argnames=("keep_top_k",))
 @jaxtyped(typechecker=beartype)
 def match_proposals_on_device(
     scores: Float[Array, "n p"],
     bboxes: Float[Array, "n 4"],
     embeds: Float[Array, "n c"],
     text_bank: Float[Array, "v c"],
-    anchor_scales: Float[Array, "n"],  # noqa: F821
-    anchor_biases: Float[Array, "n"],  # noqa: F821
-    obj_thr: float = 0.1,
-    iou_thr: float = 0.7,
+    anchor_scales: Float[Array, " n"],
+    anchor_biases: Float[Array, " n"],
+    obj_thr: float | Shaped[Array, ""] = 0.1,
+    iou_thr: float | Shaped[Array, ""] = 0.7,
     keep_top_k: int = 100,
-    match_thr: float = 0.4,
+    match_thr: float | Shaped[Array, ""] = 0.4,
 ) -> DetectionOutput:
     """Pure on-device JAX WeDetect-Anything NMS + vocabulary retrieval (zero D2H sync)."""
+    obj_thr_f = jnp.asarray(obj_thr, dtype=jnp.float32)
+    iou_thr_f = jnp.asarray(iou_thr, dtype=jnp.float32)
+    match_thr_f = jnp.asarray(match_thr, dtype=jnp.float32)
+
     obj = jnp.max(scores.astype(jnp.float32), axis=-1)
     top_k = min(1000, scores.shape[0])
     cand_scores, box_idx = jax.lax.top_k(obj, top_k)
@@ -405,9 +409,9 @@ def match_proposals_on_device(
     cand_scales = anchor_scales.astype(jnp.float32)[box_idx]
     cand_biases = anchor_biases.astype(jnp.float32)[box_idx]
 
-    active = cand_scores > obj_thr
+    active = cand_scores > obj_thr_f
     ious = _box_iou_matrix(cand_boxes)
-    suppress_mat = ious > iou_thr
+    suppress_mat = ious > iou_thr_f
 
     sel_idx = jnp.zeros((keep_top_k,), dtype=jnp.int32)
     sel_valid = jnp.zeros((keep_top_k,), dtype=jnp.bool_)
@@ -416,7 +420,7 @@ def match_proposals_on_device(
         act, sidx, sval = state
         eff = jnp.where(act, cand_scores, -jnp.inf)
         best = jnp.argmax(eff)
-        ok = eff[best] > obj_thr
+        ok = eff[best] > obj_thr_f
         sidx = sidx.at[step].set(best)
         sval = sval.at[step].set(ok)
         next_act = (act & (~suppress_mat[best])).at[best].set(False)
@@ -433,7 +437,7 @@ def match_proposals_on_device(
     probs = jax.nn.sigmoid(logits)
     best_labels = jnp.argmax(probs, axis=-1).astype(jnp.int32)
     best_scores = jnp.max(probs, axis=-1)
-    final_valid = sel_valid & (best_scores >= match_thr)
+    final_valid = sel_valid & (best_scores >= match_thr_f)
     out_scores = jnp.where(final_valid, best_scores, 0.0)
     out_boxes = jnp.where(final_valid[:, None], kept_b, 0.0)
     out_labels = jnp.where(final_valid, best_labels, 0)

@@ -57,6 +57,7 @@ class BNContrastiveHead(nnx.Module):
         rngs: nnx.Rngs,
     ):
         self.fused_bn = fused_bn
+        bn_compute_dtype = jnp.float32 if jnp.dtype(dtype) == jnp.float16 else dtype
         self.norm = (
             None
             if fused_bn
@@ -65,7 +66,7 @@ class BNContrastiveHead(nnx.Module):
                 use_running_average=True,
                 momentum=0.97,
                 epsilon=1e-3,
-                dtype=dtype,
+                dtype=bn_compute_dtype,
                 param_dtype=param_dtype,
                 rngs=rngs,
             )
@@ -76,7 +77,9 @@ class BNContrastiveHead(nnx.Module):
     def normalize_visual(self, x: jax.Array, *, use_running_average: bool = True) -> jax.Array:
         if self.norm is None:
             return x
-        return self.norm(x, use_running_average=use_running_average)
+        in_dt = x.dtype
+        bn_in = x.astype(jnp.float32) if in_dt == jnp.float16 else x
+        return self.norm(bn_in, use_running_average=use_running_average).astype(in_dt)
 
     def score_from_visual(
         self,
@@ -114,8 +117,8 @@ class BNContrastiveHead(nnx.Module):
                 "bhwc,bkc->bhwk", vis_normed, w, preferred_element_type=jnp.float32
             ).astype(vis_normed.dtype)
 
-        scale = jnp.exp(self.logit_scale[...].astype(jnp.float32)).astype(logits.dtype)
-        bias = self.bias[...].astype(logits.dtype)
+        scale = jnp.exp(jnp.squeeze(self.logit_scale[...]).astype(jnp.float32)).astype(logits.dtype)
+        bias = jnp.squeeze(self.bias[...]).astype(logits.dtype)
         return logits * scale + bias
 
 

@@ -65,7 +65,7 @@ def main() -> None:
         raise ValueError("Vocabulary is empty.")
 
     bs = int(args.batch_size)
-    chunks: list[np.ndarray] = []
+    dev_chunks: list[jax.Array] = []
     for start in range(0, len(names), bs):
         sub = names[start : start + bs]
         pad_n = bs - len(sub)
@@ -74,9 +74,9 @@ def main() -> None:
             padded, lang_variant=cfg.language_variant, max_len=args.max_len
         )
         feats = encode_jit(jnp.asarray(ids), jnp.asarray(mask))
-        chunks.append(np.asarray(feats, dtype=np.float32)[: len(sub)])
+        dev_chunks.append(feats[: len(sub)])
 
-    bank = np.concatenate(chunks, axis=0)
+    bank = np.asarray(jax.device_get(jnp.concatenate(dev_chunks, axis=0)), dtype=np.float32)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.save(out, bank)

@@ -114,7 +114,8 @@ class QuantizedLinear(nnx.Module):
                 dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
                 preferred_element_type=jnp.int32,
             )
-            y = (acc.astype(jnp.float32) * (a_scale * self.w_scale[...])).astype(self.out_dtype)
+            w_sc = self.w_scale[...].reshape((1,) * (x.ndim - 1) + (-1,))
+            y = (acc.astype(jnp.float32) * (a_scale * w_sc)).astype(self.out_dtype)
         else:
             # W8A16: zero activation quantization overhead, 2x lower weight HBM traffic.
             w_deq = (self.w_q[...].astype(jnp.float32) * self.w_scale[...]).astype(self.out_dtype)
@@ -126,7 +127,8 @@ class QuantizedLinear(nnx.Module):
             ).astype(self.out_dtype)
 
         if self.bias is not None:
-            y = y + self.bias[...].astype(self.out_dtype)
+            b = self.bias[...].astype(self.out_dtype).reshape((1,) * (y.ndim - 1) + (-1,))
+            y = y + b
         return y
 
 
@@ -240,7 +242,8 @@ class FP8Linear(nnx.Module):
 
         y = y2.reshape(*orig_lead, out_f)
         if self.bias is not None:
-            y = y + self.bias[...].astype(self.out_dtype)
+            b = self.bias[...].astype(self.out_dtype).reshape((1,) * (y.ndim - 1) + (-1,))
+            y = y + b
         return y
 
 
@@ -367,7 +370,8 @@ class Int4Linear(nnx.Module):
                 )
         y = y2.reshape(*orig_lead, n_dim)
         if self.bias is not None:
-            y = y + self.bias[...].astype(self.out_dtype)
+            b = self.bias[...].astype(self.out_dtype).reshape((1,) * (y.ndim - 1) + (-1,))
+            y = y + b
         return y
 
 
@@ -470,7 +474,8 @@ class MXFP8Linear(nnx.Module):
             y = y2.reshape(*orig_lead, n_dim)
 
         if self.bias is not None:
-            y = y + self.bias[...].astype(self.out_dtype)
+            b = self.bias[...].astype(self.out_dtype).reshape((1,) * (y.ndim - 1) + (-1,))
+            y = y + b
         return y
 
 
@@ -535,7 +540,7 @@ class NVFP4Linear(nnx.Module):
     def __call__(self, x: jax.Array) -> jax.Array:
         wu8 = self.w_fp4_u8[...]  # (N, K // 2) uint8
         w_bsc = self.w_block_scale[...]  # (N, K // 16) float8_e4m3fn
-        w_glob = self.w_global_scale[...].astype(jnp.float32)
+        w_glob = jnp.squeeze(self.w_global_scale[...]).astype(jnp.float32)
         n_dim = wu8.shape[0]
         k_dim = wu8.shape[1] * 2
         orig_lead = x.shape[:-1]
@@ -606,7 +611,8 @@ class NVFP4Linear(nnx.Module):
             y = y2.reshape(*orig_lead, n_dim)
 
         if self.bias is not None:
-            y = y + self.bias[...].astype(self.out_dtype)
+            b = self.bias[...].astype(self.out_dtype).reshape((1,) * (y.ndim - 1) + (-1,))
+            y = y + b
         return y
 
 

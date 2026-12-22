@@ -51,9 +51,9 @@ def load_vis_font(
 
 def plot_bounding_boxes(
     image: Image.Image | np.ndarray | str | Path,
-    bounding_boxes: Sequence[Sequence[float]] | np.ndarray,
+    bounding_boxes: Sequence[Sequence[int | float]] | np.ndarray,
     labels: Sequence[str] | None = None,
-    scores: Sequence[float] | np.ndarray | None = None,
+    scores: Sequence[int | float] | np.ndarray | None = None,
     *,
     line_width: int = 4,
     font_size: int = 18,

@@ -156,6 +156,20 @@ def _classify_wedetect_param(
     return "vision_decay"
 
 
+def _resolve_safe_adamw_kwargs(
+    trainable_leaves: list[Any],
+    default_eps: float = 1e-8,
+) -> dict[str, Any]:
+    """Return ``mu_dtype=float32`` and non-subnormal ``eps`` when any trainable leaf is ``float16``.
+
+    In Optax 0.2.9, ``scale_by_adam`` allocates second-moment state ``nu`` in the parameter dtype
+    and rejects subnormal ``eps`` values (``1e-8 < float16 tiny = 6.104e-5``) at trace time.
+    """
+    has_fp16 = any(jnp.asarray(leaf).dtype == jnp.float16 for leaf in trainable_leaves)
+    safe_eps = max(float(default_eps), 1e-4) if has_fp16 else float(default_eps)
+    return {"eps": safe_eps, "mu_dtype": jnp.float32}
+
+
 def build_wedetect_optimizer(
     train_pair: WeDetectTrainPair,
     *,
@@ -187,10 +201,14 @@ def build_wedetect_optimizer(
         ]
         return nnx.from_flat_state(flat_mask)
 
+    flat_params = list(nnx.to_flat_state(nnx.state(train_pair, nnx.Param)))
     param_labels = [
-        _classify_wedetect_param(path, freeze_flags, freeze_text)
-        for path, _ in nnx.to_flat_state(nnx.state(train_pair, nnx.Param))
+        _classify_wedetect_param(path, freeze_flags, freeze_text) for path, _ in flat_params
     ]
+    trainable_leaves = [
+        leaf for (_, leaf), lbl in zip(flat_params, param_labels, strict=True) if lbl != "frozen"
+    ]
+    adamw_kw = _resolve_safe_adamw_kwargs(trainable_leaves, default_eps=1e-8)
     has_frozen = "frozen" in param_labels
     has_text = "text_decay" in param_labels
 
@@ -198,9 +216,9 @@ def build_wedetect_optimizer(
         learning_rate=lr_sched,
         b1=0.9,
         b2=0.999,
-        eps=1e-8,
         weight_decay=scaled_wd,
         mask=_build_wd_mask,
+        **adamw_kw,
     )
 
     # Avoid unnecessary multi_transform layers so XLA fuses a single optimizer update loop on TPU.
@@ -213,8 +231,8 @@ def build_wedetect_optimizer(
                 learning_rate=text_sched,
                 b1=0.9,
                 b2=0.999,
-                eps=1e-8,
                 weight_decay=scaled_wd,
+                **adamw_kw,
             )
         if has_frozen:
             transforms["frozen"] = optax.set_to_zero()
@@ -406,13 +424,29 @@ def build_ref_optimizer(
     def vis_sched(s: Any) -> Any:
         return lr_sched(s) * 0.1
 
+    wrt_filter = (nnx.Param, nnx.LoRAParam) if use_lora else nnx.Param
+    flat_ref_params = list(nnx.to_flat_state(nnx.state(model, wrt_filter)))
+    trainable_ref_leaves = [
+        leaf
+        for path, leaf in flat_ref_params
+        if _classify_ref_param(
+            path,
+            leaf,
+            stage=stage,
+            freeze_vision=freeze_vision,
+            lora_only=use_lora,
+        )
+        != "frozen"
+    ]
+    adamw_kw = _resolve_safe_adamw_kwargs(trainable_ref_leaves, default_eps=1e-8)
+
     transforms: dict[Any, Any] = {
-        "main_decay": optax.adamw(learning_rate=lr_sched, weight_decay=weight_decay),
-        "main_no_decay": optax.adamw(learning_rate=lr_sched, weight_decay=0.0),
-        "head_decay": optax.adamw(learning_rate=head_sched, weight_decay=weight_decay),
-        "head_no_decay": optax.adamw(learning_rate=head_sched, weight_decay=0.0),
-        "vis_decay": optax.adamw(learning_rate=vis_sched, weight_decay=weight_decay),
-        "vis_no_decay": optax.adamw(learning_rate=vis_sched, weight_decay=0.0),
+        "main_decay": optax.adamw(learning_rate=lr_sched, weight_decay=weight_decay, **adamw_kw),
+        "main_no_decay": optax.adamw(learning_rate=lr_sched, weight_decay=0.0, **adamw_kw),
+        "head_decay": optax.adamw(learning_rate=head_sched, weight_decay=weight_decay, **adamw_kw),
+        "head_no_decay": optax.adamw(learning_rate=head_sched, weight_decay=0.0, **adamw_kw),
+        "vis_decay": optax.adamw(learning_rate=vis_sched, weight_decay=weight_decay, **adamw_kw),
+        "vis_no_decay": optax.adamw(learning_rate=vis_sched, weight_decay=0.0, **adamw_kw),
         "frozen": optax.set_to_zero(),
     }
 
@@ -461,7 +495,6 @@ def build_ref_optimizer(
     if grad_accum_steps > 1:
         tx = optax.MultiSteps(tx, every_k_schedule=grad_accum_steps)
 
-    wrt_filter = (nnx.Param, nnx.LoRAParam) if use_lora else nnx.Param
     optimizer = nnx.Optimizer(model, tx, wrt=wrt_filter)
     return optimizer, lr_sched
 

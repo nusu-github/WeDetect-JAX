@@ -147,7 +147,9 @@ def test_wedetect_multistep_loss_decrease_shardy_mesh_and_orbax_v1(tmp_path: Pat
     step_s_uni = make_wedetect_train_step(mode="uni_prompt", num_classes=4, global_batch_size=8)
     metrics_s1 = step_s_uni(pair_s_uni, opt_s_uni, {k: jnp.asarray(v) for k, v in batch_np.items()})
 
+    assert jax.device_count() == 8
     mesh = make_data_mesh()
+    assert len(mesh.devices) == 8
     m_m_uni = WeDetectProposalTower(cfg, fused=False, use_mlp_adapter=True, rngs=nnx.Rngs(11))
     pair_m_uni = WeDetectTrainPair(vision=m_m_uni, text=None)
     opt_m_uni, _, _ = build_wedetect_optimizer(
@@ -605,18 +607,7 @@ def test_grain_multiepoch_random_map_and_orbax_bytes_restore(tmp_path: Path, mon
     e2_b0 = next(it)
     assert not np.allclose(e1_b0["images"], e2_b0["images"])
 
-    # Verify relative ckpt_dir + bytes-based Grain iterator state roundtrip
-    class _BytesIter:
-        def __init__(self, val: int = 0) -> None:
-            self.val = val
-
-        def get_state(self) -> bytes:
-            return json.dumps({"val": self.val}).encode("utf-8")
-
-        def set_state(self, state: bytes) -> None:
-            assert isinstance(state, bytes)
-            self.val = json.loads(state.decode("utf-8"))["val"]
-
+    # Verify relative ckpt_dir + zero-worker bytes-state Grain DatasetIterator atomic roundtrip
     from dataclasses import replace
 
     monkeypatch.chdir(tmp_path)
@@ -632,17 +623,28 @@ def test_grain_multiepoch_random_map_and_orbax_bytes_restore(tmp_path: Path, mon
     pair = WeDetectTrainPair(vision=prop, text=None)
     opt, _, _ = build_wedetect_optimizer(pair, mode="closed_set", total_steps=4, warmup_steps=1)
 
-    b_it_save = _BytesIter(val=42)
-    save_orbax_v1_checkpoint(Path("rel_orbax"), 1, pair, opt, grain_iterator=b_it_save)  # type: ignore[arg-type]
-    b_it_load = _BytesIter(val=0)
+    it_save = build_wedetect_grain_iterator(
+        src, batch_size=2, seed=7, num_epochs=2, shuffle=False, num_workers=0, num_threads=0
+    )
+    assert isinstance(it_save.get_state(), dict)
+    _ = next(it_save)
+    save_orbax_v1_checkpoint(Path("rel_orbax"), 1, pair, opt, grain_iterator=it_save)
+    assert (Path("rel_orbax") / "1" / "data").exists()
+    assert not list(Path("rel_orbax").glob("grain_state_step_*.json"))
+    expected_next = next(it_save)
+
+    it_load = build_wedetect_grain_iterator(
+        src, batch_size=2, seed=7, num_epochs=2, shuffle=False, num_workers=0, num_threads=0
+    )
     step = restore_orbax_v1_checkpoint(
         Path("rel_orbax"),
         pair,
         opt,
-        grain_iterator=b_it_load,  # type: ignore[arg-type]
+        grain_iterator=it_load,
     )
     assert step == 1
-    assert b_it_load.val == 42
+    restored_next = next(it_load)
+    np.testing.assert_allclose(restored_next["images"], expected_next["images"], rtol=0, atol=0)
 
 
 def test_tpu_serialization_uint8_step_remat_stages_and_profile(tmp_path: Path) -> None:
@@ -673,13 +675,17 @@ def test_tpu_serialization_uint8_step_remat_stages_and_profile(tmp_path: Path) -
         )
 
     # 2. Selective stage remat + uint8 train step + pure step exact parity vs float32 normalized inputs
-    cfg = _make_small_proposal_cfg(num_prompts=1)
+    from dataclasses import replace
+
+    cfg = replace(_make_small_proposal_cfg(num_prompts=1), img_size=64)
     rng = np.random.default_rng(13)
-    img_u8 = rng.integers(0, 256, size=(2, 128, 128, 3), dtype=np.uint8)
-    common = {
-        "gt_bboxes": np.tile(np.array([[[20.0, 20.0, 80.0, 80.0]]], np.float32), (2, 1, 1)),
-        "gt_labels": np.zeros((2, 1), dtype=np.int32),
-        "gt_valid_mask": np.ones((2, 1), dtype=bool),
+    img_u8 = rng.integers(0, 256, size=(2, 64, 64, 3), dtype=np.uint8)
+    common: dict[str, jax.Array] = {
+        "gt_bboxes": jnp.asarray(
+            np.tile(np.array([[[10.0, 10.0, 50.0, 50.0]]], np.float32), (2, 1, 1))
+        ),
+        "gt_labels": jnp.zeros((2, 1), dtype=jnp.int32),
+        "gt_valid_mask": jnp.ones((2, 1), dtype=jnp.bool_),
     }
 
     m_f32 = WeDetectProposalTower(cfg, fused=False, num_prompts=1, rngs=nnx.Rngs(5))
@@ -779,3 +785,199 @@ def test_tpu_serialization_uint8_step_remat_stages_and_profile(tmp_path: Path) -
     tpu_prof = detect_gpu_profile("tpu")
     assert tpu_prof.detector_dtype == jnp.bfloat16
     assert tpu_prof.ref_attn_impl == "xla"
+
+
+def test_orbax_v1_and_grain_resharded_resume_parity(tmp_path: Path) -> None:
+    """Verify 2+2-step atomic Orbax v1 + Grain resume across 4-device -> 8-device resharding matches 4 uninterrupted steps."""
+    from wedetect_jax.training import build_wedetect_grain_iterator
+
+    cfg = _make_small_proposal_cfg(num_prompts=2)
+    rng = np.random.default_rng(101)
+    records = [
+        {
+            "images": rng.uniform(0.0, 1.0, size=(128, 128, 3)).astype(np.float32),
+            "gt_bboxes": np.array([[16.0, 16.0, 80.0, 80.0]], dtype=np.float32),
+            "gt_labels": np.array([i % 2], dtype=np.int32),
+            "gt_valid_mask": np.array([True], dtype=bool),
+        }
+        for i in range(32)
+    ]
+
+    mesh_a = make_data_mesh(num_devices=4)
+    mesh_b = make_data_mesh(num_devices=8)
+    assert len(mesh_a.devices) == 4 and len(mesh_b.devices) == 8
+    global_bs = 8
+
+    def _build_pair_and_opt() -> tuple[WeDetectTrainPair, nnx.Optimizer]:
+        vis = WeDetectProposalTower(
+            cfg, fused=False, num_prompts=2, use_mlp_adapter=True, rngs=nnx.Rngs(17)
+        )
+        pair = WeDetectTrainPair(vision=vis, text=None)
+        opt, _, _ = build_wedetect_optimizer(
+            pair,
+            mode="uni_prompt",
+            base_lr=3e-4,
+            total_steps=8,
+            global_batch_size=global_bs,
+            warmup_steps=0,
+        )
+        return pair, opt
+
+    step_fn = make_wedetect_train_step(
+        mode="uni_prompt", num_classes=2, global_batch_size=global_bs
+    )
+
+    # 1. Uninterrupted 4-step baseline on 4-device mesh_a
+    pair_full, opt_full = _build_pair_and_opt()
+    replicate_nnx_on_mesh(pair_full, mesh_a)
+    replicate_nnx_on_mesh(opt_full, mesh_a)
+    it_full = build_wedetect_grain_iterator(
+        records, batch_size=global_bs, seed=99, shuffle=True, num_workers=0, num_threads=0
+    )
+    losses_full = [
+        float(step_fn(pair_full, opt_full, shard_batch_on_mesh(next(it_full), mesh_a)).loss_total)
+        for _ in range(4)
+    ]
+
+    # 2. Run 2 steps on 4-device mesh_a -> atomic checkpoint save -> restore onto 8-device mesh_b -> 2 more steps
+    pair_a, opt_a = _build_pair_and_opt()
+    replicate_nnx_on_mesh(pair_a, mesh_a)
+    replicate_nnx_on_mesh(opt_a, mesh_a)
+    it_a = build_wedetect_grain_iterator(
+        records, batch_size=global_bs, seed=99, shuffle=True, num_workers=0, num_threads=0
+    )
+    losses_resumed = [
+        float(step_fn(pair_a, opt_a, shard_batch_on_mesh(next(it_a), mesh_a)).loss_total)
+        for _ in range(2)
+    ]
+    ckpt_dir = tmp_path / "reshard_orbax"
+    save_orbax_v1_checkpoint(ckpt_dir, 2, pair_a, opt_a, grain_iterator=it_a)
+    assert not list(ckpt_dir.glob("grain_state_step_*.json"))
+
+    vis_b = WeDetectProposalTower(
+        cfg, fused=False, num_prompts=2, use_mlp_adapter=True, rngs=nnx.Rngs(999)
+    )
+    pair_b = WeDetectTrainPair(vision=vis_b, text=None)
+    opt_b, _, _ = build_wedetect_optimizer(
+        pair_b,
+        mode="uni_prompt",
+        base_lr=3e-4,
+        total_steps=8,
+        global_batch_size=global_bs,
+        warmup_steps=0,
+    )
+    replicate_nnx_on_mesh(pair_b, mesh_b)
+    replicate_nnx_on_mesh(opt_b, mesh_b)
+    it_b = build_wedetect_grain_iterator(
+        records, batch_size=global_bs, seed=99, shuffle=True, num_workers=0, num_threads=0
+    )
+    restored_step = restore_orbax_v1_checkpoint(ckpt_dir, pair_b, opt_b, grain_iterator=it_b)
+    assert restored_step == 2
+    assert len(vis_b.embeddings[...].sharding.device_set) == 8
+
+    for _ in range(2):
+        met_b = step_fn(pair_b, opt_b, shard_batch_on_mesh(next(it_b), mesh_b))
+        losses_resumed.append(float(met_b.loss_total))
+
+    np.testing.assert_allclose(losses_resumed, losses_full, rtol=1e-5, atol=1e-5)
+    chex.assert_trees_all_close(
+        jax.device_get(nnx.state(pair_b, nnx.Param)),
+        jax.device_get(nnx.state(pair_full, nnx.Param)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_optax_fp16_params_safe_eps() -> None:
+    """Verify build_wedetect_optimizer and build_ref_optimizer guard Optax 0.2.9 against subnormal FP16 eps."""
+    from wedetect_jax.training import build_ref_optimizer
+
+    # 1. WeDetectProposalTower with float16 trainable parameters
+    cfg = _make_small_proposal_cfg(num_prompts=2)
+    vis_fp16 = WeDetectProposalTower(
+        cfg,
+        fused=False,
+        num_prompts=2,
+        dtype=jnp.float16,
+        param_dtype=jnp.float16,
+        rngs=nnx.Rngs(3),
+    )
+    pair_fp16 = WeDetectTrainPair(vision=vis_fp16, text=None)
+    opt_det, _, _ = build_wedetect_optimizer(
+        pair_fp16,
+        mode="closed_set",
+        base_lr=1e-4,
+        total_steps=4,
+        global_batch_size=2,
+        warmup_steps=0,
+    )
+    step_det = make_wedetect_train_step(mode="closed_set", num_classes=2, global_batch_size=2)
+    det_batch = {
+        "images": jax.random.uniform(jax.random.key(31), (2, 128, 128, 3), dtype=jnp.float16),
+        "gt_bboxes": jnp.tile(
+            jnp.array([[[20.0, 20.0, 80.0, 80.0]]], dtype=jnp.float32), (2, 1, 1)
+        ),
+        "gt_labels": jnp.zeros((2, 1), dtype=jnp.int32),
+        "gt_valid_mask": jnp.ones((2, 1), dtype=bool),
+    }
+    met_det = step_det(pair_fp16, opt_det, det_batch)
+    chex.assert_tree_all_finite((met_det.loss_total, met_det.grad_norm, vis_fp16.embeddings[...]))
+
+    # 2. WeDetectRefModel with float16 trainable parameters
+    rcfg = Qwen3VLRefConfig(
+        variant="tiny-fp16",
+        vision=Qwen3VLVisionConfig(
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=2,
+            out_hidden_size=32,
+            num_position_embeddings=2304,
+            deepstack_visual_indexes=(0, 0),
+        ),
+        text=Qwen3VLTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            mrope_section=(4, 2, 2),
+        ),
+        roi_output_size=2,
+    )
+    ref_fp16 = WeDetectRefModel(
+        rcfg,
+        dtype=jnp.float16,
+        param_dtype=jnp.float16,
+        attn_impl="xla",
+        prune_last_layer=True,
+        rngs=nnx.Rngs(4),
+    )
+    opt_ref, _ = build_ref_optimizer(
+        ref_fp16, stage=3, base_lr=1e-4, total_steps=4, warmup_ratio=0.0, freeze_vision=False
+    )
+    step_ref = make_ref_train_step(stage=3, grid_hm=2, grid_wm=2)
+    ref_batch = {
+        "input_ids": jnp.ones((1, 16), dtype=jnp.int32),
+        "attention_mask": jnp.ones((1, 16), dtype=bool),
+        "pixel_values": jax.random.normal(jax.random.key(32), (1, 16, 1536), dtype=jnp.float32)
+        * 0.1,
+        "interp_indices": jnp.zeros((1, 16, 4), dtype=jnp.int32),
+        "interp_weights": jnp.full((1, 16, 4), 0.25, dtype=jnp.float32),
+        "vision_pos_ids": jnp.zeros((1, 16, 2), dtype=jnp.int32),
+        "text_pos_ids": jnp.zeros((1, 3, 16), dtype=jnp.int32),
+        "bboxes": jnp.array(
+            [[[10.0, 10.0, 50.0, 50.0], [20.0, 20.0, 80.0, 80.0]]], dtype=jnp.float32
+        ),
+        "proposal_valid_mask": jnp.ones((1, 2), dtype=bool),
+        "ori_wh": jnp.array([[100.0, 100.0]], dtype=jnp.float32),
+        "image_token_indices": jnp.array([[1, 2, 3, 4]], dtype=jnp.int32),
+        "object_token_indices": jnp.array([[8, 10]], dtype=jnp.int32),
+        "target_scores": jnp.array([[1.0, 0.0]], dtype=jnp.float32),
+    }
+    met_ref = step_ref(ref_fp16, opt_ref, ref_batch)
+    chex.assert_tree_all_finite(
+        (met_ref.loss_total, met_ref.grad_norm, ref_fp16.out_proj.kernel[...])
+    )

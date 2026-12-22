@@ -1,5 +1,6 @@
 """Export Flax NNX models to StableHLO VHLO + manifest for zero-Python Direct PJRT C++ GPU execution."""
 
+import functools
 import os
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -42,6 +43,27 @@ def _array_to_raw_bytes(arr: Any) -> bytes:
     return np_arr.tobytes()
 
 
+@functools.partial(
+    jax.jit,
+    static_argnames=("graphdef", "weight_paths", "call_fn", "n_weights"),
+)
+def _flat_export_forward(
+    *all_args: Any,
+    graphdef: Any,
+    weight_paths: tuple[tuple[Any, ...], ...],
+    call_fn: Callable[..., Any],
+    n_weights: int,
+) -> tuple[jax.Array, ...]:
+    w_leaves = all_args[:n_weights]
+    rt_inputs = all_args[n_weights:]
+    rebuilt_state = nnx.from_flat_state(list(zip(weight_paths, w_leaves, strict=True)))
+    rebuilt_mod = nnx.merge(graphdef, rebuilt_state)
+    out = call_fn(rebuilt_mod, *rt_inputs)
+    if isinstance(out, tuple):
+        return out
+    return (out,)
+
+
 def export_nnx_module_for_pjrt(
     module: nnx.Module,
     call_fn: Callable[..., Any],
@@ -68,24 +90,13 @@ def export_nnx_module_for_pjrt(
 
     graphdef, state = nnx.split(module)
     flat_state = list(nnx.to_flat_state(state))
-    weight_paths = [p for p, _ in flat_state]
+    weight_paths = tuple(tuple(p) for p, _ in flat_state)
     weight_keys = [".".join(str(p) for p in path) for path in weight_paths]
     weight_specs = [jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for _, leaf in flat_state]
     n_weights = len(weight_specs)
 
     input_arrays = [jnp.asarray(arr) for _, arr in sample_inputs]
     input_specs = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in input_arrays]
-
-    @jax.jit
-    def flat_forward(*all_args: Any) -> tuple[jax.Array, ...]:
-        w_leaves = all_args[:n_weights]
-        rt_inputs = all_args[n_weights:]
-        rebuilt_state = nnx.from_flat_state(list(zip(weight_paths, w_leaves, strict=True)))
-        rebuilt_mod = nnx.merge(graphdef, rebuilt_state)
-        out = call_fn(rebuilt_mod, *rt_inputs)
-        if isinstance(out, tuple):
-            return out
-        return (out,)
 
     # 1. Export portable StableHLO VHLO bytecode via top-level jax.export.
     # For Turing SM 7.5+ portable exports, pass allow_cudnn_fmha=False so jax.export
@@ -103,15 +114,31 @@ def export_nnx_module_for_pjrt(
     if platform == "cuda" and allow_block_scaled_dot:
         disabled_list.append(jexport.DisabledSafetyCheck.custom_call("__op$block_scaled_dot"))
     disabled_checks = tuple(disabled_list)
-    exported = jexport.export(flat_forward, platforms=(platform,), disabled_checks=disabled_checks)(
-        *weight_specs, *input_specs
+    exported = jexport.export(
+        _flat_export_forward,
+        platforms=(platform,),
+        disabled_checks=disabled_checks,
+    )(
+        *weight_specs,
+        *input_specs,
+        graphdef=graphdef,
+        weight_paths=weight_paths,
+        call_fn=call_fn,
+        n_weights=n_weights,
     )
     vhlo_path = out_dir / f"{model_name}.vhlo"
     vhlo_path.write_bytes(exported.mlir_module_serialized)
 
     # 2. Compute golden JAX reference outputs for C++ parity verification
     weight_arrays = [leaf for _, leaf in flat_state]
-    jax_outs = flat_forward(*weight_arrays, *input_arrays)
+    jax_outs = _flat_export_forward(
+        *weight_arrays,
+        *input_arrays,
+        graphdef=graphdef,
+        weight_paths=weight_paths,
+        call_fn=call_fn,
+        n_weights=n_weights,
+    )
     jax_outs_np = [np.asarray(o) for o in jax_outs]
     if len(jax_outs_np) != len(output_names):
         raise ValueError(f"Expected {len(output_names)} outputs, got {len(jax_outs_np)}")

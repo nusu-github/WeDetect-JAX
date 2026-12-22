@@ -1,7 +1,5 @@
 """COCO val2017 mAP evaluator supporting JAX GPU (batched), LiteRT, Direct PJRT, and horizontal-flip TTA."""
 
-from __future__ import annotations
-
 import contextlib
 import io
 import json
@@ -18,6 +16,8 @@ from PIL import Image
 
 if TYPE_CHECKING:
     from pycocotools.coco import COCO  # type: ignore[import-untyped]
+else:
+    COCO = Any
 
 from wedetect_jax.data.vocab import COCO_ID_MAP, load_class_texts
 from wedetect_jax.models.wedetect import WeDetectVisionTower
@@ -40,7 +40,7 @@ COCO_STAT_NAMES: tuple[str, ...] = (
 )
 
 
-def xyxy_to_xywh_list(box_xyxy: Sequence[float] | np.ndarray) -> list[float]:
+def xyxy_to_xywh_list(box_xyxy: Sequence[int | float] | np.ndarray) -> list[float]:
     x1, y1, x2, y2 = (float(v) for v in box_xyxy)
     return [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]
 
@@ -261,11 +261,48 @@ def run_coco_val_eval(
             )
         return out_i
 
+    def _flush_coco_batch(
+        pool_ref: ThreadPoolExecutor,
+        loaded_items: list[Any],
+        n_valid: int,
+        b_dev: jax.Array,
+        s_dev: jax.Array,
+        fb_dev: jax.Array | None,
+        fs_dev: jax.Array | None,
+    ) -> None:
+        boxes_host, scores_host = jax.device_get((b_dev[:n_valid], s_dev[:n_valid]))
+        f_boxes_host: np.ndarray | None = None
+        f_scores_host: np.ndarray | None = None
+        if fb_dev is not None and fs_dev is not None:
+            f_boxes_host, f_scores_host = jax.device_get((fb_dev[:n_valid], fs_dev[:n_valid]))
+        nms_args = [
+            (
+                loaded_items[i][0],
+                loaded_items[i][1],
+                np.asarray(boxes_host[i]),
+                np.asarray(scores_host[i]),
+                loaded_items[i][3],
+                loaded_items[i][4],
+                loaded_items[i][5],
+                (np.asarray(f_boxes_host[i]) if f_boxes_host is not None else None),
+                (np.asarray(f_scores_host[i]) if f_scores_host is not None else None),
+                loaded_items[i][7],
+                loaded_items[i][8],
+                loaded_items[i][9],
+            )
+            for i in range(n_valid)
+        ]
+        for det_list in pool_ref.map(_nms_one, nms_args):
+            detections.extend(det_list)
+
     t_start = time.perf_counter()
     compiled = False
     t_steady = t_start
 
     with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        pending: (
+            tuple[list[Any], int, jax.Array, jax.Array, jax.Array | None, jax.Array | None] | None
+        ) = None
         for start in range(0, len(img_ids), eff_bs):
             chunk_ids = img_ids[start : start + eff_bs]
             loaded = list(pool.map(_load_one, chunk_ids))
@@ -275,40 +312,26 @@ def run_coco_val_eval(
 
             batch_np = np.stack([it[2] for it in loaded], axis=0)
             boxes_dev, scores_dev = forward_jit(jnp.asarray(batch_np, dtype=dtype), txt_2d)
-            boxes_host = np.asarray(boxes_dev[:valid_n])
-            scores_host = np.asarray(scores_dev[:valid_n])
 
-            f_boxes_host: np.ndarray | None = None
-            f_scores_host: np.ndarray | None = None
+            fb_dev: jax.Array | None = None
+            fs_dev: jax.Array | None = None
             if tta:
                 f_batch_np = np.stack([it[6] for it in loaded if it[6] is not None], axis=0)
                 fb_dev, fs_dev = forward_jit(jnp.asarray(f_batch_np, dtype=dtype), txt_2d)
-                f_boxes_host = np.asarray(fb_dev[:valid_n])
-                f_scores_host = np.asarray(fs_dev[:valid_n])
 
+            if pending is not None:
+                _flush_coco_batch(pool, *pending)
+                if not compiled:
+                    compiled = True
+                    t_steady = time.perf_counter()
+
+            pending = (loaded, valid_n, boxes_dev, scores_dev, fb_dev, fs_dev)
+
+        if pending is not None:
+            _flush_coco_batch(pool, *pending)
             if not compiled:
                 compiled = True
                 t_steady = time.perf_counter()
-
-            nms_args = [
-                (
-                    loaded[i][0],
-                    loaded[i][1],
-                    boxes_host[i],
-                    scores_host[i],
-                    loaded[i][3],
-                    loaded[i][4],
-                    loaded[i][5],
-                    (f_boxes_host[i] if f_boxes_host is not None else None),
-                    (f_scores_host[i] if f_scores_host is not None else None),
-                    loaded[i][7],
-                    loaded[i][8],
-                    loaded[i][9],
-                )
-                for i in range(valid_n)
-            ]
-            for det_list in pool.map(_nms_one, nms_args):
-                detections.extend(det_list)
 
     t_end = time.perf_counter()
     steady_imgs = max(1, len(img_ids) - eff_bs) if len(img_ids) > eff_bs else len(img_ids)

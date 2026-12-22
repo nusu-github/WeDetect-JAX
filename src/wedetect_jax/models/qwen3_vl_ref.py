@@ -11,6 +11,7 @@ Designed for static-shape ``@jax.jit``, ``jax.export`` (StableHLO VHLO), and zer
 Direct PJRT C API execution from Turing (SM 7.5) through Blackwell (SM 12.0).
 """
 
+import functools
 import math
 from typing import Any, Literal
 
@@ -181,7 +182,8 @@ class Qwen3RMSNorm(nnx.Module):
         xf = x.astype(jnp.float32)
         var = jnp.mean(xf * xf, axis=-1, keepdims=True)
         normed = (xf * jax.lax.rsqrt(var + self.eps)).astype(in_dtype)
-        return self.weight[...].astype(in_dtype) * normed
+        w = self.weight[...].astype(in_dtype).reshape((1,) * (normed.ndim - 1) + (-1,))
+        return w * normed
 
 
 # --------------------------------------------------------------------------- #
@@ -1785,31 +1787,127 @@ def sample_next_token(
     logits: jax.Array,
     *,
     rng_key: jax.Array | None = None,
-    temperature: float = 0.0,
+    temperature: float | jax.Array = 0.0,
     top_k: int = 50,
-    top_p: float = 1.0,
+    top_p: float | jax.Array = 1.0,
+    greedy: bool | None = None,
+    use_top_p: bool | None = None,
 ) -> jax.Array:
     """Sample or argmax next token ``(B, 1)`` int32 from ``(B, V)`` float32 logits."""
     logits = logits.astype(jnp.float32)
-    if temperature <= 0.0 or rng_key is None:
+    is_greedy = (float(temperature) <= 0.0) if greedy is None else greedy
+    if is_greedy or rng_key is None:
         return jnp.argmax(logits, axis=-1, keepdims=True).astype(jnp.int32)
 
-    scaled = logits / float(temperature)
+    temp_f = jnp.asarray(temperature, dtype=jnp.float32)
+    scaled = logits / jnp.maximum(temp_f, 1e-6)
     vocab_size = scaled.shape[-1]
     if 0 < top_k < vocab_size:
         topk_vals, _ = jax.lax.top_k(scaled, top_k)
         kth = topk_vals[:, -1:]
         scaled = jnp.where(scaled >= kth, scaled, -1e9)
-    if 0.0 < top_p < 1.0:
+    apply_top_p = (0.0 < float(top_p) < 1.0) if use_top_p is None else use_top_p
+    if apply_top_p:
+        top_p_f = jnp.asarray(top_p, dtype=jnp.float32)
         sorted_logits = jnp.sort(scaled, axis=-1)[:, ::-1]
         sorted_probs = jax.nn.softmax(sorted_logits, axis=-1)
         cum_probs = jnp.cumsum(sorted_probs, axis=-1)
         # Keep the first token that crosses top_p
-        keep = (cum_probs - sorted_probs) < float(top_p)
+        keep = (cum_probs - sorted_probs) < top_p_f
         min_kept = jnp.min(jnp.where(keep, sorted_logits, 1e9), axis=-1, keepdims=True)
         scaled = jnp.where(scaled >= min_kept, scaled, -1e9)
     sampled = jax.random.categorical(rng_key, scaled, axis=-1)
     return sampled[:, None].astype(jnp.int32)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("graphdef", "max_cache_len", "kv_quant", "grid_hm", "grid_wm"),
+)
+def _jit_prefill_top(
+    graphdef: Any,
+    st: Any,
+    input_ids: jax.Array,
+    attention_mask: jax.Array,
+    text_pos_ids: jax.Array,
+    valid_seq_len: jax.Array,
+    rope_delta: jax.Array,
+    bboxes: jax.Array,
+    ori_wh: jax.Array,
+    image_token_indices: jax.Array,
+    object_token_indices: jax.Array,
+    pixel_values: jax.Array | None,
+    interp_indices: jax.Array | None,
+    interp_weights: jax.Array | None,
+    vision_pos_ids: jax.Array | None,
+    video_pixel_values: jax.Array | None,
+    video_interp_indices: jax.Array | None,
+    video_interp_weights: jax.Array | None,
+    video_pos_ids: jax.Array | None,
+    video_token_indices: jax.Array,
+    *,
+    max_cache_len: int,
+    kv_quant: KVQuantMode,
+    grid_hm: int,
+    grid_wm: int,
+) -> tuple[jax.Array, RefKVCache]:
+    m = nnx.merge(graphdef, st)
+    return m.prefill_for_generation(
+        input_ids=input_ids,
+        text_pos_ids=text_pos_ids,
+        valid_seq_len=valid_seq_len,
+        rope_delta=rope_delta,
+        attention_mask=attention_mask,
+        max_cache_len=max_cache_len,
+        kv_quant=kv_quant,
+        pixel_values=pixel_values,
+        interp_indices=interp_indices,
+        interp_weights=interp_weights,
+        vision_pos_ids=vision_pos_ids,
+        bboxes=bboxes,
+        ori_wh=ori_wh,
+        image_token_indices=image_token_indices,
+        object_token_indices=object_token_indices,
+        grid_hm=grid_hm,
+        grid_wm=grid_wm,
+        video_pixel_values=video_pixel_values,
+        video_interp_indices=video_interp_indices,
+        video_interp_weights=video_interp_weights,
+        video_pos_ids=video_pos_ids,
+        video_token_indices=video_token_indices,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    donate_argnames=("cache",),
+    static_argnames=("graphdef", "greedy", "top_k", "use_top_p"),
+)
+def _jit_decode_step_top(
+    graphdef: Any,
+    st: Any,
+    tok: jax.Array,
+    cache: RefKVCache,
+    step_key: jax.Array,
+    temperature_arr: jax.Array,
+    top_p_arr: jax.Array,
+    *,
+    greedy: bool,
+    top_k: int,
+    use_top_p: bool,
+) -> tuple[jax.Array, RefKVCache]:
+    m = nnx.merge(graphdef, st)
+    step_logits, next_cache = m.decode_one_token(tok, cache)
+    sampled = sample_next_token(
+        step_logits,
+        rng_key=None if greedy else step_key,
+        temperature=temperature_arr,
+        top_k=top_k,
+        top_p=top_p_arr,
+        greedy=greedy,
+        use_top_p=use_top_p,
+    )
+    return sampled, next_cache
 
 
 def generate_text(
@@ -1830,80 +1928,19 @@ def generate_text(
     max_cache_len = math.ceil((s_pad + max_new_tokens + 1) / 128) * 128
     grid_hm = int(prepared_inputs.get("grid_hm", 0))
     grid_wm = int(prepared_inputs.get("grid_wm", 0))
+    greedy = temperature <= 0.0
+    use_top_p = 0.0 < top_p < 1.0
+    temperature_arr = jnp.asarray(temperature, dtype=jnp.float32)
+    top_p_arr = jnp.asarray(top_p, dtype=jnp.float32)
 
     graphdef, state = nnx.split(model)
-
-    @jax.jit
-    def _jit_prefill(
-        st: Any,
-        input_ids: jax.Array,
-        attention_mask: jax.Array,
-        text_pos_ids: jax.Array,
-        valid_seq_len: jax.Array,
-        rope_delta: jax.Array,
-        bboxes: jax.Array,
-        ori_wh: jax.Array,
-        image_token_indices: jax.Array,
-        object_token_indices: jax.Array,
-        pixel_values: jax.Array | None,
-        interp_indices: jax.Array | None,
-        interp_weights: jax.Array | None,
-        vision_pos_ids: jax.Array | None,
-        video_pixel_values: jax.Array | None,
-        video_interp_indices: jax.Array | None,
-        video_interp_weights: jax.Array | None,
-        video_pos_ids: jax.Array | None,
-        video_token_indices: jax.Array,
-    ) -> tuple[jax.Array, RefKVCache]:
-        m = nnx.merge(graphdef, st)
-        return m.prefill_for_generation(
-            input_ids=input_ids,
-            text_pos_ids=text_pos_ids,
-            valid_seq_len=valid_seq_len,
-            rope_delta=rope_delta,
-            attention_mask=attention_mask,
-            max_cache_len=max_cache_len,
-            kv_quant=kv_quant,
-            pixel_values=pixel_values,
-            interp_indices=interp_indices,
-            interp_weights=interp_weights,
-            vision_pos_ids=vision_pos_ids,
-            bboxes=bboxes,
-            ori_wh=ori_wh,
-            image_token_indices=image_token_indices,
-            object_token_indices=object_token_indices,
-            grid_hm=grid_hm,
-            grid_wm=grid_wm,
-            video_pixel_values=video_pixel_values,
-            video_interp_indices=video_interp_indices,
-            video_interp_weights=video_interp_weights,
-            video_pos_ids=video_pos_ids,
-            video_token_indices=video_token_indices,
-        )
-
-    @jax.jit(donate_argnums=(2,))
-    def _jit_decode_step(
-        st: Any,
-        tok: jax.Array,
-        cache: RefKVCache,
-        step_key: jax.Array,
-    ) -> tuple[jax.Array, RefKVCache]:
-        m = nnx.merge(graphdef, st)
-        step_logits, next_cache = m.decode_one_token(tok, cache)
-        sampled = sample_next_token(
-            step_logits,
-            rng_key=step_key if temperature > 0.0 else None,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-        )
-        return sampled, next_cache
 
     def _opt_arr(key: str) -> jax.Array | None:
         val = prepared_inputs.get(key)
         return None if val is None else jnp.asarray(val)
 
-    logits, kv_cache = _jit_prefill(
+    logits, kv_cache = _jit_prefill_top(
+        graphdef,
         state,
         jnp.asarray(prepared_inputs["input_ids"]),
         jnp.asarray(prepared_inputs["attention_mask"]),
@@ -1923,6 +1960,10 @@ def generate_text(
         _opt_arr("video_interp_weights"),
         _opt_arr("video_pos_ids"),
         jnp.asarray(prepared_inputs["video_token_indices"]),
+        max_cache_len=max_cache_len,
+        kv_quant=kv_quant,
+        grid_hm=grid_hm,
+        grid_wm=grid_wm,
     )
 
     rng = jax.random.key(seed)
@@ -1932,10 +1973,12 @@ def generate_text(
     rng, first_key = jax.random.split(rng)
     next_tok = sample_next_token(
         logits,
-        rng_key=first_key if temperature > 0.0 else None,
-        temperature=temperature,
+        rng_key=None if greedy else first_key,
+        temperature=temperature_arr,
         top_k=top_k,
-        top_p=top_p,
+        top_p=top_p_arr,
+        greedy=greedy,
+        use_top_p=use_top_p,
     )
     for _ in range(max_new_tokens):
         tok_id = int(jax.device_get(next_tok)[0, 0])
@@ -1945,7 +1988,18 @@ def generate_text(
         if len(generated_ids) >= max_new_tokens:
             break
         rng, step_key = jax.random.split(rng)
-        next_tok, kv_cache = _jit_decode_step(state, next_tok, kv_cache, step_key)
+        next_tok, kv_cache = _jit_decode_step_top(
+            graphdef,
+            state,
+            next_tok,
+            kv_cache,
+            step_key,
+            temperature_arr,
+            top_p_arr,
+            greedy=greedy,
+            top_k=top_k,
+            use_top_p=use_top_p,
+        )
 
     tok = load_qwen3_vl_tokenizer(tokenizer_path)
     text = tok.decode(generated_ids, skip_special_tokens=True)

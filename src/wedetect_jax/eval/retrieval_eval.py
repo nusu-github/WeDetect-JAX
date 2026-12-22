@@ -91,7 +91,7 @@ def encode_retrieval_texts(
 ) -> np.ndarray:
     """Batch-encode text prompts into ``(K, 768)`` float32 L2-normalized embeddings."""
     encode_jit = jax.jit(lambda i, m: text_model(i, m, l2_normalize=True))
-    chunks: list[np.ndarray] = []
+    dev_chunks: list[jax.Array] = []
     for start in range(0, len(prompts), chunk_size):
         batch_prompts = list(prompts[start : start + chunk_size])
         pad_n = chunk_size - len(batch_prompts)
@@ -101,8 +101,8 @@ def encode_retrieval_texts(
             jnp.asarray(ids, dtype=jnp.int32),
             jnp.asarray(mask, dtype=jnp.int32),
         )
-        chunks.append(np.asarray(feats[: len(batch_prompts)], dtype=np.float32))
-    return np.concatenate(chunks, axis=0)
+        dev_chunks.append(feats[: len(batch_prompts)])
+    return np.asarray(jax.device_get(jnp.concatenate(dev_chunks, axis=0)), dtype=np.float32)
 
 
 def extract_proposal_embeddings_single(
@@ -232,8 +232,42 @@ def extract_retrieval_embeddings(
             max_proposals=max_proposals,
         )
 
+    def _flush_retrieval_batch(
+        pool_ref: ThreadPoolExecutor,
+        batch_start: int,
+        loaded_items: list[tuple[int, np.ndarray]],
+        n_valid: int,
+        s_dev: jax.Array,
+        b_dev: jax.Array,
+        e_dev: jax.Array,
+    ) -> None:
+        sc_host, bx_host, em_host = jax.device_get(
+            (s_dev[:n_valid], b_dev[:n_valid], e_dev[:n_valid])
+        )
+        gathered = list(
+            pool_ref.map(
+                _gather_one,
+                [
+                    (np.asarray(sc_host[i]), np.asarray(bx_host[i]), np.asarray(em_host[i]))
+                    for i in range(n_valid)
+                ],
+            )
+        )
+        for i, (embs_i, sc_i, bi_i) in enumerate(gathered):
+            idx = batch_start + i
+            all_ids[idx] = loaded_items[i][0]
+            m = embs_i.shape[0]
+            all_counts[idx] = m
+            if m > 0:
+                all_embs[idx, :m] = embs_i
+                all_scales[idx, :m] = sc_i
+                all_biases[idx, :m] = bi_i
+
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        pending: (
+            tuple[int, list[tuple[int, np.ndarray]], int, jax.Array, jax.Array, jax.Array] | None
+        ) = None
         for start in range(0, n_imgs, eff_bs):
             chunk = images[start : start + eff_bs]
             loaded = list(pool.map(_load_one, chunk))
@@ -243,25 +277,12 @@ def extract_retrieval_embeddings(
             batch_np = np.stack([it[1] for it in loaded], axis=0)
 
             scores_dev, boxes_dev, embeds_dev = forward_jit(jnp.asarray(batch_np, dtype=dtype))
-            sc_host = np.asarray(scores_dev[:valid_n])
-            bx_host = np.asarray(boxes_dev[:valid_n])
-            em_host = np.asarray(embeds_dev[:valid_n])
+            if pending is not None:
+                _flush_retrieval_batch(pool, *pending)
+            pending = (start, loaded, valid_n, scores_dev, boxes_dev, embeds_dev)
 
-            gathered = list(
-                pool.map(
-                    _gather_one,
-                    [(sc_host[i], bx_host[i], em_host[i]) for i in range(valid_n)],
-                )
-            )
-            for i, (embs_i, sc_i, bi_i) in enumerate(gathered):
-                idx = start + i
-                all_ids[idx] = loaded[i][0]
-                m = embs_i.shape[0]
-                all_counts[idx] = m
-                if m > 0:
-                    all_embs[idx, :m] = embs_i
-                    all_scales[idx, :m] = sc_i
-                    all_biases[idx, :m] = bi_i
+        if pending is not None:
+            _flush_retrieval_batch(pool, *pending)
 
     dt = time.perf_counter() - t0
     out = Path(out_npz_path)

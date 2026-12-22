@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import get_args
 
-import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -174,10 +173,14 @@ def main() -> None:
     global_batch = args.batch_size_per_device * num_devs
 
     cfg = WeDetectConfig.from_variant(args.variant)
-    img_size = args.img_size if args.img_size > 0 else cfg.img_size
+    default_img_size = 128 if args.synthetic_smoke else cfg.img_size
+    img_size = args.img_size if args.img_size > 0 else default_img_size
     if img_size != cfg.img_size:
         cfg = replace(cfg, img_size=img_size)
-    num_classes = args.num_classes if args.num_classes > 0 else (256 if is_uni else 80)
+    default_num_classes = 4 if args.synthetic_smoke else (256 if is_uni else 80)
+    num_classes = args.num_classes if args.num_classes > 0 else default_num_classes
+
+    import flax.nnx as nnx
 
     with jax.set_mesh(mesh):
         if is_open_vocab:
@@ -198,11 +201,21 @@ def main() -> None:
                     cfg.language_variant, args.text_checkpoint, dtype=jnp.float32
                 )
             else:
-                tcfg = (
-                    XLMRobertaConfig.large()
-                    if cfg.language_variant == "large"
-                    else XLMRobertaConfig.base()
-                )
+                if args.synthetic_smoke:
+                    tcfg = XLMRobertaConfig(
+                        vocab_size=256,
+                        hidden_size=128,
+                        num_hidden_layers=2,
+                        num_attention_heads=4,
+                        intermediate_size=256,
+                        embed_dims=cfg.embed_dims,
+                    )
+                else:
+                    tcfg = (
+                        XLMRobertaConfig.large()
+                        if cfg.language_variant == "large"
+                        else XLMRobertaConfig.base()
+                    )
                 txt = XLMRobertaTextTower(tcfg, rngs=nnx.Rngs(1))
             train_pair = WeDetectTrainPair(vision=vis, text=txt)
         else:
@@ -236,6 +249,7 @@ def main() -> None:
         if args.approx_gelu:
             set_convnext_approx_gelu(train_pair.vision.backbone, True)
 
+        src_stage1: COCOGrainSource | None = None
         if args.synthetic_smoke:
             syn = _make_synthetic_source(
                 img_size, num_classes, is_open_vocab, max(16, global_batch * 2)
@@ -304,7 +318,7 @@ def main() -> None:
         replicate_nnx_on_mesh(train_pair, mesh)
         replicate_nnx_on_mesh(optimizer, mesh)
 
-        def _make_iter(src: COCOGrainSource) -> object:
+        def _make_iter(src: COCOGrainSource):
             return build_wedetect_grain_iterator(
                 src,
                 batch_size=global_batch,
@@ -315,83 +329,97 @@ def main() -> None:
 
         out_dir = Path(args.output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        orbax_dir = out_dir / "orbax"
         switch_step = max(args.epochs - args.close_mosaic_epochs, 0) * steps_per_epoch
         start_step = 0
-        if args.resume and (out_dir / "orbax").exists():
-            from orbax.checkpoint.experimental import v1 as ocp
+        from orbax.checkpoint import v1 as ocp
 
-            with ocp.training.Checkpointer(str(out_dir / "orbax")) as ckptr:
-                resume_step = ckptr.latest.step if ckptr.latest is not None else 0
-            in_stage2 = stage2_source is not None and (
-                args.close_mosaic_epochs >= args.epochs or resume_step >= switch_step
-            )
-            if stage2_source is not None and in_stage2:
-                grain_iter = _make_iter(stage2_source)  # type: ignore[assignment]
-                switched_mosaic = True
-            else:
-                if grain_iter is None:
-                    grain_iter = _make_iter(src_stage1)  # type: ignore[assignment]
-                switched_mosaic = False
-            start_step = restore_orbax_v1_checkpoint(
-                out_dir / "orbax", train_pair, optimizer, grain_iterator=grain_iter
-            )
-        else:
-            if stage2_source is not None and args.close_mosaic_epochs >= args.epochs:
-                grain_iter = _make_iter(stage2_source)  # type: ignore[assignment]
-                switched_mosaic = True
-            else:
-                if grain_iter is None:
-                    grain_iter = _make_iter(src_stage1)  # type: ignore[assignment]
-                switched_mosaic = False
-
-        pure_state, step_fn, sync_nnx = make_wedetect_pure_train_step(
-            train_pair,
-            optimizer,
-            mode=mode,
-            num_classes=num_classes,
-            global_batch_size=global_batch,
-            include_loss_parts=args.log_loss_parts,
-        )
-
-        t_log = time.perf_counter()
-        last_log_step = start_step
         try:
-            for step in range(start_step + 1, total_steps + 1):
-                if not switched_mosaic and stage2_source is not None and step > switch_step:
-                    if hasattr(grain_iter, "close"):
-                        grain_iter.close()
-                    grain_iter = _make_iter(stage2_source)  # type: ignore[assignment]
-                    switched_mosaic = True
-
-                host_batch = next(grain_iter)
-                dev_batch = shard_batch_on_mesh(host_batch, mesh)
-                pure_state, metrics = step_fn(pure_state, dev_batch)
-
-                if step == 1 or step % args.log_every == 0 or step == total_steps:
-                    m_host = jax.device_get(metrics)
-                    dt = max(time.perf_counter() - t_log, 1e-6)
-                    ips = ((step - last_log_step) * global_batch) / dt if step > 1 else 0.0
-                    t_log = time.perf_counter()
-                    last_log_step = step
-                    cur_lr = float(jax.device_get(lr_sched(step - 1)))
-                    ips_str = f" ips={ips:.1f}" if ips > 0.0 else ""
-                    parts_str = (
-                        f" (cls={float(m_host.loss_cls):.4f}, bbox={float(m_host.loss_bbox):.4f}, "
-                        f"dfl={float(m_host.loss_dfl):.4f})"
-                        if args.log_loss_parts
-                        else ""
+            with ocp.training.Checkpointer(str(orbax_dir)) as ckptr:
+                if args.resume and ckptr.latest is not None:
+                    resume_step = ckptr.latest.step
+                    in_stage2 = stage2_source is not None and (
+                        args.close_mosaic_epochs >= args.epochs or resume_step >= switch_step
                     )
-                    print(
-                        f"[step {step}/{total_steps}] lr={cur_lr:.3e}{ips_str} "
-                        f"loss={float(m_host.loss_total):.4f}{parts_str} "
-                        f"grad_norm={float(m_host.grad_norm):.3f}"
+                    if stage2_source is not None and in_stage2:
+                        grain_iter = _make_iter(stage2_source)
+                        switched_mosaic = True
+                    else:
+                        if grain_iter is None and src_stage1 is not None:
+                            grain_iter = _make_iter(src_stage1)
+                        switched_mosaic = False
+                    assert grain_iter is not None
+                    start_step = restore_orbax_v1_checkpoint(
+                        orbax_dir,
+                        train_pair,
+                        optimizer,
+                        grain_iterator=grain_iter,
+                        checkpointer=ckptr,
                     )
+                else:
+                    if stage2_source is not None and args.close_mosaic_epochs >= args.epochs:
+                        grain_iter = _make_iter(stage2_source)
+                        switched_mosaic = True
+                    else:
+                        if grain_iter is None and src_stage1 is not None:
+                            grain_iter = _make_iter(src_stage1)
+                        switched_mosaic = False
+                assert grain_iter is not None
 
-                if step % args.save_every == 0 or step == total_steps:
-                    sync_nnx(pure_state)
-                    save_orbax_v1_checkpoint(
-                        out_dir / "orbax", step, train_pair, optimizer, grain_iterator=grain_iter
-                    )
+                pure_state, step_fn, sync_nnx = make_wedetect_pure_train_step(
+                    train_pair,
+                    optimizer,
+                    mode=mode,
+                    num_classes=num_classes,
+                    global_batch_size=global_batch,
+                    include_loss_parts=args.log_loss_parts,
+                )
+
+                t_log = time.perf_counter()
+                last_log_step = start_step
+                for step in range(start_step + 1, total_steps + 1):
+                    if not switched_mosaic and stage2_source is not None and step > switch_step:
+                        ckptr.wait()
+                        if hasattr(grain_iter, "close"):
+                            grain_iter.close()
+                        grain_iter = _make_iter(stage2_source)  # type: ignore[assignment]
+                        switched_mosaic = True
+
+                    host_batch = next(grain_iter)
+                    dev_batch = shard_batch_on_mesh(host_batch, mesh)
+                    pure_state, metrics = step_fn(pure_state, dev_batch)
+
+                    if step == 1 or step % args.log_every == 0 or step == total_steps:
+                        m_host = jax.device_get(metrics)
+                        dt = max(time.perf_counter() - t_log, 1e-6)
+                        ips = ((step - last_log_step) * global_batch) / dt if step > 1 else 0.0
+                        t_log = time.perf_counter()
+                        last_log_step = step
+                        cur_lr = float(jax.device_get(lr_sched(step - 1)))
+                        ips_str = f" ips={ips:.1f}" if ips > 0.0 else ""
+                        parts_str = (
+                            f" (cls={float(m_host.loss_cls):.4f}, bbox={float(m_host.loss_bbox):.4f}, "
+                            f"dfl={float(m_host.loss_dfl):.4f})"
+                            if args.log_loss_parts
+                            else ""
+                        )
+                        print(
+                            f"[step {step}/{total_steps}] lr={cur_lr:.3e}{ips_str} "
+                            f"loss={float(m_host.loss_total):.4f}{parts_str} "
+                            f"grad_norm={float(m_host.grad_norm):.3f}"
+                        )
+
+                    if step % args.save_every == 0 or step == total_steps:
+                        sync_nnx(pure_state)
+                        save_orbax_v1_checkpoint(
+                            orbax_dir,
+                            step,
+                            train_pair,
+                            optimizer,
+                            grain_iterator=grain_iter,
+                            checkpointer=ckptr,
+                            async_save=True,
+                        )
         finally:
             if grain_iter is not None and hasattr(grain_iter, "close"):
                 grain_iter.close()

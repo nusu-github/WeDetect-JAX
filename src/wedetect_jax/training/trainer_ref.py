@@ -166,7 +166,7 @@ def make_ref_train_step(
             return _compute_loss(m, batch)
 
         loss_val, grads = nnx.value_and_grad(_loss_fn)(model)
-        gnorm = optax.global_norm(grads)
+        gnorm = optax.tree.norm(jax.tree.map(lambda g: jnp.asarray(g, dtype=jnp.float32), grads))
         optimizer.update(model, grads)
         zero = jnp.asarray(0.0, dtype=jnp.float32)
         return TrainMetrics(

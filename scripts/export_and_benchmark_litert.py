@@ -95,7 +95,7 @@ def main() -> None:
             dtype=jnp.float32,
             fused=True,
         )
-        vis_fn = lambda im, t, m=vis: m(im, t, normalize_text=False)  # noqa: E731
+        vis_fn = lambda im, t, m=vis: m(im, t, normalize_text=False)
         jax_boxes_dev, jax_scores_dev = jax.jit(vis_fn)(
             jnp.asarray(img_nhwc), jnp.asarray(txt_feats)
         )
@@ -107,7 +107,7 @@ def main() -> None:
         # and XNNPACK delegate graph breaks (~2.5x-2.9x CPU speedup & -68% peak RAM).
         # Use a fresh closure so jax.jit traces the updated approx_gelu=True attribute.
         set_convnext_approx_gelu(vis, True)
-        vis_export_fn = lambda im, t, m=vis: m(im, t, normalize_text=False)  # noqa: E731
+        vis_export_fn = lambda im, t, m=vis: m(im, t, normalize_text=False)
         fp32_path = OUT_DIR / f"wedetect_{variant}_vision_fp32.tflite"
         t0 = time.perf_counter()
         export_jax_fn_to_litert(
@@ -221,13 +221,13 @@ def main() -> None:
             dtype=jnp.float32,
             fused=True,
         )
-        uni_fn = lambda im, m=uni: m(im)  # noqa: E731
+        uni_fn = lambda im, m=uni: m(im)
         jax_s_dev, jax_b_dev, _ = jax.jit(uni_fn)(jnp.asarray(img_nhwc))
         jax_s, jax_b = np.asarray(jax_s_dev), np.asarray(jax_b_dev)
         fg_u = np.max(jax_s[0], axis=-1) >= 0.20
 
         set_convnext_approx_gelu(uni, True)
-        uni_export_fn = lambda im, m=uni: m(im)  # noqa: E731
+        uni_export_fn = lambda im, m=uni: m(im)
         fp32_path = OUT_DIR / f"wedetect_{variant}_uni_fp32.tflite"
         export_jax_fn_to_litert(
             uni_export_fn,
